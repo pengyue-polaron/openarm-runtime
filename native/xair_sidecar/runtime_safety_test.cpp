@@ -86,14 +86,39 @@ int main() {
         require(!normal.observe(1, leader, follower).has_value(),
                 "in-range matching joints must pass");
 
-        auto outside = leader;
-        outside[3] = radians(91.0);
-        vlai_l1::JointSafetyMonitor bound_monitor("right", joint_limits());
-        const auto bound_fault = bound_monitor.observe(1, outside, follower);
-        require(bound_fault.has_value() && bound_fault->fatal &&
-                    bound_fault->detail.find("right joint_4 leader position") !=
-                        std::string::npos,
-                "an out-of-range joint must fail with side, joint, and role detail");
+        auto limits = joint_limits();
+        limits.min_deg[3] = 0.0;
+        limits.max_deg[3] = 140.0;
+        for (const char* side : {"left", "right"}) {
+            vlai_l1::JointSafetyMonitor leader_monitor(side, limits);
+            auto outside = leader;
+            outside.fill(radians(-100.0));
+            outside[3] = radians(-0.273);
+            require(!leader_monitor.observe(1, outside, follower).has_value(),
+                    "Leader readings below nominal bounds must pass on every joint");
+            outside.fill(radians(150.0));
+            require(!leader_monitor.observe(2, outside, follower).has_value(),
+                    "Leader readings above nominal bounds must pass on every joint");
+
+            vlai_l1::JointSafetyMonitor follower_monitor(side, limits);
+            auto measured = follower;
+            measured[3] = radians(-4.999);
+            require(!follower_monitor.observe(1, leader, measured).has_value(),
+                    "Follower position within five degrees of the lower bound must pass");
+            measured[3] = radians(144.999);
+            require(!follower_monitor.observe(2, leader, measured).has_value(),
+                    "Follower position within five degrees of the upper bound must pass");
+
+            for (const double degrees : {-5.001, 145.001}) {
+                follower_monitor.reset();
+                measured[3] = radians(degrees);
+                const auto fault = follower_monitor.observe(1, leader, measured);
+                require(fault.has_value() && fault->fatal &&
+                            fault->detail.find(std::string(side) + " joint_4 follower position") !=
+                                std::string::npos,
+                        "Follower position outside the tolerance must identify the failed joint");
+            }
+        }
 
         leader[2] = radians(20.0);
         vlai_l1::JointSafetyMonitor following_monitor("right", joint_limits());

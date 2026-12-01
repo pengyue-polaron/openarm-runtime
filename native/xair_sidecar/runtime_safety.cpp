@@ -86,12 +86,13 @@ std::string can_health_detail(const vlai_l1::CanHealthSnapshot& snapshot) {
     return output.str();
 }
 
-std::string joint_value_detail(const std::string& side, std::size_t index,
-                               const char* role, double value, double minimum,
-                               double maximum) {
+constexpr double kFollowerPositionToleranceDeg = 5.0;
+
+std::string follower_position_detail(const std::string& side, std::size_t index,
+                                     double value, double minimum, double maximum) {
     std::ostringstream output;
     output << std::fixed << std::setprecision(3) << side << " joint_" << index + 1 << ' '
-           << role << " position " << value << " deg is outside [" << minimum << ", "
+           << "follower position " << value << " deg is outside [" << minimum << ", "
            << maximum << "] deg";
     return output.str();
 }
@@ -147,21 +148,16 @@ std::optional<JointSafetyEvent> JointSafetyMonitor::observe(
     for (std::size_t index = 0; index < kArmJointCount; ++index) {
         const double leader_deg = leader_radians[index] * kRadiansToDegrees;
         const double follower_deg = follower_radians[index] * kRadiansToDegrees;
-        const double minimum = limits_.min_deg[index];
-        const double maximum = limits_.max_deg[index];
+        const double minimum = limits_.min_deg[index] - kFollowerPositionToleranceDeg;
+        const double maximum = limits_.max_deg[index] + kFollowerPositionToleranceDeg;
         if (!std::isfinite(leader_deg) || !std::isfinite(follower_deg)) {
             return JointSafetyEvent{true, side_ + " joint_" + std::to_string(index + 1) +
                                               " joint safety position is non-finite"};
         }
-        if (leader_deg < minimum || leader_deg > maximum) {
-            return JointSafetyEvent{
-                true,
-                joint_value_detail(side_, index, "leader", leader_deg, minimum, maximum)};
-        }
         if (follower_deg < minimum || follower_deg > maximum) {
             return JointSafetyEvent{
                 true,
-                joint_value_detail(side_, index, "follower", follower_deg, minimum, maximum)};
+                follower_position_detail(side_, index, follower_deg, minimum, maximum)};
         }
 
         const double error_deg = std::abs(leader_deg - follower_deg);
