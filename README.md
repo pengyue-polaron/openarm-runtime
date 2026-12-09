@@ -3,10 +3,9 @@
 Bimanual OpenArm teleoperation, synchronized LeRobot dataset collection, Web operator workspace, and VLA policy deployment on **Jetson Orin NX**.
 
 <p>
-  <img alt="OpenArmCAN C++17" src="https://img.shields.io/badge/OpenArmCAN-C%2B%2B17_150Hz-0A7BBC">
-  <img alt="Python 3.12" src="https://img.shields.io/badge/Python-3.12-3776AB">
-  <img alt="LeRobot v3.0 / v2.1" src="https://img.shields.io/badge/LeRobotDataset-v3.0_%7C_v2.1-FFD21E">
-  <img alt="Zero X-Air" src="https://img.shields.io/badge/CAN_Stack-100%25_Open--Source-2D7A4F">
+  <img alt="C++17 · Python 3.12" src="https://img.shields.io/badge/Stack-C%2B%2B17_%C2%B7_Python_3.12-2C5E8A">
+  <img alt="SocketCAN FD" src="https://img.shields.io/badge/Bus-SocketCAN_FD-2E7D6B">
+  <a href="https://huggingface.co/docs/lerobot/index"><img alt="LeRobotDataset v3.0 | v2.1" src="https://img.shields.io/badge/LeRobotDataset-v3.0_%7C_v2.1-4A5568"></a>
 </p>
 
 <p align="center">
