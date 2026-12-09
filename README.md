@@ -133,22 +133,20 @@ After migrating from the legacy closed-source X-Air stack to our open-source C++
 - **Full-Stroke Gripper Calibration (J8)**: Probed physical hard stops on all 4 grippers and enabled linear full-stroke mapping, increasing usable follower travel from **42% / 57%** to **97.6% / 97.9%** with gentle `+0.31/+0.32 Nm` pinch hold.
 - **Desk-Safe Compact Homing & Reverse Park (`v4`)**: 4-phase bicep-curl trajectory verified in MuJoCo against exact station CAD and live 4-arm runs, providing **+70.3 mm** 3D mesh clearance above the work desk with **60.5% less lateral sweep** than `v3` (`max |Y| = 25.1 cm`).
 
-<details>
-<summary><strong>View real-hardware & MuJoCo benchmark figures</strong></summary>
+<p align="center">
+  <img src="docs/assets/openarm_oss/fig1_stop_and_hover.png" alt="Figure 1: Abrupt-stop settling and hover micro-tremor A/B evaluation" width="100%">
+  <br>
+  <em><strong>Figure 1.</strong> Real-hardware A/B evaluation of adaptive One-Euro filtering and deadbeat damping on abrupt stops and 7–11 Hz hover excitation. Hover velocity jitter RMS drops by 6.20× (left) and 5.85× (right), while worst post-stop TCP overshoot decreases by 20% / 31%.</em>
+</p>
 
-#### 1. Abrupt-Stop Wobble & Hover Micro-Tremor A/B Suppression
-![A/B Stop Wobble Suppression](docs/assets/openarm_oss/01_ab_stop_wobble_suppression.png)
+<p align="center">
+  <img src="docs/assets/openarm_oss/fig2_bimanual_tracking.png" alt="Figure 2: 150 Hz simultaneous bimanual tracking and live human teleoperation" width="100%">
+  <br>
+  <em><strong>Figure 2.</strong> (a–b) Simultaneous 150 Hz 7-axis high-speed tracking with calibrated KDL gravity, RNE inertia, and friction feedforward (0.295° left / 0.359° right mean RMS, 0 overruns). (c) Empirical TCP error CDF from a 98 s live human teleoperation session.</em>
+</p>
 
-#### 2. Simultaneous 150 Hz Bimanual 7-Axis High-Speed Tracking
-![150 Hz Bimanual High-Speed Tracking](docs/assets/openarm_oss/02_bimanual_150hz_highspeed_tracking.png)
-
-#### 3. Live Human Teleoperation & Gripper (J8) Full-Stroke Calibration
-![Human Teleop and Gripper Calibration](docs/assets/openarm_oss/03_human_teleop_and_gripper_calibration.png)
-
-#### 4. MuJoCo-Verified `v4` Compact Desk-Safe Homing vs `v3`
-![MuJoCo v4 Compact Desk-Safe Homing](docs/assets/openarm_oss/mujoco_v4_compact_vs_v3.png)
-
-#### 5. Summary Card
-![OpenArm OSS Summary Card](docs/assets/openarm_oss/04_openarm_oss_summary_card.png)
-
-</details>
+<p align="center">
+  <img src="docs/assets/openarm_oss/fig3_gripper_and_homing.png" alt="Figure 3: Calibrated J8 full-stroke gripper tracking and v4 desk-safe homing" width="100%">
+  <br>
+  <em><strong>Figure 3.</strong> (a–b) Calibrated J8 gripper full-stroke sweep and 0.75 Hz cycling (97.6% / 97.9% realized stroke with steady +0.31 / +0.32 Nm closed pinch hold). (c) Desk-safe <code>v4</code> compact homing reduces lateral sweep by 60.5% relative to <code>v3</code> while keeping +70.3 mm mesh clearance and 1.52 / 2.38 mm hands-off hold TCP RMS.</em>
+</p>
