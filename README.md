@@ -134,19 +134,19 @@ After migrating from the legacy closed-source X-Air stack to our open-source C++
 - **Desk-Safe Compact Homing & Reverse Park (`v4`)**: 4-phase bicep-curl trajectory verified in MuJoCo against exact station CAD and live 4-arm runs, providing **+70.3 mm** 3D mesh clearance above the work desk with **60.5% less lateral sweep** than `v3` (`max |Y| = 25.1 cm`).
 
 <p align="center">
-  <img src="docs/assets/openarm_oss/fig1_stop_and_hover.png" alt="Figure 1: Abrupt-stop settling and hover micro-tremor A/B evaluation" width="100%">
+  <img src="docs/assets/openarm_oss/fig1_baseline_vs_tuned.png" alt="Figure 1: Before vs After dynamics and 150 Hz tracking evaluation" width="100%">
   <br>
-  <em><strong>Figure 1.</strong> Real-hardware A/B evaluation of adaptive One-Euro filtering and deadbeat damping on abrupt stops and 7–11 Hz hover excitation. Hover velocity jitter RMS drops by 6.20× (left) and 5.85× (right), while worst post-stop TCP overshoot decreases by 20% / 31%.</em>
+  <em><strong>Figure 1. Dynamics &amp; tracking (Before vs. After).</strong> (a–b) Real right-arm (340 g FT payload) tracking across Lift, 7-Axis Fast Sine, Static Hold, and Return: calibrated KDL gravity + FT payload + friction feedforward reduces mean J1–J7 RMS by 3.5× (1.46° → 0.42°) and peak error by 4.4× (6.76° → 1.52°). (c) Adding RNE inertia + friction refinement at 150 Hz further tightens simultaneous bimanual high-speed tracking to 0.295° (left) and 0.359° (right).</em>
 </p>
 
 <p align="center">
-  <img src="docs/assets/openarm_oss/fig2_bimanual_tracking.png" alt="Figure 2: 150 Hz simultaneous bimanual tracking and live human teleoperation" width="100%">
+  <img src="docs/assets/openarm_oss/fig2_stop_and_hover.png" alt="Figure 2: Before vs After abrupt-stop settling and hover micro-tremor" width="100%">
   <br>
-  <em><strong>Figure 2.</strong> (a–b) Simultaneous 150 Hz 7-axis high-speed tracking with calibrated KDL gravity, RNE inertia, and friction feedforward (0.295° left / 0.359° right mean RMS, 0 overruns). (c) Empirical TCP error CDF from a 98 s live human teleoperation session.</em>
+  <em><strong>Figure 2. Abrupt-stop &amp; hover stability (Before vs. After).</strong> Real-hardware A/B comparison of adaptive One-Euro filtering and deadbeat damping on abrupt stops and 7–11 Hz hover excitation: hover velocity jitter RMS drops by 6.20× (left: 8.3 → 1.3 °/s) and 5.85× (right: 8.1 → 1.4 °/s), while worst post-stop TCP peak decreases by 20% / 31%.</em>
 </p>
 
 <p align="center">
-  <img src="docs/assets/openarm_oss/fig3_gripper_and_homing.png" alt="Figure 3: Calibrated J8 full-stroke gripper tracking and v4 desk-safe homing" width="100%">
+  <img src="docs/assets/openarm_oss/fig3_gripper_and_homing.png" alt="Figure 3: Before vs After gripper calibration and desk-safe homing" width="100%">
   <br>
-  <em><strong>Figure 3.</strong> (a–b) Calibrated J8 gripper full-stroke sweep and 0.75 Hz cycling (97.6% / 97.9% realized stroke with steady +0.31 / +0.32 Nm closed pinch hold). (c) Desk-safe <code>v4</code> compact homing reduces lateral sweep by 60.5% relative to <code>v3</code> while keeping +70.3 mm mesh clearance and 1.52 / 2.38 mm hands-off hold TCP RMS.</em>
+  <em><strong>Figure 3. Gripper calibration &amp; desk-safe homing (Before vs. After).</strong> (a–b) Calibrating physical J8 hard stops expands realized follower stroke from 41.9% / 55.7% (1:1 map) to 97.6% / 97.9% with gentle +0.31 / +0.32 Nm closed pinch hold. (c) <code>v4</code> compact bicep-curl homing reduces lateral sweep by 60.5% vs. <code>v3</code> (63.5 → 25.1 cm) while maintaining +70.3 mm desk mesh clearance and 1.52 / 2.38 mm hands-off hold TCP RMS.</em>
 </p>
