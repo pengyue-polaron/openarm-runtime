@@ -355,7 +355,7 @@ def run_automatic(
         sdk_revision = "openarm_oss"
         probe_can_library = None
     owner_uid, owner_gid = lifecycle._invoking_identity()
-    binary = config.path.parents[2] / "build/xair-sidecar/vlai_l1_automatic_follower"
+    binary = config.path.parents[2] / "build/openarm-follower/vlai_l1_automatic_follower"
     binary_hash = digest(read_artifact(binary))
     output.mkdir(parents=True, exist_ok=False)
     (output / "native_spec.txt").write_text(rendered)

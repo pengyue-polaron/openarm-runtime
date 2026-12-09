@@ -9,7 +9,7 @@ from typing import Protocol
 
 from ..camera_ipc import RawCameraBridgeClient
 from ..contracts import NamedJointVector
-from ..teleoperation import XAirStateReceiver
+from ..teleoperation import TeleopStateReceiver
 from .configuration import CollectionConfig
 from .ft import FTSample, HKVLCollectionSource
 from .scale import ScaleCollectionSource, ScaleSample
@@ -58,7 +58,7 @@ class ScaleSource(Protocol):
 
 
 class LiveCollectionSource:
-    """Consume persistent cameras and the x_air observation socket for one run."""
+    """Consume persistent cameras, teleop VL1S state, and optional FT/scale sensors."""
 
     def __init__(
         self,
@@ -76,10 +76,18 @@ class LiveCollectionSource:
                 f"live collection is unavailable: {', '.join(config.collection_blockers)}"
             )
         self._config = config
-        self._state_source = state_source or XAirStateReceiver(config.system)
+        self._state_source = state_source or TeleopStateReceiver(config.system)
         self._camera_source = camera_source or RawCameraBridgeClient(config.system)
-        self._ft_source = ft_source or HKVLCollectionSource(config.system.ft_sensor)
-        self._scale_source = scale_source or ScaleCollectionSource(config.system.scale)
+        self._ft_source = (
+            (ft_source or HKVLCollectionSource(config.system.ft_sensor))
+            if config.record_ft
+            else None
+        )
+        self._scale_source = (
+            (scale_source or ScaleCollectionSource(config.system.scale))
+            if config.record_scale
+            else None
+        )
         self._stack: ExitStack | None = None
 
     def __enter__(self) -> LiveCollectionSource:
@@ -89,16 +97,18 @@ class LiveCollectionSource:
         try:
             stack.enter_context(self._state_source)
             stack.enter_context(self._camera_source)
-            stack.enter_context(self._ft_source)
-            self._ft_source.wait_first(
-                timeout_s=self._config.system.ft_sensor.startup_timeout_s,
-                max_age_s=self._config.max_sample_age_s,
-            )
-            stack.enter_context(self._scale_source)
-            self._scale_source.wait_first(
-                timeout_s=self._config.system.scale.startup_timeout_s,
-                max_age_s=self._config.max_scale_age_s,
-            )
+            if self._ft_source is not None:
+                stack.enter_context(self._ft_source)
+                self._ft_source.wait_first(
+                    timeout_s=self._config.system.ft_sensor.startup_timeout_s,
+                    max_age_s=self._config.max_sample_age_s,
+                )
+            if self._scale_source is not None:
+                stack.enter_context(self._scale_source)
+                self._scale_source.wait_first(
+                    timeout_s=self._config.system.scale.startup_timeout_s,
+                    max_age_s=self._config.max_scale_age_s,
+                )
         except BaseException:
             stack.close()
             raise
@@ -130,14 +140,22 @@ class LiveCollectionSource:
                 timeout_s=timeout_s,
             )
             if robot is None:
-                raise TimeoutError("timed out waiting for selected x_air state")
+                raise TimeoutError("timed out waiting for selected teleop VL1S state")
             observation, action = robot
-            ft = self._ft_source.closest(
-                target_monotonic_ns=observation.metadata.monotonic_ns,
-                timeout_s=timeout_s,
+            ft = (
+                self._ft_source.closest(
+                    target_monotonic_ns=observation.metadata.monotonic_ns,
+                    timeout_s=timeout_s,
+                )
+                if self._ft_source is not None
+                else None
             )
-            scale = self._scale_source.latest_before(
-                target_monotonic_ns=observation.metadata.monotonic_ns,
+            scale = (
+                self._scale_source.latest_before(
+                    target_monotonic_ns=observation.metadata.monotonic_ns,
+                )
+                if self._scale_source is not None
+                else None
             )
             now_ns = time.monotonic_ns()
             yield CollectionSample(observation, action, cameras, ft, scale), now_ns

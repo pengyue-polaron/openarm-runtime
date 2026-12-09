@@ -29,11 +29,11 @@ colcon --log-base "$repo_root/build/xair-log" build \
     --cmake-args -DCMAKE_BUILD_TYPE=RelWithDebInfo -DXARM_SDK_ROOT="$XARM_SDK_ROOT"
 
 cmake \
-    -S "$repo_root/native/xair_sidecar" \
-    -B "$repo_root/build/xair-sidecar" \
+    -S "$repo_root/native/openarm_follower" \
+    -B "$repo_root/build/openarm-follower" \
     -DCMAKE_BUILD_TYPE=RelWithDebInfo \
     -DX_AIR_SDK_ROOT="$xair_root"
-cmake --build "$repo_root/build/xair-sidecar" --parallel
-ctest --test-dir "$repo_root/build/xair-sidecar" --output-on-failure
+cmake --build "$repo_root/build/openarm-follower" --parallel
+ctest --test-dir "$repo_root/build/openarm-follower" --output-on-failure
 
-echo "PASS $repo_root/build/xair-sidecar/vlai_l1_xair_sidecar"
+echo "PASS $repo_root/build/openarm-follower/vlai_l1_xair_sidecar"

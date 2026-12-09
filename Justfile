@@ -8,7 +8,7 @@ system_config := repo + "/configs/system/vlai_l1.toml"
 openarm_root := env("OPENARM_OSS_ROOT", env("HOME") + "/openarm-oss")
 openarm_bin := openarm_root + "/install/bin/openarm_unified_150hz"
 openarm_bringup := openarm_root + "/install/bin/bringup_can_150hz.sh"
-openarm_config := openarm_root + "/teleop-tuning-20261209/calibrated_openarm_params.json"
+openarm_config := repo + "/configs/openarm/calibrated_openarm_params.json"
 vl1s_sock := "/run/vlai-l1/teleop-state.sock"
 openarm_ctrl_sock := "/run/vlai-l1/openarm-control.sock"
 openarm_policy_sock := "/run/vlai-l1/openarm-policy.sock"
@@ -72,23 +72,23 @@ oss-build:
           -DCMAKE_INSTALL_PREFIX="{{ openarm_root }}/install"
     cmake --build {{ openarm_root }}/build/openarm_unified_150hz -j4
     cmake --install {{ openarm_root }}/build/openarm_unified_150hz
-    cmake -S {{ repo }}/native/xair_sidecar \
-          -B {{ repo }}/build/xair-sidecar \
+    cmake -S {{ repo }}/native/openarm_follower \
+          -B {{ repo }}/build/openarm-follower \
           -DVLAI_L1_USE_OPENARM_CAN=ON \
           -DOPENARM_UNIFIED_INCLUDE_DIR="{{ openarm_root }}/src/openarm_unified_150hz" \
           -DCMAKE_PREFIX_PATH="{{ openarm_root }}/install;/opt/ros/humble"
-    cmake --build {{ repo }}/build/xair-sidecar -j4
+    cmake --build {{ repo }}/build/openarm-follower -j4
 
 # Full offline verification: C++ ctest + check-only + zero-X-Air ldd audit.
 oss-check:
     #!/usr/bin/env bash
     set -euo pipefail
     ctest --test-dir {{ openarm_root }}/build/openarm_unified_150hz --output-on-failure
-    ctest --test-dir {{ repo }}/build/xair-sidecar --output-on-failure
+    ctest --test-dir {{ repo }}/build/openarm-follower --output-on-failure
     {{ openarm_bin }} --config {{ openarm_config }} --side both --mode teleop --home-first --park-on-exit --check-only
     {{ openarm_bin }} --config {{ openarm_config }} --side both --mode teleop --no-right-ft --check-only
     echo "=== ZERO-X-AIR LDD AUDIT ==="
-    for b in {{ openarm_bin }} {{ repo }}/build/xair-sidecar/vlai_l1_automatic_follower; do
+    for b in {{ openarm_bin }} {{ repo }}/build/openarm-follower/vlai_l1_automatic_follower; do
         echo "  checking $b"
         if ldd "$b" | grep -qE 'not found|libxarm'; then
             ldd "$b"
@@ -244,7 +244,7 @@ stop:
     set -euo pipefail
     sudo pkill -INT -f '[o]penarm_unified_150hz' || true
     sudo pkill -INT -f '[v]lai_l1_runtime.cli run-xair' || true
-    sudo pkill -INT -f '^{{ repo }}/build/xair-sidecar/vlai_l1_xair_sidecar ' || true
+    sudo pkill -INT -f '^{{ repo }}/build/openarm-follower/vlai_l1_xair_sidecar ' || true
     for _ in $(seq 1 20); do
         if ! pgrep -f '[o]penarm_unified_150hz|[v]lai_l1_xair_sidecar' >/dev/null; then
             echo "ALL STOPPED"
@@ -311,14 +311,29 @@ reset:
 reset-right:
     {{ vpy }} -m vlai_l1_runtime.cli reset --side right
 
-# Reset and collect bimanual episodes into one experiment.
+# Reset and collect bimanual episodes into one experiment (FT + scale optional via collect-no-ft).
 collect experiment task:
+    {{ repo }}/scripts/collect.sh \
+        --task "{{ task }}" \
+        "{{ experiment }}"
+
+# Collect bimanual episodes without FT sensor or scale (also disables right FT payload comp).
+collect-no-ft experiment task:
+    VLAI_COLLECT_NO_FT=1 VLAI_COLLECT_NO_SCALE=1 VLAI_OPENARM_NO_RIGHT_FT=1 \
     {{ repo }}/scripts/collect.sh \
         --task "{{ task }}" \
         "{{ experiment }}"
 
 # Reset and collect right-only episodes into one experiment.
 collect-right experiment task:
+    {{ repo }}/scripts/collect.sh \
+        --side right \
+        --task "{{ task }}" \
+        "{{ experiment }}"
+
+# Collect right-only episodes without FT sensor or scale (also disables right FT payload comp).
+collect-right-no-ft experiment task:
+    VLAI_COLLECT_NO_FT=1 VLAI_COLLECT_NO_SCALE=1 VLAI_OPENARM_NO_RIGHT_FT=1 \
     {{ repo }}/scripts/collect.sh \
         --side right \
         --task "{{ task }}" \

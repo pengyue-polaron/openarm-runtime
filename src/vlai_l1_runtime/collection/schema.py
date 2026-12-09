@@ -61,19 +61,23 @@ class DatasetContract:
     state_names: tuple[str, ...]
     action_names: tuple[str, ...]
     cameras: tuple[CameraSpec, ...]
+    include_ft: bool = True
+    include_scale: bool = True
 
     def features(self) -> dict[str, dict[str, Any]]:
-        features = {
+        features: dict[str, dict[str, Any]] = {
             STATE_KEY: _vector_feature(self.state_names),
             ACTION_KEY: _vector_feature(self.action_names),
-            FT_WRENCH_KEY: _vector_feature(FT_AXIS_NAMES),
-            FT_TIME_DELTA_KEY: _vector_feature(("ft_minus_robot_s",)),
-            SCALE_WEIGHT_KEY: _vector_feature(("weight_g",)),
-            SCALE_TIME_DELTA_KEY: _vector_feature(("scale_minus_robot_s",)),
-            SCALE_STABLE_KEY: _vector_feature(("status_is_ST",)),
-            SCALE_TARED_KEY: _vector_feature(("mode_is_TR",)),
-            SCALE_NET_KEY: _vector_feature(("mode_is_NT",)),
         }
+        if self.include_ft:
+            features[FT_WRENCH_KEY] = _vector_feature(FT_AXIS_NAMES)
+            features[FT_TIME_DELTA_KEY] = _vector_feature(("ft_minus_robot_s",))
+        if self.include_scale:
+            features[SCALE_WEIGHT_KEY] = _vector_feature(("weight_g",))
+            features[SCALE_TIME_DELTA_KEY] = _vector_feature(("scale_minus_robot_s",))
+            features[SCALE_STABLE_KEY] = _vector_feature(("status_is_ST",))
+            features[SCALE_TARED_KEY] = _vector_feature(("mode_is_TR",))
+            features[SCALE_NET_KEY] = _vector_feature(("mode_is_NT",))
         features.update({camera.feature_key: camera.feature() for camera in self.cameras})
         return features
 
@@ -141,13 +145,13 @@ class ValidatedSample:
     state: tuple[float, ...]
     action: tuple[float, ...]
     images: Mapping[str, Any]
-    ft_wrench: tuple[float, float, float, float, float, float]
-    ft_time_delta_s: float
-    scale_weight_g: float
-    scale_time_delta_s: float
-    scale_stable: bool
-    scale_tared: bool
-    scale_net: bool
+    ft_wrench: tuple[float, float, float, float, float, float] | None = None
+    ft_time_delta_s: float | None = None
+    scale_weight_g: float | None = None
+    scale_time_delta_s: float | None = None
+    scale_stable: bool | None = None
+    scale_tared: bool | None = None
+    scale_net: bool | None = None
 
     def lerobot_frame(self, *, task: str) -> dict[str, Any]:
         """Materialize NumPy vectors only at the optional LeRobot boundary."""
@@ -158,19 +162,28 @@ class ValidatedSample:
             import numpy as np
         except ModuleNotFoundError as exc:  # pragma: no cover - environment dependent
             raise collection_dependency_error() from exc
-        return {
+        frame: dict[str, Any] = {
             STATE_KEY: np.asarray(self.state, dtype=np.float32),
             ACTION_KEY: np.asarray(self.action, dtype=np.float32),
-            FT_WRENCH_KEY: np.asarray(self.ft_wrench, dtype=np.float32),
-            FT_TIME_DELTA_KEY: np.asarray((self.ft_time_delta_s,), dtype=np.float32),
-            SCALE_WEIGHT_KEY: np.asarray((self.scale_weight_g,), dtype=np.float32),
-            SCALE_TIME_DELTA_KEY: np.asarray((self.scale_time_delta_s,), dtype=np.float32),
-            SCALE_STABLE_KEY: np.asarray((float(self.scale_stable),), dtype=np.float32),
-            SCALE_TARED_KEY: np.asarray((float(self.scale_tared),), dtype=np.float32),
-            SCALE_NET_KEY: np.asarray((float(self.scale_net),), dtype=np.float32),
-            **dict(self.images),
-            "task": normalized_task,
         }
+        if self.ft_wrench is not None and self.ft_time_delta_s is not None:
+            frame[FT_WRENCH_KEY] = np.asarray(self.ft_wrench, dtype=np.float32)
+            frame[FT_TIME_DELTA_KEY] = np.asarray((self.ft_time_delta_s,), dtype=np.float32)
+        if (
+            self.scale_weight_g is not None
+            and self.scale_time_delta_s is not None
+            and self.scale_stable is not None
+            and self.scale_tared is not None
+            and self.scale_net is not None
+        ):
+            frame[SCALE_WEIGHT_KEY] = np.asarray((self.scale_weight_g,), dtype=np.float32)
+            frame[SCALE_TIME_DELTA_KEY] = np.asarray((self.scale_time_delta_s,), dtype=np.float32)
+            frame[SCALE_STABLE_KEY] = np.asarray((float(self.scale_stable),), dtype=np.float32)
+            frame[SCALE_TARED_KEY] = np.asarray((float(self.scale_tared),), dtype=np.float32)
+            frame[SCALE_NET_KEY] = np.asarray((float(self.scale_net),), dtype=np.float32)
+        frame.update(dict(self.images))
+        frame["task"] = normalized_task
+        return frame
 
 
 class SampleAssembler:
@@ -243,56 +256,79 @@ class SampleAssembler:
         )
         state = tuple(state_values[name] for name in expected_features)
         candidate_action = tuple(action_values[name] for name in expected_features)
-        ft = sample.ft
-        if ft is None:
-            raise CollectionContractError("FT sample is missing")
-        if (
-            not isinstance(ft.values, tuple)
-            or len(ft.values) != 6
-            or not all(type(value) in (float, int) and math.isfinite(value) for value in ft.values)
-        ):
-            raise CollectionContractError("FT wrench must contain six finite values")
-        if type(ft.monotonic_ns) is not int or ft.monotonic_ns < 0 or ft.monotonic_ns > now_ns:
-            raise CollectionContractError("FT timestamp is invalid or in the future")
-        if type(ft.sequence) is not int or ft.sequence < 1:
-            raise CollectionContractError("FT sequence must be a positive integer")
-        if now_ns - ft.monotonic_ns > self._config.max_sample_age_s * 1_000_000_000:
-            raise CollectionContractError("FT sample is stale")
-        ft_delta_ns = ft.monotonic_ns - sample.observation.metadata.monotonic_ns
-        if abs(ft_delta_ns) > self._config.max_ft_skew_s * 1_000_000_000:
-            raise CollectionContractError("FT/robot sample skew exceeds tracked limit")
-        _require_increasing_sequence(
-            ft.sequence,
-            previous=self._last_ft_sequence,
-            label="FT sample",
-        )
-        scale = sample.scale
-        if scale is None:
-            raise CollectionContractError("scale sample is missing")
-        if type(scale.weight_g) not in (float, int) or not math.isfinite(scale.weight_g):
-            raise CollectionContractError("scale weight must be finite")
-        if (
-            type(scale.stable) is not bool
-            or type(scale.tared) is not bool
-            or type(scale.net) is not bool
-            or (scale.tared and scale.net)
-        ):
-            raise CollectionContractError("scale status must be explicit")
-        if (
-            type(scale.monotonic_ns) is not int
-            or scale.monotonic_ns < 0
-            or scale.monotonic_ns > sample.observation.metadata.monotonic_ns
-        ):
-            raise CollectionContractError("scale timestamp must precede robot state")
-        if type(scale.sequence) is not int or scale.sequence < 1:
-            raise CollectionContractError("scale sequence must be a positive integer")
-        if now_ns - scale.monotonic_ns > self._config.max_scale_age_s * 1_000_000_000:
-            raise CollectionContractError("scale sample is stale")
-        scale_delta_ns = scale.monotonic_ns - sample.observation.metadata.monotonic_ns
-        if abs(scale_delta_ns) > self._config.max_scale_skew_s * 1_000_000_000:
-            raise CollectionContractError("scale/robot sample skew exceeds tracked limit")
-        if self._last_scale_sequence is not None and scale.sequence < self._last_scale_sequence:
-            raise CollectionContractError("scale sample sequence went backward")
+        ft_wrench: tuple[float, float, float, float, float, float] | None = None
+        ft_time_delta_s: float | None = None
+        next_ft_sequence: int | None = None
+        if self._config.record_ft:
+            ft = sample.ft
+            if ft is None:
+                raise CollectionContractError("FT sample is missing")
+            if (
+                not isinstance(ft.values, tuple)
+                or len(ft.values) != 6
+                or not all(
+                    type(value) in (float, int) and math.isfinite(value) for value in ft.values
+                )
+            ):
+                raise CollectionContractError("FT wrench must contain six finite values")
+            if type(ft.monotonic_ns) is not int or ft.monotonic_ns < 0 or ft.monotonic_ns > now_ns:
+                raise CollectionContractError("FT timestamp is invalid or in the future")
+            if type(ft.sequence) is not int or ft.sequence < 1:
+                raise CollectionContractError("FT sequence must be a positive integer")
+            if now_ns - ft.monotonic_ns > self._config.max_sample_age_s * 1_000_000_000:
+                raise CollectionContractError("FT sample is stale")
+            ft_delta_ns = ft.monotonic_ns - sample.observation.metadata.monotonic_ns
+            if abs(ft_delta_ns) > self._config.max_ft_skew_s * 1_000_000_000:
+                raise CollectionContractError("FT/robot sample skew exceeds tracked limit")
+            _require_increasing_sequence(
+                ft.sequence,
+                previous=self._last_ft_sequence,
+                label="FT sample",
+            )
+            ft_wrench = tuple(ft.values)
+            ft_time_delta_s = ft_delta_ns / 1_000_000_000
+            next_ft_sequence = ft.sequence
+
+        scale_weight_g: float | None = None
+        scale_time_delta_s: float | None = None
+        scale_stable: bool | None = None
+        scale_tared: bool | None = None
+        scale_net: bool | None = None
+        next_scale_sequence: int | None = None
+        if self._config.record_scale:
+            scale = sample.scale
+            if scale is None:
+                raise CollectionContractError("scale sample is missing")
+            if type(scale.weight_g) not in (float, int) or not math.isfinite(scale.weight_g):
+                raise CollectionContractError("scale weight must be finite")
+            if (
+                type(scale.stable) is not bool
+                or type(scale.tared) is not bool
+                or type(scale.net) is not bool
+                or (scale.tared and scale.net)
+            ):
+                raise CollectionContractError("scale status must be explicit")
+            if (
+                type(scale.monotonic_ns) is not int
+                or scale.monotonic_ns < 0
+                or scale.monotonic_ns > sample.observation.metadata.monotonic_ns
+            ):
+                raise CollectionContractError("scale timestamp must precede robot state")
+            if type(scale.sequence) is not int or scale.sequence < 1:
+                raise CollectionContractError("scale sequence must be a positive integer")
+            if now_ns - scale.monotonic_ns > self._config.max_scale_age_s * 1_000_000_000:
+                raise CollectionContractError("scale sample is stale")
+            scale_delta_ns = scale.monotonic_ns - sample.observation.metadata.monotonic_ns
+            if abs(scale_delta_ns) > self._config.max_scale_skew_s * 1_000_000_000:
+                raise CollectionContractError("scale/robot sample skew exceeds tracked limit")
+            if self._last_scale_sequence is not None and scale.sequence < self._last_scale_sequence:
+                raise CollectionContractError("scale sample sequence went backward")
+            scale_weight_g = float(scale.weight_g)
+            scale_time_delta_s = scale_delta_ns / 1_000_000_000
+            scale_stable = scale.stable
+            scale_tared = scale.tared
+            scale_net = scale.net
+            next_scale_sequence = scale.sequence
 
         images: dict[str, Any] = {}
         stream_by_role = {stream.role: stream for stream in self._config.recording_camera_streams}
@@ -327,19 +363,21 @@ class SampleAssembler:
 
         self._last_observation_sequence = observation.seq
         self._last_action_sequence = action.seq
-        self._last_ft_sequence = ft.sequence
-        self._last_scale_sequence = scale.sequence
+        if next_ft_sequence is not None:
+            self._last_ft_sequence = next_ft_sequence
+        if next_scale_sequence is not None:
+            self._last_scale_sequence = next_scale_sequence
         return ValidatedSample(
             state,
             candidate_action,
             MappingProxyType(images),
-            tuple(ft.values),
-            ft_delta_ns / 1_000_000_000,
-            float(scale.weight_g),
-            scale_delta_ns / 1_000_000_000,
-            scale.stable,
-            scale.tared,
-            scale.net,
+            ft_wrench,
+            ft_time_delta_s,
+            scale_weight_g,
+            scale_time_delta_s,
+            scale_stable,
+            scale_tared,
+            scale_net,
         )
 
 
@@ -360,7 +398,13 @@ def canonical_dataset_contract(config: CollectionConfig) -> DatasetContract:
         )
         for stream in config.recording_camera_streams
     )
-    return DatasetContract(config.feature_names, config.feature_names, cameras)
+    return DatasetContract(
+        config.feature_names,
+        config.feature_names,
+        cameras,
+        include_ft=config.record_ft,
+        include_scale=config.record_scale,
+    )
 
 
 def normalize_task(value: str) -> str:

@@ -269,7 +269,7 @@ def test_cpp_packet_is_byte_exact_and_accepted_by_python(tmp_path):
         [
             "cmake",
             "-S",
-            str(ROOT / "native/xair_sidecar"),
+            str(ROOT / "native/openarm_follower"),
             "-B",
             str(build),
             "-DVLAI_L1_SAFETY_ONLY=ON",

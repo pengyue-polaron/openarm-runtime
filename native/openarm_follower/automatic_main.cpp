@@ -94,9 +94,13 @@ struct Handle {
         const bool want_grav = (!grav_env || std::string(grav_env) != "0");
         if (want_grav) {
             const char* cfg_env = std::getenv("VLAI_OPENARM_CONFIG");
+            const std::string repo_cfg =
+                "/home/nvidia/vlai-l1-runtime/configs/openarm/calibrated_openarm_params.json";
+            const std::string fallback_cfg =
+                "/home/nvidia/openarm-oss/teleop-tuning-20261209/calibrated_openarm_params.json";
             const std::string cfg_path = cfg_env
                 ? std::string(cfg_env)
-                : "/home/nvidia/openarm-oss/teleop-tuning-20261209/calibrated_openarm_params.json";
+                : (std::ifstream(repo_cfg).good() ? repo_cfg : fallback_cfg);
             const char* no_ft_env = std::getenv("VLAI_OPENARM_NO_RIGHT_FT");
             const bool no_right_ft = (no_ft_env && std::string(no_ft_env) == "1");
             try {

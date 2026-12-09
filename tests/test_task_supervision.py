@@ -138,7 +138,7 @@ def test_task_launch_uses_only_original_follower_owner_and_never_retries_enable(
     else:
         assert len(launches) == 1
         command, kwargs = launches[0]
-        assert command[3].endswith("build/xair-sidecar/vlai_l1_automatic_follower")
+        assert command[3].endswith("build/openarm-follower/vlai_l1_automatic_follower")
         assert command[5] == "task"
         assert kwargs["stdin"] == subprocess.PIPE
         assert report["disabled_verified"] is True

@@ -188,7 +188,7 @@ def run_xair_side(
     owner_uid, owner_gid = _invoking_identity()
     repo = config.path.parents[2]
     assets = repo / "build/xair-assets"
-    sidecar = repo / "build/xair-sidecar/vlai_l1_xair_sidecar"
+    sidecar = repo / "build/openarm-follower/vlai_l1_xair_sidecar"
     _verify_manifest(assets / "manifest.json", side, launch)
     for label, path in (
         ("sidecar", sidecar),

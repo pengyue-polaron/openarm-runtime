@@ -19,7 +19,7 @@ ROOT = Path(__file__).resolve().parents[1]
 
 def simulator():
     for path in (
-        ROOT / "build/xair-sidecar/vlai_l1_task_session_sim",
+        ROOT / "build/openarm-follower/vlai_l1_task_session_sim",
         ROOT / "build/task-session-safety/vlai_l1_task_session_sim",
     ):
         if path.is_file():

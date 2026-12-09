@@ -22,7 +22,14 @@ from .. import console
 
 if TYPE_CHECKING:
     from ..collection.configuration import CollectionConfig
-    from .xair import XAirStateReceiver
+    from . import TeleopStateReceiver
+
+_REPO_OPENARM_CONFIG = (
+    Path(__file__).resolve().parents[3] / "configs/openarm/calibrated_openarm_params.json"
+)
+_FALLBACK_OPENARM_CONFIG = Path(
+    "/home/nvidia/openarm-oss/teleop-tuning-20261209/calibrated_openarm_params.json"
+)
 
 DEFAULT_OPENARM_BIN = Path(
     os.environ.get(
@@ -39,7 +46,7 @@ DEFAULT_OPENARM_BRINGUP = Path(
 DEFAULT_OPENARM_CONFIG = Path(
     os.environ.get(
         "VLAI_OPENARM_CONFIG",
-        "/home/nvidia/openarm-oss/teleop-tuning-20261209/calibrated_openarm_params.json",
+        str(_REPO_OPENARM_CONFIG if _REPO_OPENARM_CONFIG.is_file() else _FALLBACK_OPENARM_CONFIG),
     )
 )
 CONTROL_SOCKET_PATH = Path("/run/vlai-l1/openarm-control.sock")
@@ -184,7 +191,7 @@ class ManagedOpenArmRuntime:
         self._pump.start()
         return self
 
-    def wait_until_ready(self, receiver: XAirStateReceiver) -> None:
+    def wait_until_ready(self, receiver: TeleopStateReceiver) -> None:
         timeout_s = self._config.system.teleoperation.startup_timeout_s
         deadline = time.monotonic() + timeout_s
         status = console.LiveStatusLine()
@@ -209,7 +216,7 @@ class ManagedOpenArmRuntime:
         finally:
             status.close()
 
-    def adjust_position(self, receiver: XAirStateReceiver) -> None:
+    def adjust_position(self, receiver: TeleopStateReceiver) -> None:
         self.require_running()
         console.step("Resetting OpenArm OSS arms to v4 desk-safe READY pose")
         timeout_s = self._config.system.teleoperation.startup_timeout_s

@@ -13,9 +13,15 @@ import pytest
 from legacy_bimanual import config as legacy_bimanual_config
 
 from vlai_l1_runtime.collection.configuration import load_collection_config
+from vlai_l1_runtime.collection.live import LiveCollectionSource
 from vlai_l1_runtime.collection.managed import (
     ManagedXAirRuntimes,
     default_runtime_factory,
+)
+from vlai_l1_runtime.collection.schema import (
+    FT_WRENCH_KEY,
+    SCALE_WEIGHT_KEY,
+    canonical_dataset_contract,
 )
 from vlai_l1_runtime.teleoperation import openarm_oss
 from vlai_l1_runtime.teleoperation.can_probe import (
@@ -197,3 +203,42 @@ def test_bimanual_policy_oap1_client_roundtrip(tmp_path: Path) -> None:
         assert math.isclose(math.degrees(q_r[7]), -15.0, abs_tol=1e-6)
     finally:
         server.close()
+
+
+def test_optional_ft_and_scale_decoupling(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setenv("VLAI_COLLECT_NO_FT", "1")
+    monkeypatch.setenv("VLAI_COLLECT_NO_SCALE", "1")
+    cfg = load_collection_config(REPO_ROOT / "configs/collection/right_only.toml")
+    assert cfg.record_ft is False
+    assert cfg.record_scale is False
+
+    features = canonical_dataset_contract(cfg).features()
+    assert FT_WRENCH_KEY not in features
+    assert SCALE_WEIGHT_KEY not in features
+    assert "observation.state" in features
+    assert "action" in features
+
+    class _DummySource:
+        def __enter__(self) -> _DummySource:
+            return self
+
+        def __exit__(self, *_a) -> None:
+            return None
+
+    class _ForbiddenSensor:
+        def __enter__(self) -> _ForbiddenSensor:
+            raise AssertionError("disabled optional sensor must not be opened")
+
+        def __exit__(self, *_a) -> None:
+            return None
+
+    live = LiveCollectionSource(
+        cfg,
+        state_source=_DummySource(),  # type: ignore[arg-type]
+        camera_source=_DummySource(),  # type: ignore[arg-type]
+        ft_source=_ForbiddenSensor(),  # type: ignore[arg-type]
+        scale_source=_ForbiddenSensor(),  # type: ignore[arg-type]
+    )
+    with live:
+        assert live._ft_source is None
+        assert live._scale_source is None

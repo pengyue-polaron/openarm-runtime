@@ -1,6 +1,8 @@
-"""VLAI L1 teleoperation adapters."""
+"""VLAI L1 teleoperation and OpenArm OSS control adapters."""
 
 from .lifecycle import remove_orphaned_xair_control_socket, run_xair_side
+from .openarm_bimanual_policy import OpenArmBimanualPolicyClient
+from .openarm_oss import ManagedOpenArmRuntime
 from .xair import (
     XAirBimanualAssembler,
     XAirDependencyReport,
@@ -15,7 +17,15 @@ from .xair import (
     xair_control_socket_path,
 )
 
+# Canonical hardware-neutral aliases for the 152-byte VL1S Unix DGRAM state stream.
+TeleopStatePacket = XAirStatePacket
+TeleopStateReceiver = XAirStateReceiver
+
 __all__ = [
+    "ManagedOpenArmRuntime",
+    "OpenArmBimanualPolicyClient",
+    "TeleopStatePacket",
+    "TeleopStateReceiver",
     "XAirBimanualAssembler",
     "XAirDependencyReport",
     "XAirSingleSideAssembler",
