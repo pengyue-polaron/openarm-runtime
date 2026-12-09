@@ -9,6 +9,10 @@ Bimanual OpenArm teleoperation, synchronized LeRobot dataset collection, Web ope
   <img alt="Zero X-Air" src="https://img.shields.io/badge/CAN_Stack-100%25_Open--Source-2D7A4F">
 </p>
 
+<p align="center">
+  <img src="docs/assets/openarm_oss/openarm_station_hero.png" alt="VLAI L1 bimanual OpenArm station in MuJoCo" width="90%">
+</p>
+
 This repository is the runtime composition root for the **VLAI L1** bimanual OpenArm station. It owns hardware configuration, CAN bring-up and motor probing, synchronized multi-sensor data collection, the local Web workspace, and policy execution—with zero closed-source X-Air SDK dependencies.
 
 ---
@@ -79,6 +83,12 @@ just stop         # Graceful v4 reverse park + verified 8/8 DISABLED (run twice 
 ```
 
 Shortcuts: `just probe`, `just teleop-left`, `just teleop-right`, `just teleop-no-ft`.
+
+<p align="center">
+  <img src="docs/assets/openarm_oss/openarm_v4_homing.gif" alt="OpenArm v4 desk-safe startup homing and reverse park animation" width="78%">
+  <br>
+  <em><strong>Desk-safe startup &amp; reverse park (<code>v4</code>).</strong> On startup (<code>--home-first</code>), arms tuck back behind the desk, curl high with +70.3 mm mesh clearance, and reach smoothly to Ready; on exit (<code>--park-on-exit</code>), they reverse cleanly back to vertical hang before verified 8/8 disable.</em>
+</p>
 
 ### 3. Data Collection (FT Sensor & Scale Optional)
 
