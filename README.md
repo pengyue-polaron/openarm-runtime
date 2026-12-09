@@ -62,8 +62,14 @@ Real-time C++ control communicates with Python and the Web UI strictly over non-
 The robot sits on a **50.0 cm** pedestal **16.0 cm** behind the front edge of the **150.8 × 75.7 × 74.6 cm** work desk, placing the tabletop at `z = +24.6 cm` above the OpenArm base (`45.2 cm` below shoulder height `69.8 cm`).
 
 - **How desk & pedestal height were selected**: Using MuJoCo forward kinematics over 150,000 valid poses within commissioned joint limits, we swept pedestal height against collision-free top-down tabletop manipulation area (requiring TCP within `0–14 cm` above the desk, wrist `≥ 5 cm` and elbow `≥ 14 cm` above the desk, and downward grasp pitch). Raising the pedestal above `50 cm` reduces reach across the tabletop; lowering it below `48.6 cm` crowds elbow and startup clearance. **`50.0 cm`** sits inside the optimal **`48.6–50.1 cm`** band.
-- **Resulting bimanual workspace**: **`0.40 m²`** total collision-free tabletop reach and **`0.11 m²`** shared bimanual overlap (`X ∈ [17.5, 47.5] cm` depth × `Y ∈ [-22.5, +22.5] cm` width).
+- **Resulting bimanual workspace**: **`137 L`** left / **`136 L`** right collision-free 3D manipulation volume above the desk, with a **`43 L`** shared bimanual core (`0.40 m²` total tabletop reach and `0.11 m²` bimanual overlap spanning `X ∈ [17.5, 47.5] cm` × `Y ∈ [-22.5, +22.5] cm`).
 - **Desk-safe startup & reverse park**: Because powered-off arms hang vertically behind the desk, startup (`--home-first`) tucks the arms back, curls them high above the desk edge (**+70.3 mm** 3D mesh clearance, **25.1 cm** max lateral reach), and reaches cleanly into Ready; shutdown (`--park-on-exit`) reverses the path back to vertical hang before verified 8/8 motor disable.
+
+<p align="center">
+  <img src="docs/assets/openarm_oss/openarm_workspace_3d.png" alt="3D volumetric bimanual workspace rendered in MuJoCo" width="100%">
+  <br>
+  <em><strong>3D bimanual reachable workspace.</strong> Collision-free 3D manipulation shells above the work desk extracted from 220,000 MuJoCo forward-kinematics samples (left arm 137 L, right arm 136 L, shared bimanual overlap core 43 L).</em>
+</p>
 
 <p align="center">
   <img src="docs/assets/openarm_oss/fig3_workspace_and_desk_height.png" alt="Bimanual tabletop workspace, pedestal height selection, and side homing profile" width="100%">
