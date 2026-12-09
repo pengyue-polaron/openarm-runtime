@@ -57,11 +57,12 @@ int main(int argc,char** argv) {
             const auto dt=static_cast<double>(now-previous_ns)/1e9;
             for(std::size_t i=0;i<8;++i) {
                 // Optional test plant follows the PREVIOUS sent reference with
-                // a bounded kinematic slew. This is not motor/rigid-body physics
-                // and never modifies production measured-speed protection.
+                // a kinematic slew defined by the legacy diagnostic speed values.
+                // This is a simulation fixture without motor or rigid-body physics.
                 double step=(bounded_slew ? last_reference[i] : target[i])-previous[i];
-                if(bounded_slew) {
-                    const double maximum=.8*input.spec.motors[i].speed_deg_s*dt;
+                const double speed_limit=input.spec.motors[i].speed_deg_s;
+                if(bounded_slew && speed_limit>0) {
+                    const double maximum=.8*speed_limit*dt;
                     step=std::clamp(step,-maximum,maximum);
                 }
                 previous[i]+=step;
@@ -72,7 +73,7 @@ int main(int argc,char** argv) {
             guard.check_command(now,feedback,target);
             ++cycles;frames+=8;last_reference=target;previous_ns=now;
             task.mark_sent();
-            vlai_l1::task_output(task,feedback,target);
+            vlai_l1::task_output(task,feedback,target,guard.torque_warnings());
             deadline+=period;
             std::this_thread::sleep_until(std::chrono::steady_clock::time_point(std::chrono::nanoseconds(deadline)));
         }

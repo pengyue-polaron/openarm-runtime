@@ -27,20 +27,54 @@ def simulator():
     pytest.skip("hardware-free vlai_l1_task_session_sim has not been built")
 
 
-@pytest.mark.parametrize("recorded", [False, True], ids=["synthetic64", "recorded32"])
+@pytest.mark.parametrize("suffix", ["warn ignore", "warn", "warn stop trailing", "ignore stop"])
+def test_native_rejects_invalid_warning_modes_before_enable(tmp_path, suffix):
+    config = load_system_config(ROOT / "configs/system/vlai_l1.toml")
+    policy = json.loads((ROOT / "configs/tasks/pour_follower_control.json").read_text())
+    task = SimpleNamespace(settings={"observation_max_age_s": 1.5, "producer_timeout_s": 0.5})
+    lines = render_task_spec(config, policy, task).splitlines()
+    assert lines[0] == "VLAI_RIGHT_FOLLOWER_TASK_V6"
+    lines[-1] = " ".join(lines[-1].split()[:3]) + " " + suffix
+    spec = tmp_path / "spec.txt"
+    spec.write_text("\n".join(lines) + "\n")
+    pose = tmp_path / "pose.txt"
+    pose.write_text("0 0 0 0 0 0 0 0\n")
+    result = subprocess.run(
+        [str(simulator()), str(spec), str(pose)], capture_output=True, text=True, timeout=5
+    )
+    assert result.returncode != 0
+    terminal = json.loads(result.stdout)
+    assert terminal["enable_calls"] == 0
+    assert terminal["command_frames"] == 0
+
+
+@pytest.mark.parametrize(
+    ("recorded", "torque_warn", "torque_grace"),
+    [(False, False, False), (True, False, False), (True, True, False), (True, False, True)],
+    ids=["synthetic64", "recorded32", "recorded32-torque-warn", "recorded32-torque-grace"],
+)
 def test_task_controller_native_process_policy_clock_then_persistent_return_hold(
-    tmp_path, recorded
+    tmp_path, recorded, torque_warn, torque_grace, monkeypatch
 ):
+    from vlai_l1_runtime.teleoperation.task_status_writer import TaskStatusWriter
+
     binary = simulator()
     config = load_system_config(ROOT / "configs/system/vlai_l1.toml")
     manifest = json.loads((ROOT / "configs/tasks/push-distance.json").read_text())
     policy = json.loads((ROOT / manifest["automatic_policy"]).read_text())
+    if torque_warn:
+        policy["torque_limit_action"] = "warn"
+    if torque_grace:
+        policy["torque_grace_seconds"] = 0.1
+        policy["torque_hard_limit_ratio"] = 1.1
     fixture = json.loads((ROOT / "tests/fixtures/recorded_policy_20261109.json").read_text())
     initial = fixture["start_deg"] if recorded else [0.0] * 8
     action_count = 32 if recorded else 64
     task = SimpleNamespace(
         prompt="将方块向前推动10厘米",
         distance_cm=10,
+        target_mass_g=None,
+        target_metadata={"distance_cm": 10},
         id="offline-push-distance",
         root=tmp_path,
         start_pose=tmp_path / "pose.json",
@@ -52,6 +86,14 @@ def test_task_controller_native_process_policy_clock_then_persistent_return_hold
             "arrival_tolerance_deg": manifest["settings"]["arrival_tolerance_deg"],
         },
     )
+    if torque_warn:
+        task.settings.update(
+            arrival_mode="settled",
+            arrival_settle_seconds=0.5,
+            arrival_settle_speed_deg_s=3.0,
+            arrival_settle_span_deg=0.3,
+            arrival_timeout_s=5.0,
+        )
     calls = []
 
     def predict():
@@ -83,6 +125,15 @@ def test_task_controller_native_process_policy_clock_then_persistent_return_hold
         stdout=subprocess.PIPE,
         stderr=subprocess.PIPE,
     )
+    write_status = TaskStatusWriter._write
+
+    def slow_disk(self, snapshot):
+        time.sleep(0.25)  # exceeds the unchanged 100 ms feedback freshness limit
+        write_status(self, snapshot)
+
+    monkeypatch.setattr(TaskStatusWriter, "_write", slow_disk)
+    status_writer = TaskStatusWriter(tmp_path)
+    last_status = 0.0
     selector = selectors.DefaultSelector()
     selector.register(child.stdout, selectors.EVENT_READ)
     buffer = b""
@@ -116,6 +167,9 @@ def test_task_controller_native_process_policy_clock_then_persistent_return_hold
                     if event["state"] == "task_state":
                         states.append(event)
                         controller.on_state(event)
+            if time.monotonic() - last_status >= 0.1:
+                status_writer.submit(controller.status())
+                last_status = time.monotonic()
             assert controller.phase != "policy_rejected_hold", controller.status()
             if controller.phase == "returned_hold":
                 returned_at = returned_at or time.monotonic()
@@ -156,10 +210,25 @@ def test_task_controller_native_process_policy_clock_then_persistent_return_hold
             assert list(targets.values()) == fixture["actions"]
         application_times = [event["monotonic_ns"] for event in applied.values()]
         applied_span_s = (application_times[-1] - application_times[0]) / 1e9
-        assert abs(applied_span_s - (action_count - 1) / 30) < 0.05
-        assert max(event["policy_gap_count"] for event in states) == 0
+        # Serial inference deliberately holds between chunks; the 30 Hz clock
+        # remains exact within each chunk, not across inference waits.
+        for offset in range(0, action_count, 32):
+            times = application_times[offset : offset + 32]
+            assert abs((times[-1] - times[0]) / 1e9 - (len(times) - 1) / 30) < 0.05
+        assert max(event["policy_gap_count"] for event in states) == action_count // 32 - 1
+        sequences = list(targets)
+        for index, request_time in enumerate(calls[1:], start=1):
+            previous_last = sequences[index * 32 - 1]
+            assert any(
+                event["phase"] == "holding"
+                and event["completed_sequence"] >= previous_last
+                and event["monotonic_ns"] <= request_time
+                for event in states
+            ), "prediction began before the previous chunk completed"
         assert not controller.shutdown_requested
         assert child.poll() is None
+        assert status_writer.statistics()["maximum_write_s"] >= 0.25
+        assert status_writer.statistics()["snapshots_coalesced"] > 0
         child.stdin.close()  # Explicit test teardown; EOF is a native fault.
         remainder = child.stdout.read()
         stderr = child.stderr.read().decode()
@@ -211,6 +280,7 @@ def test_task_controller_native_process_policy_clock_then_persistent_return_hold
         if child.poll() is None:
             child.terminate()
             child.wait(timeout=3)
+        status_writer.finish({"phase": "stopped", "active": False})
 
 
 def test_parking_native_process_holds_then_returns_without_model(tmp_path, monkeypatch):
@@ -228,6 +298,8 @@ def test_parking_native_process_holds_then_returns_without_model(tmp_path, monke
     task = SimpleNamespace(
         prompt="将方块向前推动10厘米",
         distance_cm=10,
+        target_mass_g=None,
+        target_metadata={"distance_cm": 10},
         id="parking-simulation",
         start_pose=tmp_path / "pose.json",
         pose={"follower_deg": dict.fromkeys(FEATURES, 0.0)},

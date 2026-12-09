@@ -585,7 +585,7 @@ int run(const Options& options, vlai_l1::PassiveFeedbackLog* feedback_log) {
     vlai_l1::configure_fifo_priority_cap(options.rt_priority);
     vlai_l1::set_and_require_all_threads_fifo(options.rt_priority, 1);
     DatagramPublisher publisher(options.state_socket, options.side, options.publish_hz);
-    vlai_l1::CanHealthMonitor can_health({options.leader_can, options.follower_can});
+    vlai_l1::CanHealthMonitor can_health({options.leader_can, options.follower_can}, true);
     StateSlot slot;
     vlai_l1::JointSafetyMonitor joint_safety(options.side, options.joint_safety);
     TeleopHandle handle;

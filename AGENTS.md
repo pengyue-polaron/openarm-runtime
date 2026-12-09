@@ -18,6 +18,9 @@ code when needed; do not routinely load historical notes or archived guides.
 4. **Scope requirements to the task.** Check only needed devices and inputs.
    Unused peripherals, future APIs and old experiments are not general gates.
    Parameters belong in config/code and can be changed within the authorized task.
+   Do not impose action counts, time limits, or other arbitrary cutoffs on live
+   policy runs unless the user explicitly requests them. For continuous runs,
+   omit the action count and retain the existing motor and fault protections.
 5. **Recover using logs.** Bounded software retries/restarts are allowed without
    disturbing live motor ownership. Do not blindly re-enable motors after faults.
    Diagnose with relevant logs; do not create extra evidence packages, hash

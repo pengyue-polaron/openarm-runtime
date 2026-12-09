@@ -11,6 +11,45 @@ from vlai_l1_runtime.teleoperation.automatic import render_native_spec
 ROOT = Path(__file__).resolve().parents[1]
 
 
+def test_legacy_tracking_option_does_not_change_task_spec():
+    config = load_system_config(ROOT / "configs/system/vlai_l1.toml")
+    policy = json.loads((ROOT / "configs/tasks/pour_follower_control.json").read_text())
+    task = SimpleNamespace(settings={"observation_max_age_s": 1.5, "producer_timeout_s": 0.5})
+    spec = render_task_spec(config, policy, task)
+    policy["tracking_error_action"] = "warn"
+    assert render_task_spec(config, policy, task) == spec
+
+
+def test_pouring_torque_warn_and_all_gains_match_collection():
+    config = load_system_config(ROOT / "configs/system/vlai_l1.toml")
+    policy = json.loads((ROOT / "configs/tasks/pour_follower_control.json").read_text())
+    assert policy["torque_limit_action"] == "warn"
+    assert policy["position_gains"]["kp"] == list(config.control["follower"].kp)
+    assert policy["position_gains"]["kd"] == list(config.control["follower"].kd)
+    task = SimpleNamespace(settings={"observation_max_age_s": 1.5, "producer_timeout_s": 0.5})
+    warn = render_task_spec(config, policy, task).splitlines()
+    policy.pop("torque_limit_action")
+    stop = render_task_spec(config, policy, task).splitlines()
+    assert warn[0] == "VLAI_RIGHT_FOLLOWER_TASK_V6"
+    assert warn[-1].split()[-2:] == ["warn", "stop"]
+    assert stop[-1].split()[-2:] == ["stop", "stop"]
+    assert warn[1:-1] == stop[1:-1]
+    for i in range(8):
+        assert list(map(float, warn[3 + i].split()[8:10])) == [
+            config.control["follower"].kp[i],
+            config.control["follower"].kd[i],
+        ]
+
+
+@pytest.mark.parametrize("bad", [True, None, "ignore", "", 1])
+def test_invalid_torque_action_rejected_before_launch(bad):
+    config = load_system_config(ROOT / "configs/system/vlai_l1.toml")
+    policy = json.loads((ROOT / "configs/tasks/pour_follower_control.json").read_text())
+    policy["torque_limit_action"] = bad
+    with pytest.raises(ValueError, match="torque_limit_action"):
+        render_task_spec(config, policy, SimpleNamespace())
+
+
 def test_task_gains_change_only_j7_and_preserve_diagnostic_and_guards():
     config = load_system_config(ROOT / "configs/system/vlai_l1.toml")
     policy = json.loads((ROOT / "configs/tasks/right_follower_control.json").read_text())

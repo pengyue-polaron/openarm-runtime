@@ -57,16 +57,19 @@ void set_and_require_all_threads_fifo(int priority, std::size_t minimum_thread_c
 void require_all_threads_fifo(int priority, std::size_t minimum_thread_count);
 
 void require_can_health(const std::string& interface, const CanHealthSnapshot& baseline,
-                        const CanHealthSnapshot& current);
+                        const CanHealthSnapshot& current, bool allow_single_receive_error = false);
+void require_can_operational(const std::string& interface, const CanHealthSnapshot& baseline,
+                             const CanHealthSnapshot& current);
 
 class CanHealthMonitor {
 public:
-    explicit CanHealthMonitor(std::vector<std::string> interfaces);
+    explicit CanHealthMonitor(std::vector<std::string> interfaces,
+                              bool warn_on_transient_errors = false);
     CanHealthMonitor(const CanHealthMonitor&) = delete;
     CanHealthMonitor& operator=(const CanHealthMonitor&) = delete;
     ~CanHealthMonitor();
 
-    void check();
+    void check(bool allow_single_receive_error = false);
 
 private:
     CanHealthSnapshot read(const std::string& interface);
@@ -75,6 +78,8 @@ private:
     std::uint32_t sequence_ = 0;
     std::vector<std::string> interfaces_;
     std::unordered_map<std::string, CanHealthSnapshot> baselines_;
+    std::unordered_map<std::string, CanHealthSnapshot> previous_;
+    bool warn_on_transient_errors_ = false;
 };
 
 }  // namespace vlai_l1

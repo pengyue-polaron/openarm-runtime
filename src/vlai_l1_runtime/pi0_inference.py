@@ -22,6 +22,10 @@ from .contracts import NamedJointVector, feature_names_for_sides
 FEATURES = feature_names_for_sides(("right",))
 
 
+class ObservationAlignmentError(ValueError):
+    """A frame set has no time-aligned state; source faults are separate errors."""
+
+
 @dataclass(frozen=True)
 class Pi0Spec:
     endpoint: str
@@ -89,21 +93,60 @@ class Pi0Observation:
 class Pi0ObservationBuilder:
     """Keep capture timestamps and enforce exact right-arm/camera identity."""
 
-    def __init__(self, config: SystemConfig, spec: Pi0Spec, *, task: str, distance_cm: float):
+    def __init__(
+        self,
+        config: SystemConfig,
+        spec: Pi0Spec,
+        *,
+        task: str,
+        distance_cm: float | None = None,
+        target_mass_g: float | None = None,
+        target_force_n: float | None = None,
+        allow_language_only: bool = False,
+    ):
         if not isinstance(task, str) or not task.strip() or task != task.strip():
             raise ValueError("a nonempty normalized task is required")
-        if (
-            type(distance_cm) not in (int, float)
-            or not math.isfinite(distance_cm)
-            or distance_cm <= 0
+        quantities = [
+            value for value in (distance_cm, target_mass_g, target_force_n) if value is not None
+        ]
+        if len(quantities) != 1 and not (allow_language_only and not quantities):
+            raise ValueError("exactly one distance_cm, target_mass_g or target_force_n required")
+        for value in quantities:
+            if type(value) not in (int, float) or not math.isfinite(value) or value <= 0:
+                raise ValueError("distance, mass or force must be finite and positive")
+        self.language_only = not quantities
+        if target_force_n is not None and (
+            target_force_n not in (3, 6, 9)
+            or task != f"Push the spring to a contact force of {target_force_n:g} N."
         ):
-            raise ValueError("distance_cm must be finite and positive")
+            raise ValueError("Contact Force prompt and target must match the trained task")
         self.config, self.spec, self.task, self.distance_cm = config, spec, task, distance_cm
+        self.target_mass_g = target_mass_g
+        self.target_force_n = target_force_n
         self._camera_specs = {s.role: s for s in config.cameras.streams if s.enabled}
         if not {"agent", "wrist_right"} <= set(self._camera_specs):
             raise ValueError("pi0 requires configured agent and right wrist cameras")
         self._last_state = None
         self._last_cameras = {}
+
+    def validate_camera_timestamps(self, cameras, *, now_ns):
+        """Check source health before temporal matching; never advance accepted state."""
+        candidates = {}
+        for role in ("agent", "wrist_right"):
+            if role not in cameras:
+                raise ValueError(f"missing camera: {role}")
+            frame = cameras[role].metadata
+            if frame.role != role or frame.device_id != self._camera_specs[role].device_id:
+                raise ValueError(f"camera physical identity mismatch: {role}")
+            self._fresh(frame.monotonic_ns, now_ns, self.config.cameras.max_age_s)
+            prior = self._last_cameras.get(role)
+            candidate = (frame.stream_epoch, frame.source_sequence, frame.monotonic_ns)
+            if prior is not None and (
+                candidate[0] != prior[0] or candidate[1] <= prior[1] or candidate[2] <= prior[2]
+            ):
+                raise ValueError(f"camera restarted or source did not increase: {role}")
+            candidates[role] = candidate
+        return candidates
 
     def build(self, state: NamedJointVector, cameras: dict, *, now_ns: int) -> Pi0Observation:
         import numpy as np
@@ -124,29 +167,28 @@ class Pi0ObservationBuilder:
         for name, low, high in zip(FEATURES[:7], limits.min_deg, limits.max_deg, strict=True):
             if not low <= state.values[name] <= high:
                 raise ValueError(f"observed joint outside tracked bounds: {name}")
-        images, sources, candidate_cameras = {}, [metadata.monotonic_ns], {}
+        candidate_cameras = self.validate_camera_timestamps(cameras, now_ns=now_ns)
+        images, sources = {}, [metadata.monotonic_ns]
         for role, key in (("agent", "image"), ("wrist_right", "wrist_image")):
-            if role not in cameras:
-                raise ValueError(f"missing camera: {role}")
             sample, camera_spec = cameras[role], self._camera_specs[role]
             frame = sample.metadata
-            if frame.role != role or frame.device_id != camera_spec.device_id:
-                raise ValueError(f"camera physical identity mismatch: {role}")
-            self._fresh(frame.monotonic_ns, now_ns, self.config.cameras.max_age_s)
-            prior = self._last_cameras.get(role)
-            candidate = (frame.stream_epoch, frame.source_sequence, frame.monotonic_ns)
-            if prior is not None and (
-                candidate[0] != prior[0] or candidate[1] <= prior[1] or candidate[2] <= prior[2]
-            ):
-                raise ValueError(f"camera restarted or source did not increase: {role}")
             image = np.asarray(sample.image)
             if image.dtype != np.uint8 or image.shape != (camera_spec.height, camera_spec.width, 3):
                 raise ValueError(f"configured RGB uint8 camera shape required: {role}")
+            if (
+                (self.target_force_n is not None or self.language_only)
+                and camera_spec.crop is not None
+            ):
+                x, y, width, height = camera_spec.crop.xywh
+                image = image[y : y + height, x : x + width]
             images[key] = self._resize(image)
             sources.append(frame.monotonic_ns)
-            candidate_cameras[role] = candidate
         if max(sources) - min(sources) > round(self.config.cameras.max_pair_skew_s * 1e9):
-            raise ValueError("image/joint source timestamp skew exceeds tracked camera skew")
+            raise ObservationAlignmentError(
+                "image/joint source timestamp skew exceeds tracked camera skew: "
+                f"joint_ns={sources[0]}, agent_ns={sources[1]}, wrist_ns={sources[2]}, "
+                f"skew_ms={(max(sources) - min(sources)) / 1e6:.3f}"
+            )
         values = np.asarray([state.values[name] for name in FEATURES], dtype=np.float32)
         if not np.isfinite(values).all():
             raise ValueError("joint state cannot be represented as finite float32")
@@ -156,8 +198,14 @@ class Pi0ObservationBuilder:
             "prompt": self.task,
             "joint_names": list(FEATURES),
             "position_unit": "degree",
-            "target_distance_cm": self.distance_cm,
         }
+        if self.target_force_n is not None:
+            payload["target_force_n"] = self.target_force_n
+        elif self.target_mass_g is not None:
+            payload["target_mass_g"] = self.target_mass_g
+            payload["quantity_normalized"] = self.target_mass_g / 100
+        elif not self.language_only:
+            payload["target_distance_cm"] = self.distance_cm
         self._last_state, self._last_cameras = current, candidate_cameras
         return Pi0Observation(payload, min(sources), metadata.source_sequence)
 

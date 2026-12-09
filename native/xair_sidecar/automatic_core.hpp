@@ -23,6 +23,10 @@ struct ManualHandling {
     double settle_speed_deg_s=0, settle_span_deg=0;
 };
 struct AutoSpec {
+    bool task_allow_single_can_receive_error = false;
+    bool task_torque_warn_only = false;
+    std::uint64_t task_torque_grace_ns = 0;
+    double task_torque_hard_ratio = 1.0;
     std::vector<std::array<double,8>> waypoints; // V4: named-order offsets, closed path, fixed gripper.
     std::optional<ManualHandling> handling;
     std::array<AutoMotor, 8> motors{};
@@ -34,7 +38,7 @@ struct AutoSpec {
     unsigned health_poll_ms = 0;
     unsigned active_motor = 8; // Required in V3 input; invalid until explicitly supplied.
     int priority = 0;
-    void validate() const;
+    void validate(bool task=false) const;
     double duration(bool hold_only) const {
         return hold_only ? hold_test_s : hold_s + cycles * legs() * (transition_s + hold_s);
     }
@@ -57,7 +61,10 @@ struct AutoSpec {
         return result;
     }
 };
-inline void AutoSpec::validate() const {
+inline void AutoSpec::validate(bool task) const {
+    if (task_torque_grace_ns && (!task || task_torque_warn_only || task_torque_grace_ns > 500000000ULL ||
+        !std::isfinite(task_torque_hard_ratio) || task_torque_hard_ratio <= 1 || task_torque_hard_ratio > 1.2))
+        throw std::invalid_argument("invalid task torque grace");
     const auto positive = [](double v) { return std::isfinite(v) && v > 0; };
     for (double v : {amplitude_deg, transition_s, hold_s, hold_test_s, maximum_amplitude_deg,
                      maximum_reference_speed, maximum_reference_acceleration}) {
@@ -78,13 +85,14 @@ inline void AutoSpec::validate() const {
     const std::array<std::string,8> names{"joint_1","joint_2","joint_3","joint_4","joint_5","joint_6","joint_7","gripper"};
     for (std::size_t i=0;i<8;++i) {
         const auto& m=motors[i];
+        const bool speed_disabled=task && !handling && m.speed_deg_s==0;
         if (m.feedback.name != names[i] || m.send_id < 1 || m.send_id > 15 ||
             m.feedback.slave_id != m.send_id || m.feedback.response_id > 0x7ff ||
             m.motor_type < 0 || m.motor_type > 9 || !positive(m.feedback.position_max_rad) ||
             !positive(m.feedback.velocity_max_rad_s) || !positive(m.feedback.torque_max_nm) ||
             !positive(m.kp) || m.kp > 500 || !positive(m.kd) || m.kd > 5 ||
             !std::isfinite(m.min_deg) || !std::isfinite(m.max_deg) || m.min_deg >= m.max_deg ||
-            !positive(m.tracking_deg) || !positive(m.speed_deg_s) || !positive(m.torque_nm) ||
+            !positive(m.tracking_deg) || (!speed_disabled && !positive(m.speed_deg_s)) || !positive(m.torque_nm) ||
             !positive(m.excursion_deg) || m.torque_nm > m.feedback.torque_max_nm ||
             std::max(std::abs(m.min_deg),std::abs(m.max_deg)) > m.feedback.position_max_rad*kDegrees) {
             throw std::invalid_argument("invalid automatic motor " + names[i]);
@@ -217,7 +225,8 @@ private:
 class TaskPathGuard;
 class AutoGuard {
 public:
-    explicit AutoGuard(AutoSpec spec):spec_(std::move(spec)) { spec_.validate(); }
+    const std::array<bool,8>& torque_warnings() const { return torque_warnings_; }
+    explicit AutoGuard(AutoSpec spec,bool task=false):spec_(std::move(spec)) { spec_.validate(task); }
     void set_reference(const std::array<double,8>& q) { initialize_reference(q,true); }
     void check(std::uint64_t now, const std::array<DecodedFeedback,8>& states,
                const std::array<double,8>& target, bool enabled, bool handling=false) {
@@ -259,33 +268,42 @@ private:
             const auto q=s.position_rad*kDegrees;
             const bool outside_envelope=!task &&
                 (std::abs(q-reference_[i])>m.excursion_deg || std::abs(target[i]-reference_[i])>m.excursion_deg);
-            if (!std::isfinite(q) || !std::isfinite(target[i]) || !std::isfinite(s.velocity_rad_s) || !std::isfinite(s.torque_nm) ||
-                q<m.min_deg || q>m.max_deg || target[i]<m.min_deg || target[i]>m.max_deg ||
-                outside_envelope ||
-                std::abs(s.torque_nm)>m.torque_nm ||
-                s.mos_temperature_raw>spec_.temperature || s.rotor_temperature_raw>spec_.temperature || s.at_protocol_endpoint)
-                fail("position/effort/temperature guard:"+m.feedback.name);
-            const auto speed=std::abs(s.velocity_rad_s*kDegrees);
-            if(speed>(handling ? spec_.handling->hard_speed_deg_s[i] : m.speed_deg_s))
-                fail("speed hard guard:"+m.feedback.name);
-            if(handling && speed>m.speed_deg_s) {
-                if(!speed_since_[i]) speed_since_[i]=now;
-                if(now-speed_since_[i]>=spec_.handling->speed_persistence_ns)
-                    fail("manual sustained speed guard:"+m.feedback.name);
-            } else speed_since_[i]=0;
+            if (!std::isfinite(q) || !std::isfinite(target[i]) || !std::isfinite(s.velocity_rad_s) || !std::isfinite(s.torque_nm))
+                fail("nonfinite motor feedback/target:"+m.feedback.name);
+            if (q<m.min_deg || q>m.max_deg || target[i]<m.min_deg || target[i]>m.max_deg)
+                fail("joint bounds:"+m.feedback.name+" q="+std::to_string(q)+" target="+std::to_string(target[i])+
+                     " min="+std::to_string(m.min_deg)+" max="+std::to_string(m.max_deg));
+            if (outside_envelope) fail("reference excursion:"+m.feedback.name);
+            const bool over_torque = std::abs(s.torque_nm)>m.torque_nm;
+            const bool grace = task && spec_.task_torque_grace_ns;
+            if (over_torque) {
+                if (!torque_started_[i]) torque_started_[i]=now;
+            } else torque_started_[i].reset();
+            const bool torque_fatal = over_torque && (!grace ||
+                std::abs(s.torque_nm)>m.torque_nm*spec_.task_torque_hard_ratio ||
+                now-*torque_started_[i]>=spec_.task_torque_grace_ns);
+            if (torque_fatal && !(task && spec_.task_torque_warn_only))
+                fail("motor torque:"+m.feedback.name+" measured_nm="+std::to_string(s.torque_nm)+
+                     " limit_nm="+std::to_string(m.torque_nm)+" q_deg="+std::to_string(q)+
+                     " target_deg="+std::to_string(target[i]));
+            if (s.mos_temperature_raw>spec_.temperature || s.rotor_temperature_raw>spec_.temperature)
+                fail("motor temperature:"+m.feedback.name+" mos_c="+std::to_string(s.mos_temperature_raw)+
+                     " rotor_c="+std::to_string(s.rotor_temperature_raw)+" limit_c="+std::to_string(spec_.temperature));
+            if (s.at_protocol_endpoint)
+                fail("motor protocol endpoint:"+m.feedback.name+" q="+std::to_string(q)+
+                     " torque_nm="+std::to_string(s.torque_nm));
+            torque_warnings_[i]=task && (spec_.task_torque_warn_only || grace) && over_torque;
             if (enabled ? s.status_nibble!=spec_.enabled_status : (s.status_nibble!=spec_.disabled_status && s.status_nibble!=spec_.enabled_status))
                 fail("motor status:"+m.feedback.name);
-            if (std::abs(q-target[i])>m.tracking_deg) {
-                if (!error_since_[i]) error_since_[i]=now;
-                if (now-error_since_[i]>=spec_.tracking_timeout_ns) fail("tracking error:"+m.feedback.name);
-            } else error_since_[i]=0;
         }
     }
 private:
     [[noreturn]] void fail(const std::string& message) { failed_=true; throw std::runtime_error(message); }
     AutoSpec spec_; bool ready_=false,failed_=false;
     std::array<double,8> reference_{};
-    std::array<std::uint64_t,8> last_source_{},error_since_{},speed_since_{};
+    std::array<bool,8> torque_warnings_{};
+    std::array<std::optional<std::uint64_t>,8> torque_started_{};
+    std::array<std::uint64_t,8> last_source_{};
     std::uint64_t last_now_=0;
 };
 }

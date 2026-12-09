@@ -222,6 +222,39 @@ def test_failed_recapture_keeps_existing_pose(monkeypatch, tmp_path):
     assert output.read_text() == "old pose"
 
 
+@pytest.mark.parametrize("failed", [False, True])
+def test_idle_capture_preserves_separate_tasks_and_failed_capture(monkeypatch, tmp_path, failed):
+    from vlai_l1_runtime import parking_pose, start_pose
+
+    config_path = tmp_path / "configs/system/vlai_l1.toml"
+    config_path.parent.mkdir(parents=True)
+    config_path.write_bytes(CONFIG.path.read_bytes())
+    config = load_system_config(config_path)
+    output = tmp_path / "data/start_poses/push-distance.json"
+    output.parent.mkdir(parents=True)
+    output.write_text("old pose")
+    other = output.with_name("pour-mass-unified.json")
+    other.write_text("separate pouring pose")
+    measured = parking_pose.load_parking_pose(CONFIG)
+
+    def read(_config):
+        if failed:
+            raise PoseCaptureError("no stationary feedback")
+        return measured
+
+    monkeypatch.setattr(parking_pose, "read_idle_follower_pose", read)
+    if failed:
+        with pytest.raises(PoseCaptureError, match="no stationary"):
+            start_pose.capture_idle_pose(config, task_id="push-distance", replace=True)
+        assert output.read_text() == "old pose"
+    else:
+        record = start_pose.capture_idle_pose(config, task_id="push-distance", replace=True)
+        start_pose.validate_pose_record(config, "push-distance", record)
+        assert record["follower_deg"] == measured["follower_deg"]
+        assert record["source"] == "idle_right_follower_readonly_feedback"
+    assert other.read_text() == "separate pouring pose"
+
+
 def test_failed_atomic_replacement_preserves_old_pose(monkeypatch, tmp_path):
     import json
 

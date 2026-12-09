@@ -63,6 +63,16 @@ def test_real_contract_preserves_degrees_rgb_and_capture_time():
     assert result.payload["target_distance_cm"] == 20
 
 
+def test_language_only_observation_uses_collection_crop_and_omits_numeric_targets():
+    predictor = Pi0ObservationBuilder(
+        CONFIG, SPEC, task="Wipe the whiteboard.", allow_language_only=True
+    )
+    payload = predictor.build(state(), images(), now_ns=NS).payload
+    assert payload["prompt"] == "Wipe the whiteboard."
+    assert tuple(payload["image"][0, 0]) == (10, 20, 30)
+    assert not {"target_distance_cm", "target_mass_g", "target_force_n"} & payload.keys()
+
+
 @pytest.mark.parametrize("delta", [-1, round(CONFIG.teleoperation.state_timeout_s * 1e9) + 1])
 def test_stale_or_future_state_is_rejected(delta):
     with pytest.raises(ValueError, match="future or stale"):

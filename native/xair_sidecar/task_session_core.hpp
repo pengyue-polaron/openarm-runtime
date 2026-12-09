@@ -44,7 +44,7 @@ class TaskSession {
 public:
     TaskSession(const AutoSpec& spec, TaskLimits limits, std::array<double,8> initial,
                 std::uint64_t now):spec_(spec),limits_(limits),initial_(initial),q_(initial),last_now_(now),last_input_(now) {
-        spec_.validate();limits_.validate();check_endpoint(initial_);
+        spec_.validate(true);limits_.validate();check_endpoint(initial_);
     }
     void accept(const TaskCommand& c,std::uint64_t now) {
         advance(now);
@@ -181,11 +181,12 @@ private:
     bool active_sent_=false;
     std::string operation_;
 };
-// Task motion uses original hard joint bounds. All measured protection stays
-// in AutoGuard; the historical diagnostic excursion is not a policy limit.
+// Task motion uses original hard joint bounds. AutoGuard checks measured
+// feedback using the task's per-joint limits.
 class TaskPathGuard {
 public:
-    TaskPathGuard(const AutoSpec& spec,const std::array<double,8>& initial):guard_(spec) {
+    const std::array<bool,8>& torque_warnings() const { return guard_.torque_warnings(); }
+    TaskPathGuard(const AutoSpec& spec,const std::array<double,8>& initial):guard_(spec,true) {
         guard_.initialize_reference(initial,false);
     }
     void check_initial(std::uint64_t now,const std::array<DecodedFeedback,8>& states,

@@ -18,6 +18,7 @@
 #include <cstring>
 #include <filesystem>
 #include <iomanip>
+#include <iostream>
 #include <sstream>
 #include <stdexcept>
 #include <system_error>
@@ -249,14 +250,15 @@ void set_and_require_all_threads_fifo(int priority, std::size_t minimum_thread_c
 }
 
 void require_can_health(const std::string& interface, const CanHealthSnapshot& baseline,
-                        const CanHealthSnapshot& current) {
+                        const CanHealthSnapshot& current, bool allow_single_receive_error) {
     if (baseline.state != CAN_STATE_ERROR_ACTIVE || baseline.live_errors.txerr != 0 ||
         baseline.live_errors.rxerr != 0) {
         throw std::runtime_error(interface + " CAN baseline is unhealthy: " +
                                  can_health_detail(baseline));
     }
+    const unsigned max_rx_errors = allow_single_receive_error ? 1U : 0U;
     if (current.state != CAN_STATE_ERROR_ACTIVE || current.live_errors.txerr != 0 ||
-        current.live_errors.rxerr != 0) {
+        current.live_errors.rxerr > max_rx_errors) {
         throw std::runtime_error(interface + " CAN live health failed: " +
                                  can_health_detail(current));
     }
@@ -272,8 +274,25 @@ void require_can_health(const std::string& interface, const CanHealthSnapshot& b
     }
 }
 
-CanHealthMonitor::CanHealthMonitor(std::vector<std::string> interfaces)
-    : interfaces_(std::move(interfaces)) {
+void require_can_operational(const std::string& interface, const CanHealthSnapshot& baseline,
+                             const CanHealthSnapshot& current) {
+    // An isolated error while the controller remains ERROR-ACTIVE is recoverable.
+    // State deterioration, bus-off/restart, or a new warning/passive episode is not.
+    require_can_health(interface, baseline, baseline);
+    if (current.state != CAN_STATE_ERROR_ACTIVE ||
+        current.cumulative.error_warning != baseline.cumulative.error_warning ||
+        current.cumulative.error_passive != baseline.cumulative.error_passive ||
+        current.cumulative.bus_off != baseline.cumulative.bus_off ||
+        current.cumulative.restarts != baseline.cumulative.restarts) {
+        throw std::runtime_error(interface + " CAN live health failed: " +
+                                 can_health_detail(current));
+    }
+}
+
+CanHealthMonitor::CanHealthMonitor(std::vector<std::string> interfaces,
+                                   bool warn_on_transient_errors)
+    : interfaces_(std::move(interfaces)),
+      warn_on_transient_errors_(warn_on_transient_errors) {
     if (interfaces_.empty()) {
         throw std::invalid_argument("CAN health monitor requires at least one interface");
     }
@@ -305,6 +324,7 @@ CanHealthMonitor::CanHealthMonitor(std::vector<std::string> interfaces)
             const auto snapshot = read(interface);
             require_can_health(interface, snapshot, snapshot);
             baselines_.emplace(interface, snapshot);
+            previous_.emplace(interface, snapshot);
         }
     } catch (...) {
         ::close(socket_);
@@ -319,9 +339,30 @@ CanHealthMonitor::~CanHealthMonitor() {
     }
 }
 
-void CanHealthMonitor::check() {
+void CanHealthMonitor::check(bool allow_single_receive_error) {
     for (const auto& interface : interfaces_) {
-        require_can_health(interface, baselines_.at(interface), read(interface));
+        const auto current = read(interface);
+        if (warn_on_transient_errors_) {
+            require_can_operational(interface, baselines_.at(interface), current);
+        } else {
+            require_can_health(interface, baselines_.at(interface), current,
+                               allow_single_receive_error);
+        }
+        if (warn_on_transient_errors_ || allow_single_receive_error) {
+            const auto& previous = previous_.at(interface);
+            if ((current.live_errors.txerr != 0 || current.live_errors.rxerr != 0 ||
+                 current.cumulative.bus_error != baselines_.at(interface).cumulative.bus_error ||
+                 current.cumulative.arbitration_lost !=
+                     baselines_.at(interface).cumulative.arbitration_lost) &&
+                (current.live_errors.txerr != previous.live_errors.txerr ||
+                 current.live_errors.rxerr != previous.live_errors.rxerr ||
+                 current.cumulative.bus_error != previous.cumulative.bus_error ||
+                 current.cumulative.arbitration_lost != previous.cumulative.arbitration_lost)) {
+                std::cerr << "WARN x_air CAN transient error: " << interface << ' '
+                          << can_health_detail(current) << '\n';
+            }
+        }
+        previous_.at(interface) = current;
     }
 }
 

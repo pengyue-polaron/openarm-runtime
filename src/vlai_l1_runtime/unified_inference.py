@@ -6,6 +6,7 @@ Sampling and FK run outside the motor supervisor and inference request loop.
 
 from __future__ import annotations
 
+import csv
 import hashlib
 import json
 import math
@@ -17,6 +18,7 @@ import numpy as np
 
 from .collection.ft import HKVLCollectionSource
 from .kinematics import SerialChain
+from .pi0_inference import ObservationAlignmentError
 from .task_definition import FEATURES
 
 
@@ -41,8 +43,8 @@ class UnifiedFeatures:
             or np.any(self.std <= 0)
         ):
             raise ValueError("invalid training force normalization")
-        if self.settings["frame_hz"] != 30 or self.settings["capacity"] != 2048:
-            raise ValueError("Unified requires 30Hz history and capacity 2048")
+        if self.settings["frame_hz"] != 30 or self.settings["capacity"] not in (2048, 8192, 16384):
+            raise ValueError("Unified requires 30Hz history and capacity 2048, 8192 or 16384")
         for key in ("maximum_sample_gap_s", "maximum_force_skew_s"):
             if not 0 < self.settings[key] <= 0.1:
                 raise ValueError("invalid Unified history freshness limit")
@@ -121,19 +123,32 @@ class EpisodeHistory:
         self.rows.append((state, force, feature, dt))
         self.previous_geometry = geometry
 
-    def snapshot(self, stamp):
-        rows = [r for r in self.rows if r[0].metadata.monotonic_ns <= stamp]
+    def snapshot(self, stamp, *, prefix=None):
+        # Rows and their feature arrays are append-only. Live callers copy the
+        # row references under their lock and build the large payload outside it.
+        prefix = self.rows if prefix is None else prefix
+        rows = [r for r in prefix if r[0].metadata.monotonic_ns <= stamp]
         if not rows or stamp - rows[-1][0].metadata.monotonic_ns > 50_000_000:
-            raise ValueError("no causal Unified history aligned with camera frame")
+            latest = prefix[-1] if prefix else None
+            selected_ns = rows[-1][0].metadata.monotonic_ns if rows else None
+            lag_ms = (stamp - selected_ns) / 1e6 if selected_ns is not None else None
+            raise ObservationAlignmentError(
+                "no causal Unified history aligned with camera frame: "
+                f"camera_ns={stamp}, selected_joint_ns={selected_ns}, lag_ms={lag_ms}, "
+                f"latest_joint_ns={latest[0].metadata.monotonic_ns if latest else None}, "
+                f"latest_force_ns={latest[1].monotonic_ns if latest else None}, "
+                f"history_rows={len(prefix)}"
+            )
         short = np.asarray(
             [[*(row[0].values[name] for name in FEATURES), *row[1].values] for row in rows[-10:]],
             dtype=np.float32,
         )
         short = np.pad(short, ((10 - len(short), 0), (0, 0)), mode="edge")
-        history, dt = np.zeros((2048, 22), np.float32), np.zeros(2048, np.float32)
+        capacity = self.features.settings["capacity"]
+        history, dt = np.zeros((capacity, 22), np.float32), np.zeros(capacity, np.float32)
         history[: len(rows)] = [row[2] for row in rows]
         dt[: len(rows)] = [row[3] for row in rows]
-        mask = np.arange(2048) < len(rows)
+        mask = np.arange(capacity) < len(rows)
         payload = {
             "short_state": short,
             "force_history_mask": np.ones(10, bool),
@@ -146,10 +161,13 @@ class EpisodeHistory:
 
 
 class UnifiedHistory:
-    def __init__(self, config, closest_state):
+    def __init__(self, config, closest_state, *, features_directory=None, force_log_path=None):
         self.config, self.closest_state = config, closest_state
+        self.force_log_path = force_log_path
         self.episode = EpisodeHistory(
-            UnifiedFeatures(config.path.parents[2] / "configs/inference/unified")
+            UnifiedFeatures(
+                features_directory or config.path.parents[2] / "configs/inference/unified"
+            )
         )
         self.source = HKVLCollectionSource(config.ft_sensor)
         self._condition = Condition()
@@ -179,17 +197,59 @@ class UnifiedHistory:
 
     def _sample(self):
         deadline = time.monotonic()
+        force_log = None
         try:
+            if self.force_log_path is not None:
+                force_log = self.force_log_path.open("x", newline="", buffering=1)
+                force_rows = csv.writer(force_log)
+                force_rows.writerow(
+                    [
+                        "joint_monotonic_ns",
+                        "ft_monotonic_ns",
+                        "ft_sequence",
+                        *(f"{name.removesuffix('.pos')}_deg" for name in FEATURES),
+                        "fx_n",
+                        "fy_n",
+                        "fz_n",
+                        "mx_nm",
+                        "my_nm",
+                        "mz_nm",
+                    ]
+                )
             while not self._stop.is_set():
-                state = self.closest_state(time.monotonic_ns())
+                # Read bookkeeping before selecting feedback; no history lock
+                # or full-prefix construction may age the selected sample.
                 with self._condition:
-                    duplicate = bool(self.episode.rows) and (
-                        state.metadata.monotonic_ns
-                        == self.episode.rows[-1][0].metadata.monotonic_ns
+                    previous_ns = (
+                        self.episode.rows[-1][0].metadata.monotonic_ns
+                        if self.episode.rows
+                        else None
                     )
+                read_started_ns = time.monotonic_ns()
+                state = self.closest_state(None)
+                read_finished_ns = time.monotonic_ns()
+                selected = state
+                checked_ns = time.monotonic_ns()
+                # A thread can be descheduled after lookup. Re-read once rather
+                # than diagnosing a local stale copy as a stopped producer.
+                if checked_ns - state.metadata.monotonic_ns >= 100_000_000:
+                    state = self.closest_state(None)
+                    checked_ns = time.monotonic_ns()
+                duplicate = state.metadata.monotonic_ns == previous_ns
                 if duplicate:
-                    if time.monotonic_ns() - state.metadata.monotonic_ns >= 100_000_000:
-                        raise ValueError("Unified joint feedback stopped updating")
+                    if checked_ns - state.metadata.monotonic_ns >= 100_000_000:
+                        raise ValueError(
+                            "Unified joint feedback stopped updating: "
+                            f"selected_joint_ns={selected.metadata.monotonic_ns}, "
+                            f"selected_native_ns={selected.metadata.source_sequence}, "
+                            f"read_started_ns={read_started_ns}, "
+                            f"read_finished_ns={read_finished_ns}, checked_ns={checked_ns}, "
+                            f"selected_age_ms={(checked_ns - selected.metadata.monotonic_ns) / 1e6:.3f}, "
+                            f"lookup_ms={(read_finished_ns - read_started_ns) / 1e6:.3f}, "
+                            f"after_lookup_ms={(checked_ns - read_finished_ns) / 1e6:.3f}, "
+                            f"recheck_joint_ns={state.metadata.monotonic_ns}, "
+                            f"recheck_native_ns={state.metadata.source_sequence}"
+                        )
                     deadline = max(deadline + 1 / 30, time.monotonic())
                     self._stop.wait(max(0, deadline - time.monotonic()))
                     continue
@@ -198,6 +258,16 @@ class UnifiedHistory:
                 )
                 with self._condition:
                     self.episode.append(state, force, now_ns=time.monotonic_ns())
+                    if force_log is not None:
+                        force_rows.writerow(
+                            [
+                                state.metadata.monotonic_ns,
+                                force.monotonic_ns,
+                                force.sequence,
+                                *(state.values[name] for name in FEATURES),
+                                *force.values,
+                            ]
+                        )
                     self._condition.notify_all()
                 deadline += 1 / 30
                 now = time.monotonic()
@@ -208,12 +278,22 @@ class UnifiedHistory:
             with self._condition:
                 self._error = exc
                 self._condition.notify_all()
+        finally:
+            if force_log is not None:
+                force_log.close()
 
     def snapshot(self, stamp):
         with self._condition:
             if self._error is not None:
                 raise RuntimeError(f"Unified history failed: {self._error}") from self._error
-            return self.episode.snapshot(stamp)
+            prefix = tuple(self.episode.rows)
+        result = self.episode.snapshot(stamp, prefix=prefix)
+        # Sampling can fail while the payload is built. Do not return a payload
+        # after a fault that was already observed by the history worker.
+        with self._condition:
+            if self._error is not None:
+                raise RuntimeError(f"Unified history failed: {self._error}") from self._error
+        return result
 
     def stop(self):
         self._stop.set()

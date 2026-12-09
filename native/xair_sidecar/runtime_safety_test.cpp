@@ -20,11 +20,12 @@ void require(bool condition, const char* message) {
 }
 
 void expect_can_failure(const vlai_l1::CanHealthSnapshot& baseline,
-                        const std::function<void(vlai_l1::CanHealthSnapshot&)>& mutate) {
+                        const std::function<void(vlai_l1::CanHealthSnapshot&)>& mutate,
+                        bool allow_single_receive_error = false) {
     auto current = baseline;
     mutate(current);
     try {
-        vlai_l1::require_can_health("can-test", baseline, current);
+        vlai_l1::require_can_health("can-test", baseline, current, allow_single_receive_error);
     } catch (const std::runtime_error&) {
         return;
     }
@@ -74,6 +75,49 @@ int main() {
         };
         for (const auto& fault : faults) {
             expect_can_failure(baseline, fault);
+        }
+
+        auto single_receive_error = baseline;
+        single_receive_error.live_errors.rxerr = 1;
+        vlai_l1::require_can_health("can-test", baseline, single_receive_error, true);
+        expect_can_failure(baseline, [](auto& v) { v.live_errors.rxerr = 2; }, true);
+        expect_can_failure(baseline, [](auto& v) { v.live_errors.txerr = 1; }, true);
+        expect_can_failure(baseline, [](auto& v) { v.state = CAN_STATE_ERROR_WARNING; }, true);
+        expect_can_failure(baseline, [](auto& v) { v.cumulative.bus_error = 1; }, true);
+        expect_can_failure(baseline, [](auto& v) { v.cumulative.restarts = 1; }, true);
+        expect_can_failure(single_receive_error, [](auto&) {}, true);
+
+        auto transient = baseline;
+        transient.live_errors.rxerr = 1;
+        transient.cumulative.bus_error = 1;
+        vlai_l1::require_can_operational("can-test", baseline, transient);
+        transient.live_errors.rxerr = 0;
+        transient.cumulative.arbitration_lost = 1;
+        vlai_l1::require_can_operational("can-test", baseline, transient);
+        for (const auto& fatal : {
+                 std::function<void(vlai_l1::CanHealthSnapshot&)>(
+                     [](auto& value) { value.state = CAN_STATE_ERROR_WARNING; }),
+                 std::function<void(vlai_l1::CanHealthSnapshot&)>(
+                     [](auto& value) { value.state = CAN_STATE_ERROR_PASSIVE; }),
+                 std::function<void(vlai_l1::CanHealthSnapshot&)>(
+                     [](auto& value) { value.cumulative.error_warning = 1; }),
+                 std::function<void(vlai_l1::CanHealthSnapshot&)>(
+                     [](auto& value) { value.cumulative.error_passive = 1; }),
+                 std::function<void(vlai_l1::CanHealthSnapshot&)>(
+                     [](auto& value) { value.cumulative.bus_off = 1; }),
+                 std::function<void(vlai_l1::CanHealthSnapshot&)>(
+                     [](auto& value) { value.cumulative.restarts = 1; }),
+             }) {
+            auto current = baseline;
+            fatal(current);
+            try {
+                vlai_l1::require_can_operational("can-test", baseline, current);
+                throw std::runtime_error("degraded CAN state was accepted");
+            } catch (const std::runtime_error& error) {
+                require(std::string(error.what()).find("CAN live health failed") !=
+                            std::string::npos,
+                        "degraded CAN state must fail with health detail");
+            }
         }
 
         auto unhealthy_baseline = baseline;

@@ -32,7 +32,7 @@ inline void task_input(vlai_l1::TaskSession& task,std::string& pending) {
     if(pending.size()>1024) throw std::runtime_error("task unterminated input size");
 }
 inline void task_output(const vlai_l1::TaskSession& task,const std::array<vlai_l1::DecodedFeedback,8>& feedback,
-                 const std::array<double,8>& target) {
+                 const std::array<double,8>& target,const std::array<bool,8>& torque_warnings={}) {
     std::uint64_t earliest=feedback[0].raw.host_receive_ns;
     for(const auto& m:feedback) earliest=std::min(earliest,m.raw.host_receive_ns);
     std::ostringstream out;out<<std::setprecision(17)
@@ -47,6 +47,12 @@ inline void task_output(const vlai_l1::TaskSession& task,const std::array<vlai_l
     for(std::size_t i=0;i<8;++i) out<<(i?",":"")<<target[i];
     out<<"],\"desired_deg\":[";
     for(std::size_t i=0;i<8;++i) out<<(i?",":"")<<task.reference()[i];
+    out<<"],\"torque_nm\":[";
+    for(std::size_t i=0;i<8;++i) out<<(i?",":"")<<feedback[i].torque_nm;
+    out<<"],\"velocity_deg_s\":[";
+    for(std::size_t i=0;i<8;++i) out<<(i?",":"")<<feedback[i].velocity_rad_s*vlai_l1::kDegrees;
+    out<<"],\"torque_warnings\":[";
+    for(std::size_t i=0;i<8;++i) out<<(i?",":"")<<(torque_warnings[i]?"true":"false");
     out<<"]}\n";const auto line=out.str();
     if(line.size()>4096 || ::write(STDOUT_FILENO,line.data(),line.size())!=static_cast<ssize_t>(line.size()))
         throw std::runtime_error("task output blocked/failed");

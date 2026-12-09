@@ -75,17 +75,21 @@ def validate_joint_pose(config, values):
 
 
 def validate_stationarity(record):
-    for name in (
-        "receiver_sequence",
-        "source_monotonic_ns",
-        "stationary_window_ns",
-        "stationary_samples",
-    ):
-        if type(record.get(name)) is not int or record[name] < 0:
-            raise ValueError("pose lacks recorded stationary provenance")
     if (
-        record["source_monotonic_ns"] <= 0
+        type(record.get("receiver_sequence")) is not int
+        or record["receiver_sequence"] < 0
+        or type(record.get("source_monotonic_ns")) is not int
+        or record["source_monotonic_ns"] <= 0
+    ):
+        raise ValueError("pose lacks recorded stationary provenance")
+    _validate_stationary_window(record)
+
+
+def _validate_stationary_window(record):
+    if (
+        type(record.get("stationary_window_ns")) is not int
         or not 200_000_000 <= record["stationary_window_ns"] <= 10_000_000_000
+        or type(record.get("stationary_samples")) is not int
         or record["stationary_samples"] < 3
     ):
         raise ValueError("pose lacks a complete recorded stationary window")
@@ -109,15 +113,36 @@ def validate_pose_record(config, task_id, record):
     if record.get("feature_names") != list(FEATURES):
         raise ValueError("start pose feature order mismatch")
     validate_joint_pose(config, record.get("follower_deg"))
-    validate_stationarity(record)
     if record.get("validation_config_sha256") != config_sha256(config):
         raise ValueError("start pose configuration hash mismatch")
     provenance = record.get("provenance")
     if not isinstance(provenance, dict) or provenance.get("mode") not in (
         "captured",
         "historical_import",
+        "dataset_import",
     ):
         raise ValueError("start pose provenance required")
+    if provenance["mode"] == "dataset_import":
+        _validate_stationary_window(record)
+        if (
+            record.get("source") != "lerobot_dataset"
+            or type(record.get("dataset_time_ns")) is not int
+            or record["dataset_time_ns"] < 0
+            or not all(
+                isinstance(provenance.get(key), str) and provenance[key]
+                for key in ("dataset_repo", "source_path")
+            )
+            or re.fullmatch(r"[0-9a-f]{40}", str(provenance.get("dataset_revision"))) is None
+            or any(
+                type(provenance.get(key)) is not int or provenance[key] < 0
+                for key in ("episode_index", "first_frame_index", "last_frame_index")
+            )
+            or provenance["last_frame_index"] - provenance["first_frame_index"] + 1
+            != record["stationary_samples"]
+        ):
+            raise ValueError("pose lacks recorded dataset provenance")
+    else:
+        validate_stationarity(record)
     for name in ("source_sha256", "writer_source_sha256"):
         if re.fullmatch(r"[0-9a-f]{64}", str(provenance.get(name, ""))) is None:
             raise ValueError("start pose source hash required")
@@ -128,7 +153,7 @@ def validate_pose_record(config, task_id, record):
 class TaskDefinition:
     id: str
     prompt: str
-    distance_cm: float
+    distance_cm: float | None
     start_pose: Path
     expected_checkpoint: dict
     inference_spec: Path
@@ -136,6 +161,28 @@ class TaskDefinition:
     settings: dict
     pose: dict | None
     root: Path
+    target_mass_g: float | None = None
+    unified_features: Path | None = None
+    parking_pose: Path | None = None
+    target_force_n: float | None = None
+
+    @property
+    def features_directory(self):
+        return (
+            self.unified_features.parent
+            if self.unified_features is not None
+            else self.root / "configs/inference/unified"
+        )
+
+    @property
+    def target_metadata(self):
+        if self.target_force_n is not None:
+            return {"target_force_n": self.target_force_n}
+        if self.target_mass_g is not None:
+            return {"target_mass_g": self.target_mass_g}
+        if self.distance_cm is None and self.target_mass_g is None:
+            return {}
+        return {"distance_cm": self.distance_cm}
 
     @classmethod
     def load(cls, config, path, *, require_start_pose=True):
@@ -164,15 +211,53 @@ def load_task(config, manifest_path, *, require_start_pose=True):
         "automatic_policy",
         "settings",
     }
-    if type(document) is not dict or set(document) != fields or document["kind"] != "vlai_task_v1":
+    language_fields = fields - {"distance_cm"}
+    unified_language_fields = language_fields | {"unified_features"}
+    mass_fields = unified_language_fields | {"target_mass_g"}
+    force_fields = (fields - {"distance_cm"}) | {"target_force_n", "unified_features"}
+    if (
+        type(document) is not dict
+        or set(document)
+        not in (
+            fields,
+            language_fields,
+            unified_language_fields,
+            mass_fields,
+            force_fields,
+            fields | {"parking_pose"},
+            language_fields | {"parking_pose"},
+            unified_language_fields | {"parking_pose"},
+            mass_fields | {"parking_pose"},
+            force_fields | {"parking_pose"},
+        )
+        or document["kind"] != "vlai_task_v1"
+    ):
         raise ValueError("exact task manifest fields required")
     task_id = validate_task_id(document["id"])
     prompt = document["prompt"]
     if type(prompt) is not str or not prompt or prompt != prompt.strip():
         raise ValueError("normalized task prompt required")
-    distance = document["distance_cm"]
-    if type(distance) not in (int, float) or not math.isfinite(distance) or distance <= 0:
-        raise ValueError("positive task distance required")
+    distance = document.get("distance_cm")
+    mass = document.get("target_mass_g")
+    force = document.get("target_force_n")
+    language_only = not {"distance_cm", "target_mass_g", "target_force_n"} & document.keys()
+    value = force if force is not None else mass if mass is not None else distance
+    if not language_only and (
+        type(value) not in (int, float) or not math.isfinite(value) or value <= 0
+    ):
+        raise ValueError("positive task distance, mass or force required")
+    features = None
+    if mass is not None:
+        if mass not in (50, 100, 200) or prompt != f"从250g沙子中倒{mass:g}g":
+            raise ValueError("pouring requires a trained mass 50/100/200 g and its full prompt")
+        features = contained_path(root, document["unified_features"])
+    if force is not None:
+        if (
+            force not in (3, 6, 9)
+            or prompt != f"Push the spring to a contact force of {force:g} N."
+        ):
+            raise ValueError("contact force requires a trained 3/6/9 N target and matching prompt")
+        features = contained_path(root, document["unified_features"])
     checkpoint = document["expected_checkpoint"]
     if (
         type(checkpoint) is not dict
@@ -180,6 +265,16 @@ def load_task(config, manifest_path, *, require_start_pose=True):
         or checkpoint["kind"] not in ("pi0", "unified")
     ):
         raise ValueError("explicit pi0 or unified checkpoint identity required")
+    if language_only:
+        unified = checkpoint["kind"] == "unified"
+        if unified != ("unified_features" in document):
+            raise ValueError("language-only Unified requires an explicit feature configuration")
+        if unified:
+            features = contained_path(root, document["unified_features"])
+    if mass is not None and checkpoint["kind"] != "unified":
+        raise ValueError("pouring requires the Unified checkpoint")
+    if force is not None and checkpoint["kind"] != "unified":
+        raise ValueError("contact force requires the Unified checkpoint")
     if (
         type(checkpoint["path"]) is not str
         or not checkpoint["path"].strip()
@@ -193,19 +288,43 @@ def load_task(config, manifest_path, *, require_start_pose=True):
         raise ValueError("checkpoint deployment sha256 required")
     settings = document["settings"]
     names = {"observation_max_age_s", "producer_timeout_s"}
-    if type(settings) is not dict or set(settings) not in (
-        names,
-        names | {"arrival_tolerance_deg"},
-    ):
+    optional = {
+        "policy_observation_max_age_s",
+        "arrival_tolerance_deg",
+        "gripper_arrival_tolerance_deg",
+        "arrival_timeout_s",
+        "arrival_mode",
+        "arrival_settle_seconds",
+        "arrival_settle_speed_deg_s",
+        "arrival_settle_span_deg",
+    }
+    if type(settings) is not dict or not names <= set(settings) <= names | optional:
         raise ValueError("exact task settings required")
     for name, value in settings.items():
+        if name == "policy_observation_max_age_s" and value is None:
+            continue
+        if name == "arrival_mode":
+            if value not in ("position", "settled"):
+                raise ValueError("arrival_mode must be position or settled")
+            continue
         if type(value) not in (int, float) or not math.isfinite(value) or value <= 0:
             raise ValueError(f"positive finite task setting required: {name}")
+    if settings.get("arrival_mode") == "settled":
+        dwell = settings.get("arrival_settle_seconds", 0.5)
+        if dwell <= config.teleoperation.state_timeout_s:
+            raise ValueError("arrival settling must exceed feedback timeout")
+        if settings.get("arrival_timeout_s", dwell + 1) <= dwell:
+            raise ValueError("arrival timeout must exceed settling duration")
     start = contained_path(root, document["start_pose"], must_exist=False)
     if start != canonical_pose_path(config, task_id):
         raise ValueError("start pose must use canonical per-task path")
     inference = contained_path(root, document["inference_spec"])
     automatic = contained_path(root, document["automatic_policy"])
+    parking = (
+        contained_path(root, document["parking_pose"], must_exist=False)
+        if "parking_pose" in document
+        else None
+    )
     pose = None
     if start.exists():
         if not start.is_file():
@@ -214,5 +333,18 @@ def load_task(config, manifest_path, *, require_start_pose=True):
     elif require_start_pose:
         raise ValueError(f"start pose not recorded for task {task_id}")
     return TaskDefinition(
-        task_id, prompt, distance, start, checkpoint, inference, automatic, settings, pose, root
+        task_id,
+        prompt,
+        distance,
+        start,
+        checkpoint,
+        inference,
+        automatic,
+        settings,
+        pose,
+        root,
+        mass,
+        features,
+        parking,
+        force,
     )

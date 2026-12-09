@@ -3,6 +3,7 @@
 #include "task_command_filter.hpp"
 #include <functional>
 #include <iostream>
+#include <limits>
 void require(bool condition,const char* message) {if(!condition)throw std::runtime_error(message);}
 void rejects(const std::function<void()>& operation) {bool failed=false;try{operation();}catch(const std::exception&){failed=true;}require(failed,"expected rejection");}
 vlai_l1::AutoSpec make_spec() {
@@ -23,9 +24,117 @@ vlai_l1::AutoSpec make_spec() {
 }
 int main() {
     try {
+        {
+            auto spec=make_spec(); spec.task_torque_grace_ns=100000000;
+            spec.task_torque_hard_ratio=1.1;
+            std::array<double,8> zero{};
+            const auto feedback=[](std::uint64_t now,double torque) {
+                std::array<vlai_l1::DecodedFeedback,8> values{};
+                for(auto& v:values) { v.raw.host_receive_ns=now;v.status_nibble=1; }
+                values[0].torque_nm=torque; return values;
+            };
+            vlai_l1::TaskPathGuard guard(spec,zero);
+            guard.check_command(10000000,feedback(10000000,3.1),zero);
+            require(guard.torque_warnings()[0],"transient torque must warn");
+            guard.check_command(90000000,feedback(90000000,2.9),zero);
+            guard.check_command(100000000,feedback(100000000,-3.1),zero);
+            guard.check_command(199000000,feedback(199000000,-3.1),zero);
+            rejects([&]{guard.check_command(200000000,feedback(200000000,-3.1),zero);});
+            vlai_l1::TaskPathGuard hard(spec,zero);
+            rejects([&]{hard.check_command(10000000,feedback(10000000,3.31),zero);});
+        }
         const auto spec=make_spec();
         const vlai_l1::TaskLimits limits{100000000,5000000000,500000000};
         constexpr std::uint64_t epoch=1000000000;
+        {
+            // Sustained arm and gripper lag does not interrupt commands.
+            std::array<double, 8> zero{};
+            const auto feedback_at = [](std::uint64_t stamp) {
+                std::array<vlai_l1::DecodedFeedback, 8> feedback{};
+                for (auto& motor : feedback) {
+                    motor.raw.host_receive_ns = stamp;
+                    motor.status_nibble = 1;
+                }
+                feedback[6].position_rad = -3.15 / vlai_l1::kDegrees;
+                feedback[7].position_rad = -2.95 / vlai_l1::kDegrees;
+                return feedback;
+            };
+            vlai_l1::TaskPathGuard guard(spec, zero);
+            guard.check_command(epoch, feedback_at(epoch), zero);
+            const auto later = epoch + 200000000;
+            guard.check_command(later, feedback_at(later), zero);
+            auto fault = feedback_at(later + 1);
+            fault[6].torque_nm = 3.1;
+            rejects([&] { guard.check_command(later + 1, fault, zero); });
+        }
+        {
+            auto policy=spec;policy.task_torque_warn_only=true;
+            std::array<double,8> zero{};
+            const auto feedback_at=[](std::uint64_t stamp) {
+                std::array<vlai_l1::DecodedFeedback,8> f{};
+                for(auto& m:f) {m.raw.host_receive_ns=stamp;m.status_nibble=1;}
+                f[6].torque_nm=3.04;
+                f[3].torque_nm=-8.17;
+                return f;
+            };
+            policy.motors[3].torque_nm=8;
+            vlai_l1::TaskPathGuard g(policy,zero);
+            g.check_command(epoch,feedback_at(epoch),zero);
+            require(g.torque_warnings()[3] && g.torque_warnings()[6],"recorded J4/J7 torque excursions warn");
+            g.check_command(epoch+100000000,feedback_at(epoch+100000000),zero);
+            auto recovered=feedback_at(epoch+200000000);recovered[3].torque_nm=7.9;recovered[6].torque_nm=2.72;
+            g.check_command(epoch+200000000,recovered,zero);
+            require(!g.torque_warnings()[3] && !g.torque_warnings()[6],"torque recovery clears warning");
+            g.check_command(epoch+300000000,feedback_at(epoch+300000000),zero);
+            require(g.torque_warnings()[6],"torque recurrence warns");
+            // Warn-only applies solely to tasks explicitly requesting it.
+            vlai_l1::AutoGuard diagnostic(policy);diagnostic.set_reference(zero);
+            rejects([&]{diagnostic.check(epoch,feedback_at(epoch),zero,true);});
+            auto stop_policy=policy;stop_policy.task_torque_warn_only=false;
+            vlai_l1::TaskPathGuard stop_guard(stop_policy,zero);
+            rejects([&]{stop_guard.check_command(epoch,feedback_at(epoch),zero);});
+            // Other guards still latch faults after a torque warning.
+            for(int fault=0;fault<10;++fault) {
+                vlai_l1::TaskPathGuard guarded(policy,zero);
+                guarded.check_command(epoch,feedback_at(epoch),zero);
+                require(guarded.torque_warnings()[6],"torque warning active");
+                auto f=feedback_at(epoch+200000000);auto target=zero;
+                if(fault==0) f[6].torque_nm=std::numeric_limits<float>::quiet_NaN();
+                if(fault==1) f[6].mos_temperature_raw=71;
+                if(fault==2) f[6].rotor_temperature_raw=71;
+                if(fault==3) f[6].position_rad=91/vlai_l1::kDegrees;
+                if(fault==4) f[6].velocity_rad_s=std::numeric_limits<float>::quiet_NaN();
+                if(fault==5) f[6].status_nibble=8;
+                if(fault==6) f[6].raw.host_receive_ns=1;
+                if(fault==7) f[6].at_protocol_endpoint=true;
+                if(fault==8) target[6]=91;
+                if(fault==9) f[6].torque_nm=std::numeric_limits<float>::infinity();
+                rejects([&]{guarded.check_command(epoch+200000000,f,target);});
+                for(auto& m:recovered) m.raw.host_receive_ns=epoch+300000000;
+                rejects([&]{guarded.check_command(epoch+300000000,recovered,zero);});
+            }
+        }
+        {
+            auto policy=spec;
+            policy.motors[6].speed_deg_s=0;
+            const std::array<double,8> zero{};
+            std::array<vlai_l1::DecodedFeedback,8> feedback{};
+            for(auto& motor:feedback) {
+                motor.raw.host_receive_ns=epoch;
+                motor.status_nibble=1;
+            }
+            feedback[6].velocity_rad_s=60/vlai_l1::kDegrees;
+            vlai_l1::TaskPathGuard guard(policy,zero);
+            guard.check_command(epoch,feedback,zero);
+            rejects([&]{vlai_l1::AutoGuard diagnostic(policy);});
+            vlai_l1::TaskPathGuard default_guard(spec,zero);
+            for(auto& motor:feedback) motor.velocity_rad_s=60/vlai_l1::kDegrees;
+            default_guard.check_command(epoch,feedback,zero);
+            vlai_l1::TaskPathGuard invalid_feedback_guard(policy,zero);
+            feedback[5].velocity_rad_s=0;
+            feedback[6].velocity_rad_s=std::numeric_limits<float>::quiet_NaN();
+            rejects([&]{invalid_feedback_guard.check_command(epoch,feedback,zero);});
+        }
         {
             auto held=recorded_policy::initial;
             vlai_l1::TaskCommandFilter filter(held,epoch,100);
@@ -165,7 +274,7 @@ int main() {
             }
             corrupt(feedback[0]);rejects([&]{guard.check(epoch,feedback,t);});
         };
-        check_fault([](auto& f){f.velocity_rad_s=45.1/vlai_l1::kDegrees;});
+        check_fault([](auto& f){f.velocity_rad_s=std::numeric_limits<float>::infinity();});
         check_fault([](auto& f){f.torque_nm=3.01;});
         check_fault([](auto& f){f.mos_temperature_raw=71;});
         check_fault([](auto& f){f.position_rad=91/vlai_l1::kDegrees;});

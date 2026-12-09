@@ -13,7 +13,7 @@
   "cycles": 1,
   "hold_test_seconds": 5.0,
   "maximum_amplitude_deg": 16.0,
-  "maximum_reference_speed_deg_s": 3.0,
+  "maximum_reference_speed_deg_s": 10.0,
   "maximum_reference_acceleration_deg_s2": 2.4,
   "maximum_observed_speed_deg_s": [
     50,

@@ -32,7 +32,8 @@ def main():
             "/bin/bash",
             "-lc",
             'source bin/env.sh; exec "$VLAI_PYTHON" bin/serve_native.py --kind unified '
-            '--checkpoint "$VLAI_INFERENCE_ROOT/checkpoints/unified-29999" --port 8809',
+            '--checkpoint "$VLAI_INFERENCE_ROOT/checkpoints/unified-29999" --port 8809 '
+            "--history-capacity 16384",
         ]
         subprocess.run([*SSH, shlex.join(launch)], check=True)
     if subprocess.run(

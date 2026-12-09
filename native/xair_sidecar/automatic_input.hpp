@@ -8,7 +8,12 @@ inline Input read_input(const char* path) {
     std::ifstream f(path); Input input; std::string magic; auto& s=input.spec;
     f>>magic>>input.interface;
     const bool multi=magic=="VLAI_RIGHT_FOLLOWER_DIAGNOSTIC_V4";
-    const bool task=magic=="VLAI_RIGHT_FOLLOWER_TASK_V2";
+    const bool task_v3=magic=="VLAI_RIGHT_FOLLOWER_TASK_V3";
+    const bool task_v4=magic=="VLAI_RIGHT_FOLLOWER_TASK_V4";
+    const bool task_v5=magic=="VLAI_RIGHT_FOLLOWER_TASK_V5";
+    const bool task_v7=magic=="VLAI_RIGHT_FOLLOWER_TASK_V7";
+    const bool task_v6=magic=="VLAI_RIGHT_FOLLOWER_TASK_V6";
+    const bool task=task_v7 || task_v6 || task_v5 || task_v4 || task_v3 || magic=="VLAI_RIGHT_FOLLOWER_TASK_V2";
     if ((!multi && !task && magic!="VLAI_RIGHT_FOLLOWER_DIAGNOSTIC_V3") || input.interface.size()>=16)
         throw std::runtime_error("invalid diagnostic input");
     f>>s.amplitude_deg>>s.transition_s>>s.hold_s>>s.hold_test_s>>s.maximum_amplitude_deg
@@ -42,10 +47,28 @@ inline Input read_input(const char* path) {
         if(handling) throw std::runtime_error("task excludes manual handling");
         input.task.emplace();auto& t=*input.task;
         f>>t.command_age_ns>>t.observation_age_ns>>t.heartbeat_ns;
+        if (task_v3 || task_v4 || task_v5) {
+            // Consume the retired field in archived specs.
+            std::string legacy_action;
+            f >> legacy_action;
+        }
+        if (task_v4 || task_v5 || task_v6 || task_v7) {
+            std::string action; f>>action;
+            if(action!="stop" && action!="warn") throw std::runtime_error("invalid torque limit action");
+            s.task_torque_warn_only=action=="warn";
+        }
+        if (task_v5 || task_v6 || task_v7) {
+            std::string action;
+            f >> action;
+            if (action != "warn_one_rx" && (action != "stop" || !(task_v6 || task_v7)))
+                throw std::runtime_error("invalid CAN receive error action");
+            s.task_allow_single_can_receive_error = action == "warn_one_rx";
+        }
+        if(task_v7) f >> s.task_torque_grace_ns >> s.task_torque_hard_ratio;
         t.validate();
     }
     std::string extra;
     if (!f || (f>>extra)) throw std::runtime_error("truncated/trailing diagnostic input");
-    s.validate(); return input;
+    s.validate(task); return input;
 }
 }

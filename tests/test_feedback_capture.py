@@ -322,6 +322,32 @@ def test_each_health_fault_stops_capture(fake_hardware, tmp_path, monkeypatch, f
     assert fake_hardware.calls == [("configure", "can3"), ("down", "can3")]
 
 
+def test_task_can_tolerate_one_receive_error_with_other_guards_intact(fake_hardware):
+    link = fake_hardware.links["can2"]
+    baseline = copy.deepcopy(link)
+    live = link["linkinfo"]["info_data"]
+    live.update(state="ERROR-ACTIVE", berr_counter={"tx": 0, "rx": 1})
+    capture._require_healthy("can2", baseline, allow_single_receive_error=True)
+    with pytest.raises(RuntimeError, match="rxerr=1"):
+        capture._require_healthy("can2", baseline)
+
+    live["berr_counter"]["rx"] = 2
+    with pytest.raises(RuntimeError, match="rxerr=2"):
+        capture._require_healthy("can2", baseline, allow_single_receive_error=True)
+    live["berr_counter"] = {"tx": 1, "rx": 1}
+    with pytest.raises(RuntimeError, match="txerr=1"):
+        capture._require_healthy("can2", baseline, allow_single_receive_error=True)
+    live["berr_counter"] = {"tx": 0, "rx": 1}
+
+    live["state"] = "ERROR-WARNING"
+    with pytest.raises(RuntimeError, match="ERROR-WARNING"):
+        capture._require_healthy("can2", baseline, allow_single_receive_error=True)
+    live["state"] = "ERROR-ACTIVE"
+    link["stats64"]["rx"]["dropped"] = 1
+    with pytest.raises(RuntimeError, match="rx dropped changed"):
+        capture._require_healthy("can2", baseline, allow_single_receive_error=True)
+
+
 def test_cleanup_error_is_reported_and_releases_lock(fake_hardware, tmp_path, monkeypatch):
     def fail(interface):
         raise OSError("cannot close link")

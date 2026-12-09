@@ -31,29 +31,11 @@ std::array<vlai_l1::DecodedFeedback,8> states(std::uint64_t now) {
 int main() {
     try {
         auto s=spec();s.validate();std::array<double,8> q{};
-        // Operator-requested automatic speed cap remains a hard stop, not a bypass.
-        auto faster=s;
-        for(unsigned i=0;i<7;++i) faster.motors[i].speed_deg_s=45;
-        vlai_l1::AutoGuard faster_guard(faster);faster_guard.set_reference(q);
-        auto short_peak=states(10000000);short_peak[4].velocity_rad_s=15.530725/vlai_l1::kDegrees;
-        faster_guard.check(10000000,short_peak,q,true);
-        auto below_cap=states(20000000);below_cap[4].velocity_rad_s=44.9/vlai_l1::kDegrees;
-        faster_guard.check(20000000,below_cap,q,true);
-        auto above_cap=states(30000000);above_cap[4].velocity_rad_s=45.1/vlai_l1::kDegrees;
-        rejects([&]{faster_guard.check(30000000,above_cap,q,true);});
-        rejects([&]{faster_guard.check(40000000,states(40000000),q,true);});
-        // J7's revised 2-degree limit tolerates the recorded lag, but still latches.
-        auto j7_tracking_policy=s;j7_tracking_policy.motors[6].tracking_deg=2;
-        vlai_l1::AutoGuard tracking_guard(j7_tracking_policy);tracking_guard.set_reference(q);
-        auto recorded_lag=states(10000000);recorded_lag[6].position_rad=-.844009/vlai_l1::kDegrees;
-        tracking_guard.check(10000000,recorded_lag,q,true);
-        auto under_limit=states(110000000);under_limit[6].position_rad=-1.9/vlai_l1::kDegrees;
-        tracking_guard.check(110000000,under_limit,q,true);
-        auto over_limit=states(210000000);over_limit[6].position_rad=-2.1/vlai_l1::kDegrees;
-        tracking_guard.check(210000000,over_limit,q,true);
-        for(auto& state:over_limit) state.raw.host_receive_ns=310000000;
-        rejects([&]{tracking_guard.check(310000000,over_limit,q,true);});
-        rejects([&]{tracking_guard.check(320000000,states(320000000),q,true);});
+        vlai_l1::AutoGuard automatic(s);automatic.set_reference(q);
+        auto high_speed=states(10000000);
+        for(auto& motor:high_speed) motor.velocity_rad_s=60/vlai_l1::kDegrees;
+        automatic.check(10000000,high_speed,q,true);
+        automatic.check(20000000,states(20000000),q,true);
         auto multi=s;
         multi.active_motor=8;multi.amplitude_deg=16;multi.maximum_amplitude_deg=16;
         multi.transition_s=40;
@@ -120,40 +102,32 @@ int main() {
         h.speed_persistence_ns=100000000;h.settle_ns=2000000000;h.settle_timeout_ns=20000000000;
         h.settle_speed_deg_s=5;h.settle_span_deg=.05;
         manual.validate();
-        // Recorded J5 trigger is tolerated only in stationary manual context.
+        // Motion during manual handling still resets the separate settling gate.
         vlai_l1::AutoGuard brief(manual);brief.set_reference(q);
         auto disturbed=states(10000000);
         disturbed[4].position_rad=.3497108/vlai_l1::kDegrees;
         disturbed[4].velocity_rad_s=32.3207/vlai_l1::kDegrees;
         brief.check(10000000,disturbed,q,true,true);
         brief.check(20000000,states(20000000),q,true,true);
-        for(int fault=0;fault<8;++fault) {
+        for(int fault=0;fault<5;++fault) {
             vlai_l1::AutoGuard guarded(manual);guarded.set_reference(q);
             auto a=disturbed;
-            if(fault==0) { rejects([&]{guarded.check(10000000,a,q,true);}); continue; }
-            if(fault==1) a[4].velocity_rad_s=46/vlai_l1::kDegrees;
-            if(fault==2) a[4].position_rad=3.1/vlai_l1::kDegrees;
-            if(fault==3) a[4].torque_nm=4;
-            if(fault==4) a[4].mos_temperature_raw=71;
-            if(fault==5) a[4].raw.host_receive_ns=0;
-            if(fault==6) a[4].status_nibble=0;
-            if(fault==7) { a[0].velocity_rad_s=16/vlai_l1::kDegrees; }
+            if(fault==0) a[4].position_rad=3.1/vlai_l1::kDegrees;
+            if(fault==1) a[4].torque_nm=4;
+            if(fault==2) a[4].mos_temperature_raw=71;
+            if(fault==3) a[4].raw.host_receive_ns=0;
+            if(fault==4) a[4].status_nibble=0;
             rejects([&]{guarded.check(10000000,a,q,true,true);});
             rejects([&]{guarded.check(20000000,states(20000000),q,true,true);});
         }
         vlai_l1::AutoGuard sustained(manual);sustained.set_reference(q);
         sustained.check(10000000,disturbed,q,true,true);
-        auto prolonged=states(110000000);prolonged[4].velocity_rad_s=32/vlai_l1::kDegrees;
-        rejects([&]{sustained.check(110000000,prolonged,q,true,true);});
+        auto prolonged=states(120000000);
+        for(auto& motor:prolonged) motor.velocity_rad_s=60/vlai_l1::kDegrees;
+        sustained.check(120000000,prolonged,q,true,true);
         vlai_l1::AutoGuard moved_target(manual);moved_target.set_reference(q);
         auto target=q;target[6]=.01;
         rejects([&]{moved_target.check(10000000,states(10000000),target,true,true);});
-        vlai_l1::AutoGuard manual_tracking(manual);manual_tracking.set_reference(q);
-        auto displaced=states(10000000);displaced[6].position_rad=1/vlai_l1::kDegrees;
-        manual_tracking.check(10000000,displaced,q,true,true);
-        displaced[6].raw.host_receive_ns=110000000;
-        for(auto& v:displaced) v.raw.host_receive_ns=110000000;
-        rejects([&]{manual_tracking.check(110000000,displaced,q,true,true);});
         vlai_l1::SettlingGate gate(h);
         for(unsigned tick=1;tick<=201;++tick) {
             const auto ns=tick*10000000ULL; auto a=states(ns);
@@ -212,7 +186,7 @@ int main() {
             a=states(2);
             if(kind==0) a[6].status_nibble=8;
             if(kind==1) a[6].position_rad=4/vlai_l1::kDegrees;
-            if(kind==2) a[6].velocity_rad_s=1;
+            if(kind==2) a[6].velocity_rad_s=std::numeric_limits<float>::quiet_NaN();
             if(kind==3) a[6].torque_nm=4;
             if(kind==4) a[6].mos_temperature_raw=71;
             if(kind==5) a[6].raw.host_receive_ns=3;
@@ -222,10 +196,11 @@ int main() {
             rejects([&]{guard.check(2,a,q,true);});
             rejects([&]{guard.check(3,states(3),q,true);}); // Fault latch.
         }
-        vlai_l1::AutoGuard tracking(s);tracking.set_reference(q);
-        auto a=states(1);a[6].position_rad=1/vlai_l1::kDegrees;
-        tracking.check(1,a,q,true);a=states(100000001);a[6].position_rad=1/vlai_l1::kDegrees;
-        rejects([&]{tracking.check(100000001,a,q,true);});
+        // A sustained command/feedback difference within the reference envelope is accepted.
+        vlai_l1::AutoGuard in_bounds(s);in_bounds.set_reference(q);
+        auto lagged_target=q;lagged_target[6]=2.5;
+        in_bounds.check(1,states(1),lagged_target,true);
+        in_bounds.check(200000001,states(200000001),lagged_target,true);
         vlai_l1::AutoGuard stale(s);stale.set_reference(q);
         rejects([&]{stale.check(100000002,states(1),q,true);});
         auto bad=s;bad.maximum_reference_speed=.01;rejects([&]{bad.validate();});

@@ -37,10 +37,18 @@ def _link(interface: str) -> dict[str, Any]:
     return entries[0]
 
 
-def _require_healthy(interface: str, baseline: dict[str, Any]) -> None:
+def _require_healthy(
+    interface: str, baseline: dict[str, Any], *, allow_single_receive_error: bool = False
+) -> None:
     current = _link(interface)
     health = lifecycle._decode_can_health(interface, json.dumps([current]))
-    if not health.healthy:
+    single_receive_error = (
+        allow_single_receive_error
+        and health.state == "ERROR-ACTIVE"
+        and health.txerr == 0
+        and health.rxerr == 1
+    )
+    if not health.healthy and not single_receive_error:
         raise RuntimeError(health.detail())
     if current["parentdev"] != baseline["parentdev"]:
         raise RuntimeError(f"{interface}: physical identity changed")

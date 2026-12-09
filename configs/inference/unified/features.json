@@ -19,7 +19,7 @@
   "root": "xarm_right_link0",
   "tip": "xarm_right_hand_tcp",
   "frame_hz": 30,
-  "capacity": 2048,
+  "capacity": 16384,
   "maximum_sample_gap_s": 0.1,
   "maximum_force_skew_s": 0.05
 }

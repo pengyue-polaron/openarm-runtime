@@ -19,13 +19,14 @@ from datetime import datetime, timezone
 from pathlib import Path
 
 from .configuration import SystemConfig, _is_loader_validated, load_system_config
-from .contracts import NamedJointVector
+from .contracts import NamedJointVector, SampleMetadata
 from .task_definition import (
     COORDINATE_KIND,
     FEATURES,
     POSE_KIND,
     canonical_pose_path,
     config_sha256,
+    contained_path,
     validate_joint_pose,
     validate_pose_record,
     validate_stationarity,
@@ -203,23 +204,8 @@ def capture_pose(
     replace: bool = False,
 ):
     """Capture fresh stationary feedback; optionally replace the old pose atomically."""
-    from .teleoperation.xair import XAirStateReceiver
-
     output = _output_path(config, task_id, output, replace=replace)
-    window = StationaryPoseWindow(config, spec)
-    deadline = time.monotonic_ns() + spec.maximum_hold_ns
-    with XAirStateReceiver(config, sides=("right",)) as receiver:
-        while time.monotonic_ns() < deadline:
-            sample = receiver.receive(timeout_s=config.teleoperation.state_timeout_s)
-            if sample is None:
-                raise PoseCaptureError("no fresh right teleoperation state received")
-            result = window.accept(*sample, now_ns=time.monotonic_ns())
-            if result is not None:
-                break
-        else:
-            raise PoseCaptureError(
-                f"right Follower did not become stationary in time: {window.last_diagnostics}"
-            )
+    result = read_teleop_pose(config, spec)
     record = {
         "schema_version": 1,
         "kind": POSE_KIND,
@@ -246,6 +232,27 @@ def capture_pose(
         **result,
     }
     return _write_record(config, task_id, record, output, replace=replace)
+
+
+def read_teleop_pose(config, spec):
+    """Read a fresh stationary window from the existing owner without motor access."""
+    from .teleoperation.xair import XAirStateReceiver
+
+    window = StationaryPoseWindow(config, spec)
+    deadline = time.monotonic_ns() + spec.maximum_hold_ns
+    with XAirStateReceiver(config, sides=("right",)) as receiver:
+        while time.monotonic_ns() < deadline:
+            sample = receiver.receive(timeout_s=config.teleoperation.state_timeout_s)
+            if sample is None:
+                raise PoseCaptureError("no fresh right teleoperation state received")
+            result = window.accept(*sample, now_ns=time.monotonic_ns())
+            if result is not None:
+                break
+        else:
+            raise PoseCaptureError(
+                f"right Follower did not become stationary in time: {window.last_diagnostics}"
+            )
+    return result
 
 
 def import_task_pose(config, task_id, source: Path, *, output: Path | None = None):
@@ -298,11 +305,135 @@ def import_task_pose(config, task_id, source: Path, *, output: Path | None = Non
     return _write_record(config, task_id, record, output)
 
 
+def import_dataset_pose(
+    config, task_id, dataset_root: Path, *, repo_id, revision, episode_index, first_frame, last_frame
+):
+    """Save a measured start from a stationary interval in LeRobot v3 data."""
+    import pyarrow.dataset as ds
+    import pyarrow.parquet as pq
+
+    output = _output_path(config, task_id, None)
+    root = Path(dataset_root).resolve()
+    info = json.loads((root / "meta/info.json").read_text())
+    tracked = json.loads((root / "meta/vlai_l1.json").read_text())
+    identity = {
+        "robot_id": config.robot_id,
+        "topology_id": config.topology_id,
+        "position_unit": "degree",
+        "teleoperation_provider": config.teleoperation.provider,
+        "teleoperation_source_revision": config.teleoperation.source_revision,
+        "feature_names": list(FEATURES),
+    }
+    if (
+        info.get("codebase_version") != "v3.0"
+        or any(tracked.get(key) != value for key, value in identity.items())
+        or info["features"]["observation.state"].get("names") != list(FEATURES)
+    ):
+        raise PoseCaptureError("dataset topology, coordinate unit or feature order mismatch")
+
+    episodes = ds.dataset(root / "meta/episodes", format="parquet").to_table(
+        columns=["data/chunk_index", "data/file_index", "length"],
+        filter=ds.field("episode_index") == episode_index,
+    ).to_pylist()
+    if len(episodes) != 1 or not 0 <= first_frame < last_frame < episodes[0]["length"]:
+        raise PoseCaptureError("a unique episode and a valid frame interval are required")
+    episode = episodes[0]
+    source = contained_path(root, info["data_path"].format(
+        chunk_index=episode["data/chunk_index"], file_index=episode["data/file_index"]
+    ))
+    rows = pq.read_table(
+        source,
+        columns=["frame_index", "timestamp", "observation.state"],
+        filters=[
+            ("episode_index", "=", episode_index),
+            ("frame_index", ">=", first_frame),
+            ("frame_index", "<=", last_frame),
+        ],
+    ).to_pylist()
+    rows.sort(key=lambda row: row["frame_index"])
+    if [row["frame_index"] for row in rows] != list(range(first_frame, last_frame + 1)):
+        raise PoseCaptureError("the stationary dataset interval must contain consecutive frames")
+
+    window = StationaryPoseWindow(config, CaptureSpec())
+    for row in rows:
+        stamp_ns = round(row["timestamp"] * 1e9)
+        follower = NamedJointVector(
+            dict(zip(FEATURES, row["observation.state"], strict=True)),
+            SampleMetadata(row["frame_index"], stamp_ns),
+            FEATURES,
+        )
+        result = window.accept(follower, now_ns=stamp_ns)
+    if result is None or result["stationary_samples"] != len(rows):
+        raise PoseCaptureError("the selected dataset interval is not a complete stationary window")
+    record = {
+        "schema_version": 1,
+        "kind": POSE_KIND,
+        "task_id": task_id,
+        "status": "recorded_reference_only",
+        "automatic_motion_enabled": False,
+        "coordinate_kind": COORDINATE_KIND,
+        "position_unit": "degree",
+        "feature_names": list(FEATURES),
+        "source": "lerobot_dataset",
+        "system_config": str(config.path),
+        "validation_config_sha256": config_sha256(config),
+        "dataset_time_ns": round(rows[0]["timestamp"] * 1e9),
+        "provenance": {
+            "mode": "dataset_import",
+            "dataset_repo": repo_id,
+            "dataset_revision": revision,
+            "episode_index": episode_index,
+            "first_frame_index": first_frame,
+            "last_frame_index": last_frame,
+            "source_path": str(source.relative_to(root)),
+            "source_sha256": hashlib.sha256(source.read_bytes()).hexdigest(),
+            "writer_source_sha256": hashlib.sha256(Path(__file__).read_bytes()).hexdigest(),
+            "original_config_sha256": tracked.get("system_config_sha256"),
+            "imported_utc": datetime.now(timezone.utc).isoformat(),
+        },
+        "follower_deg": dict(zip(FEATURES, rows[0]["observation.state"], strict=True)),
+        "stationary_window_ns": result["stationary_window_ns"],
+        "stationary_samples": result["stationary_samples"],
+        **window.last_diagnostics,
+    }
+    return _write_record(config, task_id, record, output)
+
+
+def capture_idle_pose(config, *, task_id, replace=False):
+    """Save an idle Follower's measured start without enabling or moving motors."""
+    from .parking_pose import read_idle_follower_pose
+
+    output = _output_path(config, task_id, None, replace=replace)
+    measured = read_idle_follower_pose(config)
+    record = {
+        **measured,
+        "schema_version": 1,
+        "kind": POSE_KIND,
+        "task_id": task_id,
+        "status": "recorded_reference_only",
+        "automatic_motion_enabled": False,
+        "system_config": str(config.path),
+        "stationary_spec_kind": "vlai_pose_capture_v1",
+        "provenance": {
+            "mode": "captured",
+            "source_sha256": hashlib.sha256(
+                json.dumps(measured, sort_keys=True, allow_nan=False).encode()
+            ).hexdigest(),
+            "writer_source_sha256": hashlib.sha256(Path(__file__).read_bytes()).hexdigest(),
+            "original_config_sha256": config_sha256(config),
+        },
+    }
+    return _write_record(config, task_id, record, output, replace=replace)
+
+
 def main(argv=None):
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--config", type=Path, required=True)
     parser.add_argument("--stationary-spec", type=Path)
     parser.add_argument("--task-id", required=True)
+    parser.add_argument(
+        "--idle", action="store_true", help="query an idle Follower without enabling"
+    )
     parser.add_argument(
         "--replace", action="store_true", help="replace only after successful capture"
     )
@@ -311,7 +442,10 @@ def main(argv=None):
     spec = CaptureSpec.load(
         args.stationary_spec or config.path.parents[2] / "configs/tasks/pose_capture.json"
     )
-    record = capture_pose(config, spec, task_id=args.task_id, replace=args.replace)
+    if args.idle:
+        record = capture_idle_pose(config, task_id=args.task_id, replace=args.replace)
+    else:
+        record = capture_pose(config, spec, task_id=args.task_id, replace=args.replace)
     print(
         json.dumps(
             {

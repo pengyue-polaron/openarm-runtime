@@ -8,7 +8,7 @@ import pytest
 
 from vlai_l1_runtime.configuration import load_system_config
 from vlai_l1_runtime.start_pose import import_task_pose
-from vlai_l1_runtime.task_definition import COORDINATE_KIND, FEATURES, load_task
+from vlai_l1_runtime.task_definition import COORDINATE_KIND, FEATURES, config_sha256, load_task
 
 ROOT = Path(__file__).resolve().parents[1]
 
@@ -153,11 +153,53 @@ def test_manifest_path_checkpoint_and_setting_validation(task_files, fault):
         load_task(config, path, require_start_pose=False)
 
 
+def test_settled_arrival_settings_are_loaded(task_files):
+    config, path, manifest, _, _ = task_files
+    manifest["settings"].update(
+        arrival_mode="settled",
+        arrival_settle_seconds=0.5,
+        arrival_settle_speed_deg_s=3.0,
+        arrival_settle_span_deg=0.3,
+        arrival_timeout_s=5.0,
+    )
+    path.write_text(json.dumps(manifest))
+    assert load_task(config, path, require_start_pose=False).settings["arrival_mode"] == "settled"
+
+
+@pytest.mark.parametrize(
+    "settings",
+    [
+        {"arrival_mode": "ignore"},
+        {"arrival_mode": True},
+        {"arrival_mode": "settled", "arrival_settle_seconds": 0.05},
+        {"arrival_mode": "settled", "arrival_settle_seconds": 0.5, "arrival_timeout_s": 0.2},
+        {"arrival_mode": "settled", "arrival_settle_speed_deg_s": float("nan")},
+        {"arrival_mode": "settled", "arrival_settle_span_deg": 0},
+    ],
+)
+def test_invalid_settled_arrival_settings_rejected(task_files, settings):
+    config, path, manifest, _, _ = task_files
+    manifest["settings"].update(settings)
+    path.write_text(json.dumps(manifest))
+    with pytest.raises(ValueError, match="arrival"):
+        load_task(config, path, require_start_pose=False)
+
+
 def test_optional_arrival_tolerance_is_loaded(task_files):
     config, path, manifest, _, _ = task_files
     manifest["settings"]["arrival_tolerance_deg"] = 2.0
     path.write_text(json.dumps(manifest))
     assert load_task(config, path, require_start_pose=False).settings["arrival_tolerance_deg"] == 2
+
+
+def test_optional_gripper_arrival_tolerance_is_loaded(task_files):
+    config, path, manifest, _, _ = task_files
+    manifest["settings"]["gripper_arrival_tolerance_deg"] = 4.0
+    path.write_text(json.dumps(manifest))
+    assert (
+        load_task(config, path, require_start_pose=False).settings["gripper_arrival_tolerance_deg"]
+        == 4
+    )
 
 
 @pytest.mark.parametrize("value", [0, -1, True, float("nan"), float("inf")])
@@ -167,3 +209,43 @@ def test_invalid_arrival_tolerance_is_rejected(task_files, value):
     path.write_text(json.dumps(manifest))
     with pytest.raises(ValueError, match="arrival_tolerance_deg"):
         load_task(config, path, require_start_pose=False)
+
+
+def test_language_task_accepts_a_stationary_dataset_start(task_files):
+    config, path, manifest, _, original = task_files
+    manifest.pop("distance_cm")
+    manifest.update(id="wipe-board", start_pose="data/start_poses/wipe-board.json")
+    path.write_text(json.dumps(manifest))
+
+    original.pop("receiver_sequence")
+    original.pop("source_monotonic_ns")
+    original.update(
+        kind="vlai_task_start_pose_v1",
+        task_id="wipe-board",
+        source="lerobot_dataset",
+        dataset_time_ns=0,
+        validation_config_sha256=config_sha256(config),
+        provenance={
+            "mode": "dataset_import",
+            "dataset_repo": "org/wipe-board",
+            "dataset_revision": "b" * 40,
+            "source_path": "data/chunk-000/file-000.parquet",
+            "source_sha256": "c" * 64,
+            "writer_source_sha256": "d" * 64,
+            "episode_index": 10,
+            "first_frame_index": 0,
+            "last_frame_index": 20,
+        },
+    )
+    pose = config.path.parents[2] / manifest["start_pose"]
+    pose.parent.mkdir(parents=True)
+    pose.write_text(json.dumps(original))
+    task = load_task(config, path)
+    assert task.pose == original
+    assert task.distance_cm is None
+    assert task.target_metadata == {}
+
+    original["stationary_samples"] = 1
+    pose.write_text(json.dumps(original))
+    with pytest.raises(ValueError, match="stationary"):
+        load_task(config, path)

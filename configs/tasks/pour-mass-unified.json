@@ -1,0 +1,26 @@
+{
+  "kind": "vlai_task_v1",
+  "id": "pour-mass-unified",
+  "prompt": "从250g沙子中倒100g",
+  "start_pose": "data/start_poses/pour-mass-unified.json",
+  "parking_pose": "configs/poses/pour_mass_unified_park.json",
+  "expected_checkpoint": {
+    "kind": "unified",
+    "path": "/data/research/pengyue/vlai-pour-inference-20261112/checkpoints/unified-pour-29999",
+    "deployment_sha256": "339f7f8c746256e6285f28399355a4cce5263c77d6e80d52020987098b970421"
+  },
+  "inference_spec": "configs/inference/pour_unified_right.json",
+  "automatic_policy": "configs/tasks/pour_follower_control.json",
+  "settings": {
+    "observation_max_age_s": 1.5,
+    "producer_timeout_s": 0.5,
+    "arrival_tolerance_deg": 2.0,
+    "arrival_timeout_s": 5.0,
+    "arrival_mode": "settled",
+    "arrival_settle_seconds": 0.5,
+    "arrival_settle_speed_deg_s": 3.0,
+    "arrival_settle_span_deg": 0.3
+  },
+  "target_mass_g": 100,
+  "unified_features": "configs/inference/pour_unified/features.json"
+}

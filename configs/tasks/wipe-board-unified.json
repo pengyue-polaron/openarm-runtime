@@ -1,0 +1,22 @@
+{
+  "kind": "vlai_task_v1",
+  "id": "wipe-board-unified",
+  "prompt": "Wipe the whiteboard.",
+  "start_pose": "data/start_poses/wipe-board-unified.json",
+  "expected_checkpoint": {
+    "kind": "unified",
+    "path": "/home/cv/workspace/vlai-wipe-unified-b51f976/storage/checkpoint",
+    "deployment_sha256": "22f633b4707d195afd95632d8fc3000627244ce55c03de93a6c05924e7a6ac65"
+  },
+  "inference_spec": "configs/inference/wipe_board_unified_right.json",
+  "automatic_policy": "configs/tasks/wipe_board_follower_control.json",
+  "settings": {
+    "observation_max_age_s": 1.5,
+    "policy_observation_max_age_s": null,
+    "producer_timeout_s": 0.5,
+    "arrival_tolerance_deg": 2.0,
+    "gripper_arrival_tolerance_deg": 4.0,
+    "arrival_timeout_s": 5.0
+  },
+  "unified_features": "configs/inference/wipe_board_unified/features.json"
+}

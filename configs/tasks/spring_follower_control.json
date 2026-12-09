@@ -1,0 +1,84 @@
+{
+  "kind": "isolated_right_follower_diagnostic_v1",
+  "side": "right",
+  "role": "follower",
+  "position_gains": {
+    "kp": [
+      240,
+      240,
+      240,
+      240,
+      24,
+      31,
+      50,
+      16
+    ],
+    "kd": [
+      3,
+      3,
+      3,
+      3,
+      0.2,
+      0.2,
+      0.4,
+      0.2
+    ]
+  },
+  "active_motor": "joint_4",
+  "amplitude_deg": 16.0,
+  "transition_seconds": 40.0,
+  "hold_seconds": 5.0,
+  "cycles": 1,
+  "hold_test_seconds": 5.0,
+  "maximum_amplitude_deg": 16.0,
+  "maximum_reference_speed_deg_s": 10.0,
+  "maximum_reference_acceleration_deg_s2": 2.4,
+  "maximum_observed_speed_deg_s": [
+    50,
+    50,
+    50,
+    50,
+    50,
+    50,
+    50,
+    50
+  ],
+  "maximum_tracking_error_deg": [
+    3,
+    3,
+    3,
+    3,
+    3,
+    3,
+    3,
+    2
+  ],
+  "tracking_persistence_seconds": 0.1,
+  "torque_limit_action": "warn",
+  "maximum_motor_torque_nm": [
+    13,
+    12,
+    8,
+    9,
+    3,
+    3,
+    3,
+    3
+  ],
+  "maximum_temperature_c": 70,
+  "maximum_relative_excursion_deg": [
+    3,
+    12,
+    12,
+    18,
+    12,
+    12,
+    12,
+    3
+  ],
+  "enabled_raw_status": 1,
+  "disabled_raw_status": 0,
+  "raw_log_capacity": 600000,
+  "shutdown_confirmation_seconds": 2.0,
+  "description": "Right-Follower spring contact-force task control. Software torque thresholds warn without disabling; J1/J4 warning levels are 13/9 Nm. Position bounds, temperature, motor status, feedback and protocol endpoint protections remain active."
+}
