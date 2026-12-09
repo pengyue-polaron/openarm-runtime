@@ -10,54 +10,70 @@ Bimanual OpenArm teleoperation, synchronized LeRobot dataset collection, Web ope
 </p>
 
 <p align="center">
-  <img src="docs/assets/openarm_oss/openarm_station_hero.png" alt="VLAI L1 bimanual OpenArm station in MuJoCo" width="90%">
+  <img src="docs/assets/openarm_oss/openarm_station_hero.png" alt="VLAI L1 bimanual OpenArm station" width="88%">
 </p>
 
-This repository is the runtime composition root for the **VLAI L1** bimanual OpenArm station. It owns hardware configuration, CAN bring-up and motor probing, synchronized multi-sensor data collection, the local Web workspace, and policy execution—with zero closed-source X-Air SDK dependencies.
+Runtime composition root for the **VLAI L1** bimanual OpenArm station: hardware configuration, SocketCAN FD bring-up, synchronized multi-sensor data collection, local Web workspace, and real-time policy execution—with zero closed-source X-Air SDK dependencies.
 
 ---
 
-## What It Does
+## Capabilities
 
-- **Bimanual 150 Hz Teleoperation**: Drives 4 OpenArm arms (32 Damiao MIT motors across 4 SocketCAN FD buses) through the unified open-source C++17 controller (`openarm_unified_150hz`), with calibrated KDL gravity/dynamics feedforward, J8 full-stroke gripper mapping, and desk-safe `v4` homing & reverse park.
-- **Synchronized Data Collection**: Records joint states, actions, multi-view cameras, and **optional** 6-axis FT wrench / electronic scale readings directly into atomic LeRobot v3.0 datasets, with one-command export to LeRobot v2.1.
-- **Web Operator Workspace**: Provides a lightweight browser console (`just panel` on `:8766`) with live camera streams, 4-arm online telemetry, one-click episode recording/reset controls, real-time joint/gripper plots, and dataset/hardware operations.
-- **VLA Policy Deployment**: Supports both guarded right-arm task inference (`vlai_l1_automatic_follower` for Pi0 / Unified / Pour / Contact models) and 150 Hz bimanual policy execution (`OAP1` Unix socket interface).
+- **150 Hz Open-Source Teleoperation**: Single-process C++17 controller (`openarm_unified_150hz`) driving 4 arms (32 Damiao MIT motors over 4 SocketCAN FD buses) with calibrated KDL gravity/RNE/friction feedforward, full-stroke gripper mapping, and desk-safe homing & reverse park.
+- **Synchronized Data Collection**: Records joint states, actions, multi-view cameras, and **optional** 6-axis FT wrench / electronic scale into atomic LeRobot v3.0 datasets, with one-command v2.1 export.
+- **Web Operator Workspace**: Lightweight browser console (`just panel` on `:8766`) with live camera streams, 4-arm telemetry, episode controls, real-time joint/gripper plots, and workflow execution.
+- **VLA Policy Deployment**: Guarded right-arm task inference (`native/openarm_follower`) and 150 Hz bimanual policy execution (`OAP1` Unix socket).
 
 ---
 
-## Modules & Repository Layout
+## Repository Structure
 
 ```text
 vlai-l1-runtime/
-├── Justfile                           # Short operator commands (up, teleop, panel, collect, task-*, policy-*)
+├── Justfile                                    # Operator commands (up, teleop, panel, collect, policy-*, task-*)
 ├── configs/
-│   ├── system/vlai_l1.toml            # CAN endpoints, cameras, optional FT/scale ports, Web & IPC settings
-│   ├── openarm/calibrated_openarm_params.json  # Calibrated KDL gravity/RNE, gains, FT payload, J8 endpoints
-│   ├── collection/                    # Collection contracts (default.toml bimanual, right_only.toml)
-│   ├── tasks/ & poses/                # Task definitions, start/park poses, prompt catalogs
-│   └── inference/                     # Remote Pi0 / Unified / Pour / Contact server specs
-├── native/openarm_follower/           # C++17 open-source right-arm task runner (OpenArmCAN + KDL, zero X-Air)
+│   ├── system/vlai_l1.toml                     # CAN endpoints, cameras, optional FT/scale, Web & IPC ports
+│   ├── openarm/calibrated_openarm_params.json  # Calibrated KDL dynamics, gains, FT payload, J8 limits, poses
+│   ├── collection/                             # Collection contracts (default.toml, right_only.toml)
+│   └── tasks/ & poses/ & inference/            # Task specs, start/park poses, remote policy server configs
+├── native/openarm_follower/                    # C++17 open-source task runner (OpenArmCAN + KDL)
 ├── src/vlai_l1_runtime/
-│   ├── teleoperation/                 # OpenArm OSS runtime manager, pure-SocketCAN Damiao probe, OAP1 bimanual client
-│   ├── collection/                    # Synchronized live capture, optional FT/scale sources, LeRobot v3/v2.1 pipeline
-│   ├── web_workspace.py & web_assets/ # Galaxea-style React Web workspace + passive VL1S telemetry hub + MJPEG proxy
-│   ├── camera_service.py & camera_ipc.py  # Persistent read-only camera bridge & preview service (:8088)
-│   ├── task_runtime.py & *_inference.py   # Guarded policy supervision & remote inference clients
-│   └── cli.py                         # Unified CLI entry point
-├── external/embodied-ops/             # Hardware-agnostic process supervisor, dataset & operator panel contracts
-└── tests/                             # Hardware-free unit and contract tests (pytest + CTest)
+│   ├── teleoperation/                          # OpenArm OSS runtime, pure-SocketCAN Damiao probe, OAP1 client
+│   ├── collection/                             # Synchronized capture, optional FT/scale sources, LeRobot pipeline
+│   ├── web_workspace.py & web_assets/          # React Web workspace + passive VL1S telemetry hub + MJPEG proxy
+│   ├── camera_service.py & camera_ipc.py       # Persistent read-only camera bridge (:8088)
+│   └── task_runtime.py & *_inference.py        # Policy supervision & remote inference clients
+├── external/embodied-ops/                      # Hardware-agnostic dataset & operator panel contracts
+└── tests/                                      # Hardware-free unit and contract tests (pytest + CTest)
 ```
 
-### Package Boundaries
-
-| Component | Responsibility |
+| Layer | Responsibility |
 | --- | --- |
+| `openarm-oss` (`openarm_unified_150hz`) | Real-time 150 Hz C++17 SocketCAN FD loop, KDL dynamics, filtering, desk-safe homing/park |
 | `vlai-l1-runtime` (this repo) | Station configs, camera/FT/scale collection, Web workspace, guarded task & policy orchestration |
-| `openarm-oss` (`openarm_unified_150hz`) | Real-time 150 Hz C++17 SocketCAN FD motor loop, KDL dynamics, anti-wobble filtering, desk-safe homing/park |
-| `embodied-ops` | Hardware-independent LeRobot v3/v2.1 contracts, prompt registry, single-owner workflow supervision |
+| `embodied-ops` | Hardware-independent LeRobot dataset contracts, prompt registry, workflow process supervision |
 
-All real-time control runs in C++17 and talks to Python/Web strictly over local non-blocking Unix sockets (`VL1S` state at 100 Hz, `ADJUST_POSITION` reset, `OAP1` policy targets, and `camera-bridge.sock`), so browser or Python activity never perturbs CAN timing.
+Real-time C++ control communicates with Python and the Web UI strictly over non-blocking local Unix sockets (`VL1S`, `ADJUST_POSITION`, `OAP1`, `camera-bridge.sock`).
+
+---
+
+## Station Geometry & Bimanual Workspace
+
+The robot sits on a **50.0 cm** pedestal **16.0 cm** behind the front edge of the **150.8 × 75.7 × 74.6 cm** work desk, placing the tabletop at `z = +24.6 cm` above the OpenArm base (`45.2 cm` below shoulder height `69.8 cm`).
+
+- **How desk & pedestal height were selected**: Using MuJoCo forward kinematics over 150,000 valid poses within commissioned joint limits, we swept pedestal height against collision-free top-down tabletop manipulation area (requiring TCP within `0–14 cm` above the desk, wrist `≥ 5 cm` and elbow `≥ 14 cm` above the desk, and downward grasp pitch). Raising the pedestal above `50 cm` reduces reach across the tabletop; lowering it below `48.6 cm` crowds elbow and startup clearance. **`50.0 cm`** sits inside the optimal **`48.6–50.1 cm`** band.
+- **Resulting bimanual workspace**: **`0.40 m²`** total collision-free tabletop reach and **`0.11 m²`** shared bimanual overlap (`X ∈ [17.5, 47.5] cm` depth × `Y ∈ [-22.5, +22.5] cm` width).
+- **Desk-safe startup & reverse park**: Because powered-off arms hang vertically behind the desk, startup (`--home-first`) tucks the arms back, curls them high above the desk edge (**+70.3 mm** 3D mesh clearance, **25.1 cm** max lateral reach), and reaches cleanly into Ready; shutdown (`--park-on-exit`) reverses the path back to vertical hang before verified 8/8 motor disable.
+
+<p align="center">
+  <img src="docs/assets/openarm_oss/fig3_workspace_and_desk_height.png" alt="Bimanual tabletop workspace, pedestal height selection, and side homing profile" width="100%">
+  <br>
+  <em><strong>Station geometry &amp; workspace.</strong> (a) Collision-free left, right, and shared bimanual reach on the tabletop at <code>z = +24.6 cm</code>. (b) Pedestal height sweep for a 74.6 cm desk showing the selected <code>50.0 cm</code> height inside the <code>48.6–50.1 cm</code> band. (c) Side profile of the station and desk-safe homing trajectory (<code>+70.3 mm</code> mesh clearance).</em>
+</p>
+
+<p align="center">
+  <img src="docs/assets/openarm_oss/openarm_homing.gif" alt="Desk-safe startup homing and reverse park animation" width="76%">
+</p>
 
 ---
 
@@ -65,98 +81,65 @@ All real-time control runs in C++17 and talks to Python/Web strictly over local 
 
 All commands run from `~/vlai-l1-runtime` on Jetson Orin NX.
 
-### 1. Build & Offline Self-Check (No Motor Power Needed)
-
 ```bash
-just oss-build    # Build openarm_unified_150hz & native/openarm_follower against OpenArmCAN
-just oss-check    # Run C++ ctest, --check-only (FT on/off), and strict zero-X-Air ldd audit
-just check        # Run Python pytest, ruff check, and ruff format --check
-```
+# Build & offline verification (no motor power required)
+just oss-build    # Build openarm_unified_150hz & native/openarm_follower (OpenArmCAN)
+just oss-check    # C++ ctest, --check-only (FT on/off), and zero-X-Air ldd audit
+just check        # Python pytest, ruff check, ruff format --check
 
-### 2. Daily Teleoperation & Web Workspace
-
-```bash
-just up           # Bring up 4× CAN FD (1M/5M, USB-port verified) & read-only probe 32/32 motors
-just teleop       # Start 150 Hz bimanual teleop (v4 desk-safe homing + Ctrl-C reverse park)
-just panel        # Launch Web Workspace at http://<jetson-ip>:8766
-just stop         # Graceful v4 reverse park + verified 8/8 DISABLED (run twice to disable immediately)
+# Teleoperation & Web workspace
+just up           # Configure 4× CAN FD (1M/5M, USB-port verified) & read-only probe 32/32 motors
+just teleop       # Start 150 Hz bimanual teleop (desk-safe homing + Ctrl-C reverse park)
+just panel        # Open Web Workspace at http://<jetson-ip>:8766
+just stop         # Graceful reverse park + verified 8/8 DISABLED (run twice to disable immediately)
 ```
 
 Shortcuts: `just probe`, `just teleop-left`, `just teleop-right`, `just teleop-no-ft`.
 
-<p align="center">
-  <img src="docs/assets/openarm_oss/openarm_v4_homing.gif" alt="OpenArm v4 desk-safe startup homing and reverse park animation" width="78%">
-  <br>
-  <em><strong>Desk-safe startup &amp; reverse park (<code>v4</code>).</strong> On startup (<code>--home-first</code>), arms tuck back behind the desk, curl high with +70.3 mm mesh clearance, and reach smoothly to Ready; on exit (<code>--park-on-exit</code>), they reverse cleanly back to vertical hang before verified 8/8 disable.</em>
-</p>
-
-### 3. Data Collection (FT Sensor & Scale Optional)
-
-Both the 6-axis HKVL FT sensor and electronic scale are built in and recorded by default when installed, and can be disabled cleanly when detached:
+### Data Collection (FT Sensor & Scale Optional)
 
 ```bash
-# Standard collection (cameras + FT + scale)
-just collect <experiment> "<exact prompt>"
-just collect-right <experiment> "<exact prompt>"
-
-# Without FT sensor or scale (also disables right-arm FT payload gravity compensation)
-just collect-no-ft <experiment> "<exact prompt>"
-just collect-right-no-ft <experiment> "<exact prompt>"
-
-# Dataset validation & LeRobot v2.1 export
-just dataset-doctor <experiment>
-just export-v21 <experiment>
+just collect <exp> "<prompt>"           # Bimanual (cameras + FT + scale)
+just collect-no-ft <exp> "<prompt>"     # Bimanual without FT/scale (also disables right FT payload comp)
+just collect-right <exp> "<prompt>"     # Right-only (cameras + FT + scale)
+just collect-right-no-ft <exp> "<prompt>"
+just dataset-doctor <exp>               # Validate canonical LeRobot v3.0 dataset
+just export-v21 <exp>                   # Export LeRobot v2.1 derivative
 ```
 
-You can also toggle sensors per collection profile with `record_ft = false` / `record_scale = false` in `configs/collection/*.toml`, or via `VLAI_COLLECT_NO_FT=1` / `VLAI_COLLECT_NO_SCALE=1`.
+Sensors can also be toggled per profile (`record_ft = false` / `record_scale = false` in `configs/collection/*.toml`) or via `VLAI_COLLECT_NO_FT=1` / `VLAI_COLLECT_NO_SCALE=1`.
 
-### 4. Policy Execution & Inference
+### Policy Execution
 
-**Bimanual 150 Hz policy runner (`OAP1` socket):**
 ```bash
-just policy-bimanual          # Listens on /run/vlai-l1/openarm-policy.sock (use OpenArmBimanualPolicyClient)
-just policy-bimanual-no-ft    # Same without right-arm FT payload compensation
-```
+# 150 Hz bimanual policy runner (OAP1 Unix DGRAM at /run/vlai-l1/openarm-policy.sock)
+just policy-bimanual
+just policy-bimanual-no-ft
 
-**Guarded right-arm task inference (Pi0 / Unified / Pour / Contact):**
-```bash
+# Guarded right-arm task inference (Pi0 / Unified / Pour / Contact on work-pc)
 just task-check <task>
-just task-start <task> <session_dir>   # Opens CAN, moves to saved start pose, holds
+just task-start <task> <session_dir>
 just task-status <session_dir>
-just task-policy <session_dir>         # Streams live policy actions
-just task-finish <session_dir>         # Returns to start pose (keeps torque)
-just task-park <session_dir>           # Moves smoothly to parking pose (keeps torque)
-just task-shutdown <session_dir>       # Disables motors and closes session
+just task-policy <session_dir>
+just task-finish <session_dir>          # Return to start pose (hold torque)
+just task-park <session_dir>            # Move to parking pose (hold torque)
+just task-shutdown <session_dir>        # Disable motors and close session
 ```
-
-Remote inference servers run on `asus4090` (`work-pc` from Jetson) via local SSH tunnels (`8808` Pi0, `8809` Unified, `8810` Pour, `8811` Contact). Persistent cameras are managed via `just cameras start|status|stop`.
 
 ---
 
-## Control Stack Optimizations & Hardware Benchmarks
+## Open-Source Stack Benchmarks (Before vs. After)
 
-After migrating from the legacy closed-source X-Air stack to our open-source C++17 `OpenArmCAN` 150 Hz controller, we tuned tracking, damping, gripper mapping, and desk-safe trajectories directly on the 4-arm station:
-
-- **Unified 150 Hz Scheduling**: Single-thread 4-slot staggered CAN-FD loop (`SCHED_FIFO`) across 32 motors with **0 overruns** (~11% of 1 CPU core) and verified parallel 8/8 `DISABLED` shutdown.
-- **Abrupt-Stop & Hover Micro-Tremor Suppression**: Adaptive One-Euro filtering (`4.5 Hz` at rest → `>40 Hz` in motion), velocity-gated lead, `tanh(4·dq)` friction smoothing, and deadbeat `Kd` reduced hover jitter RMS by **6.20×** (left) / **5.85×** (right) and post-stop TCP overshoot by **20–31%**.
-- **High-Speed Bimanual Tracking**: Calibrated Orocos KDL gravity + RNE inertia (`0.85×`) + friction feedforward achieved **0.295°** mean RMS (left, `3.97 mm` TCP) and **0.359°** mean RMS (right with 340 g FT, `0.049°` static hold).
-- **Full-Stroke Gripper Calibration (J8)**: Probed physical hard stops on all 4 grippers and enabled linear full-stroke mapping, increasing usable follower travel from **42% / 57%** to **97.6% / 97.9%** with gentle `+0.31/+0.32 Nm` pinch hold.
-- **Desk-Safe Compact Homing & Reverse Park (`v4`)**: 4-phase bicep-curl trajectory verified in MuJoCo against exact station CAD and live 4-arm runs, providing **+70.3 mm** 3D mesh clearance above the work desk with **60.5% less lateral sweep** than `v3` (`max |Y| = 25.1 cm`).
+All measurements below are from live 4-arm powered hardware on Jetson Orin NX comparing the pre-tuning baseline against the calibrated 150 Hz open-source stack (**0 CAN overruns**, ~11% of 1 CPU core):
 
 <p align="center">
-  <img src="docs/assets/openarm_oss/fig1_baseline_vs_tuned.png" alt="Figure 1: Before vs After dynamics and 150 Hz tracking evaluation" width="100%">
+  <img src="docs/assets/openarm_oss/fig1_baseline_vs_tuned.png" alt="Dynamics and tracking Before vs After" width="100%">
   <br>
-  <em><strong>Figure 1. Dynamics &amp; tracking (Before vs. After).</strong> (a–b) Real right-arm (340 g FT payload) tracking across Lift, 7-Axis Fast Sine, Static Hold, and Return: calibrated KDL gravity + FT payload + friction feedforward reduces mean J1–J7 RMS by 3.5× (1.46° → 0.42°) and peak error by 4.4× (6.76° → 1.52°). (c) Adding RNE inertia + friction refinement at 150 Hz further tightens simultaneous bimanual high-speed tracking to 0.295° (left) and 0.359° (right).</em>
+  <em><strong>Figure 1. Dynamics &amp; tracking (Before vs. After).</strong> (a–b) Real right-arm (340 g FT payload) tracking across Lift, 7-Axis Fast Sine, Static Hold, and Return: calibrated KDL gravity + FT payload + friction feedforward reduces mean J1–J7 RMS by 3.5× (<code>1.46° → 0.42°</code>) and peak error by 4.4× (<code>6.76° → 1.52°</code>). (c) RNE inertia + friction feedforward at 150 Hz tightens simultaneous bimanual tracking to <code>0.295°</code> (left) and <code>0.359°</code> (right).</em>
 </p>
 
 <p align="center">
-  <img src="docs/assets/openarm_oss/fig2_stop_and_hover.png" alt="Figure 2: Before vs After abrupt-stop settling and hover micro-tremor" width="100%">
+  <img src="docs/assets/openarm_oss/fig2_stability_and_gripper.png" alt="Hover/stop stability and gripper stroke Before vs After" width="100%">
   <br>
-  <em><strong>Figure 2. Abrupt-stop &amp; hover stability (Before vs. After).</strong> Real-hardware A/B comparison of adaptive One-Euro filtering and deadbeat damping on abrupt stops and 7–11 Hz hover excitation: hover velocity jitter RMS drops by 6.20× (left: 8.3 → 1.3 °/s) and 5.85× (right: 8.1 → 1.4 °/s), while worst post-stop TCP peak decreases by 20% / 31%.</em>
-</p>
-
-<p align="center">
-  <img src="docs/assets/openarm_oss/fig3_gripper_and_homing.png" alt="Figure 3: Before vs After gripper calibration and desk-safe homing" width="100%">
-  <br>
-  <em><strong>Figure 3. Gripper calibration &amp; desk-safe homing (Before vs. After).</strong> (a–b) Calibrating physical J8 hard stops expands realized follower stroke from 41.9% / 55.7% (1:1 map) to 97.6% / 97.9% with gentle +0.31 / +0.32 Nm closed pinch hold. (c) <code>v4</code> compact bicep-curl homing reduces lateral sweep by 60.5% vs. <code>v3</code> (63.5 → 25.1 cm) while maintaining +70.3 mm desk mesh clearance and 1.52 / 2.38 mm hands-off hold TCP RMS.</em>
+  <em><strong>Figure 2. Stop/hover stability &amp; gripper calibration (Before vs. After).</strong> (a–b) Adaptive One-Euro filtering and deadbeat damping cut 7–11 Hz hover velocity jitter by 6.20× (left: <code>8.3 → 1.3 °/s</code>) and 5.85× (right: <code>8.1 → 1.4 °/s</code>), and reduce worst post-stop TCP peak by 20% / 31%. (c) Physical hard-stop calibration expands usable J8 follower stroke from <code>41.9% / 55.7%</code> (1:1 map) to <code>97.6% / 97.9%</code> with steady <code>+0.31 / +0.32 Nm</code> closed pinch hold.</em>
 </p>
