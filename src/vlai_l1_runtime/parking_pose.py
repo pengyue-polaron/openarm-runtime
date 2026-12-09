@@ -24,8 +24,12 @@ def parking_path(config):
     return config.path.parents[2] / "configs/poses/right_follower_park.json"
 
 
-def load_parking_pose(config):
-    record = json.loads(parking_path(config).read_text())
+def load_parking_pose(config, path=None, *, task_id=None):
+    record = json.loads((path or parking_path(config)).read_text())
+    return validate_parking_pose(config, record, task_id=task_id)
+
+
+def validate_parking_pose(config, record, *, task_id=None):
     if (
         type(record) is not dict
         or record.get("kind") != "vlai_parking_pose_v1"
@@ -37,12 +41,14 @@ def load_parking_pose(config):
         or record.get("validation_config_sha256") != config_sha256(config)
     ):
         raise ValueError("parking pose identity, units or configuration mismatch")
+    if task_id is not None and record.get("task_id") != task_id:
+        raise ValueError("parking pose task identity mismatch")
     validate_joint_pose(config, record.get("follower_deg"))
     validate_stationarity(record)
     return record
 
 
-def capture_parking_pose(config):
+def read_idle_follower_pose(config):
     """Query only the idle right Follower; never enable, disable or move it."""
     from .teleoperation import lifecycle
     from .teleoperation.can_probe import probe_motor_feedback
@@ -50,8 +56,11 @@ def capture_parking_pose(config):
     from .teleoperation.xair import verify_xair_dependency
 
     if os.geteuid() != 0:
-        raise RuntimeError("idle parking capture requires root")
-    dependency = verify_xair_dependency(config)
+        raise RuntimeError("idle pose capture requires root")
+    if os.environ.get("VLAI_TELEOP_BACKEND", "openarm_oss").strip().lower() == "xair":
+        probe_can_library = verify_xair_dependency(config).can_library
+    else:
+        probe_can_library = None
     endpoint = next(e for e in config.can.endpoints if (e.side, e.role) == ("right", "follower"))
     window = StationaryPoseWindow(config, CaptureSpec())
     record = None
@@ -84,7 +93,7 @@ def capture_parking_pose(config):
             probe_motor_feedback(
                 config,
                 endpoint.interface,
-                dependency.can_library,
+                probe_can_library,
                 on_feedback=observe,
                 check_health=lambda: _require_healthy(endpoint.interface, baseline),
             )
@@ -112,7 +121,34 @@ def capture_parking_pose(config):
         interface=endpoint.interface,
         parentdev=endpoint.parentdev,
     )
-    path = parking_path(config)
+    return record
+
+
+def capture_parking_pose(config, *, task=None, teleop=False):
+    path = parking_path(config) if task is None else task.parking_pose
+    if path is None:
+        raise ValueError("task has no configured parking_pose destination")
+    if teleop:
+        from .start_pose import read_teleop_pose
+
+        record = read_teleop_pose(config, CaptureSpec())
+        record.update(
+            kind="vlai_parking_pose_v1",
+            side="right",
+            role="follower",
+            position_unit="degree",
+            coordinate_kind=COORDINATE_KIND,
+            feature_names=list(FEATURES),
+            validation_config_sha256=config_sha256(config),
+            captured_utc=datetime.now(timezone.utc).isoformat(),
+            source="existing_x_air_right_state_ipc",
+            source_socket=str(config.teleoperation.state_socket_path),
+        )
+    else:
+        record = read_idle_follower_pose(config)
+    if task is not None:
+        record["task_id"] = task.id
+    validate_parking_pose(config, record, task_id=None if task is None else task.id)
     temporary = path.with_suffix(".tmp")
     try:
         temporary.write_text(json.dumps(record, indent=2) + "\n")

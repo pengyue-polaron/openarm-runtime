@@ -25,8 +25,54 @@ _CAN_FILTER = struct.Struct("=II")
 _CAN_ID = struct.Struct("=I")
 _CAN_MTU = 16
 _CAN_FD_MTU = 72
+_CANFD_BRS = 0x01
+_CAN_FRAME = struct.Struct("=IBBBB8s")
+_CANFD_FRAME = struct.Struct("=IBBBB64s")
+_DAMIAO_REFRESH_ID = 0x7FF
 _SDK_OK = 0
 _RECEIVE_TIMEOUT_US = 2_000
+
+# Exact Damiao (p_max_rad, v_max_rad_s, t_max_nm) limits matching openarm_can.
+_DAMIAO_LIMITS: dict[str, tuple[float, float, float]] = {
+    "DM3507": (12.5, 50.0, 5.0),
+    "DM4310": (12.5, 30.0, 10.0),
+    "DM4310_48V": (12.5, 50.0, 10.0),
+    "DM4340": (12.5, 10.0, 28.0),
+    "DM4340_48V": (12.5, 10.0, 28.0),
+    "DM6006": (12.5, 45.0, 20.0),
+    "DM8006": (12.5, 45.0, 40.0),
+    "DM8009": (12.5, 45.0, 54.0),
+    "DM10010L": (12.5, 25.0, 200.0),
+    "DM10010": (12.5, 20.0, 200.0),
+    "DMH3510": (12.5, 280.0, 1.0),
+    "DMH6215": (12.5, 45.0, 10.0),
+    "DMG6220": (12.5, 45.0, 10.0),
+}
+
+
+def encode_damiao_refresh_frame(send_id: int, *, can_fd: bool) -> bytes:
+    """Encode one motion-free Damiao 0xCC state-refresh frame for SocketCAN."""
+    data = bytes((send_id & 0xFF, (send_id >> 8) & 0xFF, 0xCC, 0, 0, 0, 0, 0))
+    if can_fd:
+        return _CANFD_FRAME.pack(_DAMIAO_REFRESH_ID, 8, _CANFD_BRS, 0, 0, data.ljust(64, b"\x00"))
+    return _CAN_FRAME.pack(_DAMIAO_REFRESH_ID, 8, 0, 0, 0, data)
+
+
+def decode_damiao_state(motor_type: str, payload: bytes) -> tuple[float, float, float]:
+    """Decode an 8-byte Damiao MIT state reply into (pos_rad, vel_rad_s, torque_nm)."""
+    if len(payload) != 8:
+        raise MotorFeedbackProbeError(f"Damiao state payload must be 8 bytes, got {len(payload)}")
+    limits = _DAMIAO_LIMITS.get(motor_type)
+    if limits is None:
+        raise MotorFeedbackProbeError(f"unsupported Damiao motor_type: {motor_type!r}")
+    p_raw = (payload[1] << 8) | payload[2]
+    v_raw = (payload[3] << 4) | (payload[4] >> 4)
+    t_raw = ((payload[4] & 0x0F) << 8) | payload[5]
+    p_max, v_max, t_max = limits
+    pos = p_raw * (2.0 * p_max) / 65535.0 - p_max
+    vel = v_raw * (2.0 * v_max) / 4095.0 - v_max
+    tau = t_raw * (2.0 * t_max) / 4095.0 - t_max
+    return (pos, vel, tau)
 
 
 @dataclass(frozen=True)
@@ -206,7 +252,7 @@ class _CanSdkSession:
 class _SocketCanProbeBackend:
     def __init__(
         self,
-        library_path: Path,
+        library_path: Path | None,
         interface: str,
         *,
         can_fd: bool,
@@ -214,9 +260,11 @@ class _SocketCanProbeBackend:
     ) -> None:
         self._expected = frozenset(motor.receive_id for motor in motors)
         self._motors = motors
+        self._can_fd = can_fd
         self._raw_frames: dict[int, RawMotorFrame] = {}
         self._raw_counts: dict[int, int] = {}
         self._names_by_id = {motor.receive_id: motor.name for motor in motors}
+        self._session: _CanSdkSession | None = None
         self._socket = socket.socket(socket.AF_CAN, socket.SOCK_RAW, socket.CAN_RAW)
         try:
             self._socket.setsockopt(socket.SOL_CAN_RAW, socket.CAN_RAW_FD_FRAMES, 1)
@@ -230,12 +278,13 @@ class _SocketCanProbeBackend:
             self._socket.setsockopt(socket.SOL_CAN_RAW, socket.CAN_RAW_FILTER, filters)
             self._socket.setblocking(False)
             self._socket.bind((interface,))
-            self._session = _CanSdkSession(
-                library_path,
-                interface,
-                can_fd=can_fd,
-                motors=motors,
-            )
+            if library_path is not None:
+                self._session = _CanSdkSession(
+                    library_path,
+                    interface,
+                    can_fd=can_fd,
+                    motors=motors,
+                )
             # Let the newly opened USB/CAN session settle before the FIRST
             # request. No warm-up request is sent and no failed round is skipped.
             # Both roles passed 2 x 40 complete paired rounds with this delay.
@@ -244,11 +293,28 @@ class _SocketCanProbeBackend:
             self._socket.close()
             raise
 
+    def _send_native_refresh(self) -> None:
+        for motor in self._motors:
+            frame = encode_damiao_refresh_frame(motor.send_id, can_fd=self._can_fd)
+            try:
+                written = self._socket.send(frame)
+            except OSError as exc:
+                raise MotorFeedbackProbeError(
+                    f"SocketCAN refresh send failed for {motor.name}: {exc}"
+                ) from exc
+            if written != len(frame):
+                raise MotorFeedbackProbeError(
+                    f"SocketCAN short refresh write for {motor.name}: {written}/{len(frame)}"
+                )
+
     def sample_round(self, period_s: float) -> frozenset[int]:
         self._drain()
         self._raw_frames.clear()
         self._raw_counts.clear()
-        self._session.refresh()
+        if self._session is not None:
+            self._session.refresh()
+        else:
+            self._send_native_refresh()
         deadline = time.monotonic() + period_s
         observed: set[int] = set()
         while time.monotonic() < deadline:
@@ -296,7 +362,8 @@ class _SocketCanProbeBackend:
 
     def close(self) -> None:
         try:
-            self._session.close()
+            if self._session is not None:
+                self._session.close()
         finally:
             self._socket.close()
 
@@ -305,9 +372,23 @@ class _SocketCanProbeBackend:
             raise MotorFeedbackProbeError("raw feedback round is incomplete")
         if any(count != 1 for count in self._raw_counts.values()):
             raise MotorFeedbackProbeError("raw/SDK pairing is ambiguous: duplicate motor responses")
-        return replace(
-            self._session.read_feedback(),
-            raw_frames=tuple(self._raw_frames[motor.receive_id] for motor in self._motors),
+        ordered_frames = tuple(self._raw_frames[motor.receive_id] for motor in self._motors)
+        if self._session is not None:
+            return replace(
+                self._session.read_feedback(),
+                raw_frames=ordered_frames,
+            )
+        decoded = [
+            decode_damiao_state(motor.motor_type, bytes.fromhex(frame.payload_hex))
+            for motor, frame in zip(self._motors, ordered_frames, strict=True)
+        ]
+        return MotorFeedback(
+            names=tuple(motor.name for motor in self._motors),
+            monotonic_ns=max(frame.host_receive_monotonic_ns for frame in ordered_frames),
+            position_rad=tuple(item[0] for item in decoded),
+            velocity_rad_s=tuple(item[1] for item in decoded),
+            torque_nm=tuple(item[2] for item in decoded),
+            raw_frames=ordered_frames,
         )
 
     def __enter__(self) -> _SocketCanProbeBackend:
@@ -329,7 +410,7 @@ class _SocketCanProbeBackend:
 def probe_motor_feedback(
     config: SystemConfig,
     interface: str,
-    can_library: Path,
+    can_library: Path | None = None,
     *,
     on_feedback: Callable[[int, MotorFeedback], None] | None = None,
     check_health: Callable[[], None] | None = None,

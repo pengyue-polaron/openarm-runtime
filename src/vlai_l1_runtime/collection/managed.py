@@ -12,7 +12,9 @@ import time
 from collections import deque
 from collections.abc import Callable, Iterable
 from concurrent.futures import ThreadPoolExecutor
+from contextlib import nullcontext
 from dataclasses import dataclass
+from datetime import datetime, timezone
 from pathlib import Path
 from typing import Protocol, TextIO
 
@@ -41,6 +43,8 @@ from ..teleoperation import (
     verify_xair_dependency,
 )
 from ..teleoperation.lifecycle import _read_link_is_up, validate_feedback_log_options
+from ..teleoperation.openarm_oss import ManagedOpenArmRuntime
+from .can_diagnostic import CollectionCanDiagnostic
 from .configuration import CollectionConfig
 from .dataset import (
     DirectLeRobotEpisode,
@@ -319,15 +323,24 @@ class ManagedXAirRuntimes:
         console.success("Teleoperation stopped; selected CAN links are disabled and down")
 
 
+def default_runtime_factory() -> type[RuntimeSession]:
+    """Use OpenArm OSS unified 150 Hz runtime by default (override via VLAI_TELEOP_BACKEND=xair)."""
+    if os.environ.get("VLAI_TELEOP_BACKEND", "openarm_oss").strip().lower() == "xair":
+        return ManagedXAirRuntimes
+    return ManagedOpenArmRuntime
+
+
 def collect_managed_session(
     config: CollectionConfig,
     *,
     experiment: str,
     task: str,
-    runtime_factory: type[RuntimeSession] = ManagedXAirRuntimes,
+    runtime_factory: type[RuntimeSession] | None = None,
 ) -> tuple[EpisodeResult, ...]:
     """Collect operator-bounded episodes in one persistent teleoperation session."""
 
+    if runtime_factory is None:
+        runtime_factory = default_runtime_factory()
     task = normalize_task(task)
     identity = identity_from_config(config, experiment)
     provenance = provenance_from_config(config)
@@ -358,7 +371,10 @@ def collect_managed_session(
         f"{config.system.camera_preview.port} · pid {camera_status.pid}"
     )
     console.step("Authorizing realtime lifecycle")
-    ManagedXAirRuntimes.authorize()
+    if hasattr(runtime_factory, "authorize"):
+        runtime_factory.authorize()
+    else:
+        ManagedXAirRuntimes.authorize()
     receiver = XAirStateReceiver(config.system, sides=config.teleoperation_sides)
     from .live import LiveCollectionSource
 
@@ -368,8 +384,20 @@ def collect_managed_session(
     )
     results: list[EpisodeResult] = []
 
+    diagnostic = nullcontext()
+    if runtime_factory is ManagedXAirRuntimes and config.teleoperation_sides == ("right",):
+        interface = str(describe_xair_side(config.system, "right")["follower_can"])
+        run_id = (
+            datetime.now(timezone.utc).strftime("%Y%m%dT%H%M%S")
+            + f"-{time.time_ns() % 1_000_000_000:09d}"
+        )
+        diagnostic = CollectionCanDiagnostic(
+            config.system,
+            interface,
+            config.repo_root / "data" / "collection-diagnostics" / experiment / run_id,
+        )
     console.step("Preflighting state socket and recorded cameras")
-    with source:
+    with source, diagnostic:
         _preflight_cameras(source.camera_source, config)
         console.success("Recorded cameras are fresh, synchronized, and ready")
         with runtime_factory(config) as runtimes:
@@ -505,14 +533,15 @@ def _wait_for_episode_start(
 
 
 def reset_managed_teleoperation(config: CollectionConfig) -> None:
-    """Run SDK startup alignment for the selected sides, then shut them down."""
+    """Run startup alignment for the selected sides, then shut them down."""
 
-    if config.system.teleoperation.blockers:
+    factory = default_runtime_factory()
+    if factory is ManagedXAirRuntimes and config.system.teleoperation.blockers:
         blockers = ", ".join(config.system.teleoperation.blockers)
         raise RuntimeError(f"teleoperation reset is unavailable: {blockers}")
-    ManagedXAirRuntimes.authorize()
+    factory.authorize()
     receiver = XAirStateReceiver(config.system, sides=config.teleoperation_sides)
-    with receiver, ManagedXAirRuntimes(config) as runtimes:
+    with receiver, factory(config) as runtimes:
         runtimes.wait_until_ready(receiver)
     console.success("Standalone teleoperation reset complete; startup alignment succeeded")
 

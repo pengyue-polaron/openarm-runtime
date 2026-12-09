@@ -5,7 +5,17 @@
 #include "task_command_filter.hpp"
 #include "passive_feedback_log.hpp"
 #include "runtime_safety.hpp"
+#ifdef VLAI_L1_USE_OPENARM_CAN
+#include "arm_kdl_model.hpp"
+#include "calibrated_config.hpp"
+#include <openarm/can/socket/openarm.hpp>
+#include <openarm/damiao_motor/dm_motor_constants.hpp>
+#include <algorithm>
+#include <cstdlib>
+#include <memory>
+#else
 #include <xarm_can_sdk.h>
+#endif
 #include <sys/prctl.h>
 #include <sys/socket.h>
 #include <sys/ioctl.h>
@@ -37,14 +47,113 @@ std::uint64_t now_ns() {
     timespec t{}; if (clock_gettime(CLOCK_MONOTONIC,&t)) throw std::runtime_error("clock failed");
     return static_cast<std::uint64_t>(t.tv_sec)*1'000'000'000+t.tv_nsec;
 }
+using vlai_l1::Input;
+using vlai_l1::read_input;
+#ifdef VLAI_L1_USE_OPENARM_CAN
+openarm::damiao_motor::MotorType map_vlai_motor_type(int code) {
+    using MT = openarm::damiao_motor::MotorType;
+    switch (code) {
+        case 0: return MT::DM4310;
+        case 1: return MT::DM4340;
+        case 2: return MT::DM6006;
+        case 3: return MT::DM8006;
+        case 4: return MT::DM8009;
+        case 5: return MT::DM10010L;
+        case 6: return MT::DM10010;
+        case 8: return MT::DMH3510;
+        case 9: return MT::DM4310;
+        default: throw std::runtime_error("unsupported vlai motor_type code: " + std::to_string(code));
+    }
+}
+struct Handle {
+    std::unique_ptr<openarm::can::socket::OpenArm> arm;
+    bool use_gravity_ff = false;
+    openarm_unified::ArmKdlModel kdl;
+    std::array<double, openarm_unified::kArmDof> g_scale{};
+
+    void open(const Input& input) {
+        arm = std::make_unique<openarm::can::socket::OpenArm>(input.interface, true);
+        std::vector<openarm::damiao_motor::MotorType> types;
+        std::vector<std::uint32_t> send, receive;
+        types.reserve(7); send.reserve(7); receive.reserve(7);
+        for (std::size_t i = 0; i < 7; ++i) {
+            types.push_back(map_vlai_motor_type(input.spec.motors[i].motor_type));
+            send.push_back(input.spec.motors[i].send_id);
+            receive.push_back(input.spec.motors[i].feedback.response_id);
+        }
+        arm->init_arm_motors(types, send, receive);
+        const auto& g = input.spec.motors[7];
+        arm->init_gripper_motor(map_vlai_motor_type(g.motor_type), g.send_id, g.feedback.response_id);
+        // Drain PARAM reply emitted by init_gripper_motor() before entering STATE mode.
+        std::this_thread::sleep_for(std::chrono::milliseconds(30));
+        arm->recv_all(0);
+        arm->set_callback_mode_all(openarm::damiao_motor::CallbackMode::STATE);
+
+        // Optional calibrated KDL gravity + right FT payload feedforward (enabled by default for OpenArm OSS).
+        const char* grav_env = std::getenv("VLAI_OPENARM_GRAVITY_FF");
+        const bool want_grav = (!grav_env || std::string(grav_env) != "0");
+        if (want_grav) {
+            const char* cfg_env = std::getenv("VLAI_OPENARM_CONFIG");
+            const std::string cfg_path = cfg_env
+                ? std::string(cfg_env)
+                : "/home/nvidia/openarm-oss/teleop-tuning-20261209/calibrated_openarm_params.json";
+            const char* no_ft_env = std::getenv("VLAI_OPENARM_NO_RIGHT_FT");
+            const bool no_right_ft = (no_ft_env && std::string(no_ft_env) == "1");
+            try {
+                const auto ucfg = openarm_unified::load_unified_config(cfg_path, no_right_ft);
+                const bool is_left = (input.interface == ucfg.left_follower.can_interface);
+                const auto& fcfg = is_left ? ucfg.left_follower : ucfg.right_follower;
+                kdl.init(ucfg.follower_urdf, ucfg.root_link, fcfg.side, fcfg.payload);
+                g_scale = fcfg.gravity_scale;
+                use_gravity_ff = true;
+            } catch (...) {
+                use_gravity_ff = false;
+            }
+        }
+    }
+    void enable() {
+        arm->enable_all();
+        arm->recv_all(2000);
+    }
+    void disable() {
+        arm->disable_all();
+        arm->recv_all(2000);
+    }
+    void refresh() {
+        arm->refresh_all();
+        arm->recv_all(2000);
+    }
+    void send(const vlai_l1::AutoSpec& spec, const std::array<double, 8>& q) {
+        std::array<double, 7> q_rad7{};
+        for (std::size_t i = 0; i < 7; ++i) q_rad7[i] = q[i] / vlai_l1::kDegrees;
+        std::array<double, 7> tau_g{};
+        if (use_gravity_ff) {
+            tau_g = kdl.gravity(q_rad7, g_scale);
+        }
+        std::vector<openarm::damiao_motor::MITParam> arm_cmds;
+        arm_cmds.reserve(7);
+        for (std::size_t i = 0; i < 7; ++i) {
+            const double lim = spec.motors[i].torque_nm;
+            const double tau = std::max(-lim, std::min(lim, tau_g[i]));
+            arm_cmds.push_back(openarm::damiao_motor::MITParam{
+                spec.motors[i].kp, spec.motors[i].kd, q_rad7[i], 0.0, tau});
+        }
+        std::vector<openarm::damiao_motor::MITParam> grip_cmds = {
+            openarm::damiao_motor::MITParam{
+                spec.motors[7].kp, spec.motors[7].kd, q[7] / vlai_l1::kDegrees, 0.0, 0.0}};
+        arm->get_arm().mit_control_all(arm_cmds);
+        arm->get_gripper().mit_control_all(grip_cmds);
+        arm->recv_all(2000);
+    }
+    void close() { arm.reset(); }
+};
+#else
 void check(int result, const char* operation) {
     if (result!=XARM_SDK_OK) {
         char message[512]{}; xarm_sdk_get_last_error(message,sizeof(message));
         throw std::runtime_error(std::string(operation)+":"+message);
     }
 }
-using vlai_l1::Input;
-using vlai_l1::read_input;
 struct Handle {
     xarm_sdk_handle_t h=nullptr;
     ~Handle() { if(h) xarm_sdk_destroy(h); }
@@ -59,6 +168,8 @@ struct Handle {
         const auto& g=input.spec.motors[7];
         check(xarm_sdk_init_gripper_motor(h,g.motor_type,g.send_id,g.feedback.response_id),"init gripper");
     }
+    void enable() { check(xarm_sdk_enable_all(h),"enable"); }
+    void disable() { check(xarm_sdk_disable_all(h),"disable"); }
     void refresh() {
         check(xarm_sdk_refresh_all(h),"refresh");
         check(xarm_sdk_recv_all(h,2000),"receive");
@@ -73,6 +184,7 @@ struct Handle {
     }
     void close() { if(h) { auto old=h; h=nullptr; check(xarm_sdk_destroy(old),"destroy"); } }
 };
+#endif
 std::array<vlai_l1::DecodedFeedback,8> decode(vlai_l1::PassiveFeedbackLog& log,const vlai_l1::AutoSpec& spec) {
     if (log.faulted()) throw std::runtime_error("raw logger fault");
     const auto records=log.latest_records(); std::array<vlai_l1::DecodedFeedback,8> values{};
@@ -162,7 +274,7 @@ int main(int argc,char** argv) {
             if(stopped) throw std::runtime_error("stopped before enable");
                 output("arming",now_ns(),0,reference);
                 may_be_enabled=true; // Includes a partially completed enable call.
-                check(xarm_sdk_enable_all(sdk.h),"enable");
+                sdk.enable();
                 sdk.send(spec,reference);
                 const auto enabled_at=now_ns();
                 bool ready=false;
@@ -210,9 +322,12 @@ int main(int argc,char** argv) {
                     const auto target=task ? task_filter.advance(requested,now_ns()) : requested;
                     if(task) task_guard->check_command(now_ns(),feedback,target);
                     else guard->check(now_ns(),feedback,target,true,paired && spec.handling && paired->waiting());
-                    if(now-last_health>=spec.health_poll_ms*1'000'000ULL) { health.check(); last_health=now; }
+                    if (now - last_health >= spec.health_poll_ms * 1'000'000ULL) {
+                        health.check(spec.task_allow_single_can_receive_error);
+                        last_health = now;
+                    }
                     sdk.send(spec,target);
-                    if(task) {task->mark_sent();task_output(*task,feedback,target);}
+                    if(task) {task->mark_sent();task_output(*task,feedback,target,task_guard->torque_warnings());}
                     std::array<double,26> row{}; row[0]=static_cast<double>(now); row[1]=elapsed;
                     std::array<double,8> q{};
                     for(std::size_t i=0;i<8;++i) {
@@ -234,7 +349,7 @@ int main(int argc,char** argv) {
             auto stopped_position=reference;
             if(may_be_enabled) {
                 const auto disabled_at=now_ns();
-                check(xarm_sdk_disable_all(sdk.h),"disable");
+                sdk.disable();
                 const auto until=now_ns()+spec.shutdown_timeout_ns;
                 while(now_ns()<until) {
                     sdk.refresh(); std::this_thread::sleep_for(std::chrono::milliseconds(1000/spec.rate_hz));
@@ -249,7 +364,7 @@ int main(int argc,char** argv) {
             }
             sdk.close();
             output(confirmed_disabled ? "disabled" : "not_enabled",now_ns(),0,stopped_position);
-            health.check();
+            health.check(spec.task_allow_single_can_receive_error);
         } catch(const std::exception& e) { success=false; error+="; cleanup:"+std::string(e.what()); }
         log.stop_capture();
         std::ofstream states(argv[4]);

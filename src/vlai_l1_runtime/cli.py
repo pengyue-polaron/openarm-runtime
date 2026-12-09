@@ -110,6 +110,8 @@ def build_parser() -> argparse.ArgumentParser:
             child.add_argument("--output", type=Path, required=True)
     capture_park = task_sub.add_parser("record-park")
     capture_park.add_argument("--config", type=Path, required=True)
+    capture_park.add_argument("--task", type=Path)
+    capture_park.add_argument("--teleop", action="store_true")
     for name in ("status", "policy", "finish", "park", "shutdown"):
         child = task_sub.add_parser(name)
         child.add_argument("--session", type=Path, required=True)
@@ -373,7 +375,20 @@ def _run_system_command(
 
 
 def _run_collection_command(args: argparse.Namespace) -> int:
-    config = _load_selected_collection_config(args)
+    try:
+        config = _load_selected_collection_config(args)
+    except ConfigError as exc:
+        if (
+            args.command == "panel"
+            and getattr(args, "config", None) is None
+            and getattr(args, "side", None) is None
+            and str(exc).startswith("record_camera_roles are disabled in System config:")
+        ):
+            fallback = Path(__file__).resolve().parents[2] / "configs/collection/right_only.toml"
+            print(f"[INFO] Panel falling back to {fallback.name} ({exc})", flush=True)
+            config = load_collection_config(fallback)
+        else:
+            raise
     command = args.command
     if command == "dataset":
         command = {
@@ -416,12 +431,11 @@ def _run_collection_command(args: argparse.Namespace) -> int:
         )
         return 0
     if command == "panel":
-        from embodied_ops.operator_panel import serve_operator_panel
-
         from .panel import L1OperatorPanelAdapter
+        from .web_workspace import serve_openarm_workspace
 
         adapter = L1OperatorPanelAdapter(config.repo_root, config.path)
-        return serve_operator_panel(
+        return serve_openarm_workspace(
             adapter,
             bind=adapter.panel_bind,
             port=adapter.panel_port,
@@ -682,12 +696,20 @@ def _run_camera_service_command(args: argparse.Namespace) -> int:
 def _run_task_command(args):
     if args.task_command == "record-park":
         from .parking_pose import capture_parking_pose
+        from .task_definition import load_task
 
-        path = capture_parking_pose(load_system_config(args.config))
+        config = load_system_config(args.config)
+        task = load_task(config, args.task, require_start_pose=False) if args.task else None
+        path = capture_parking_pose(config, task=task, teleop=args.teleop)
         print(json.dumps({"saved": str(path)}))
         return 0
     if args.task_command in ("status", "policy", "finish", "park", "shutdown"):
-        status_path = args.session / "task-status.json"
+        from .task_runtime import volatile_task_session, wipe_board_run
+
+        session = args.session
+        volatile = volatile_task_session(session)
+        session = volatile if volatile.is_dir() else wipe_board_run(session)
+        status_path = session / "task-status.json"
         status = json.loads(status_path.read_text())
         if args.task_command == "status":
             # A saved file alone never proves a resident owner is still alive.
@@ -720,13 +742,13 @@ def _run_task_command(args):
         import os
         import tempfile
 
-        fd, temporary_name = tempfile.mkstemp(prefix=".request-", dir=args.session)
+        fd, temporary_name = tempfile.mkstemp(prefix=".request-", dir=session)
         temporary = Path(temporary_name)
         try:
             with os.fdopen(fd, "w") as stream:
                 json.dump(request, stream)
                 stream.write("\n")
-            os.link(temporary, args.session / "request.json")  # atomic, create-only
+            os.link(temporary, session / "request.json")  # atomic, create-only
         finally:
             temporary.unlink()
         print(json.dumps({"submitted": request, "session": str(args.session)}))
@@ -734,7 +756,12 @@ def _run_task_command(args):
 
     from .start_pose import CaptureSpec, capture_pose, import_task_pose
     from .task_definition import load_task
-    from .task_runtime import render_task_spec
+    from .task_runtime import (
+        persist_task_session,
+        render_task_spec,
+        volatile_task_session,
+        wipe_board_run,
+    )
     from .teleoperation.automatic import run_automatic
 
     config = load_system_config(args.config)
@@ -763,7 +790,26 @@ def _run_task_command(args):
         record = import_task_pose(config, task.id, args.source)
         print(json.dumps({"saved": str(task.start_pose), "provenance": record["provenance"]}))
     else:
-        report = run_automatic(config, task.automatic_policy, args.output, mode="task", task=task)
+        output = args.output
+        volatile = volatile_task_session(output)
+        if volatile.parent.exists():
+            raise ValueError(f"temporary task session already exists for {output}")
+        if persist_task_session(task):
+            if task.id in {"wipe-board", "wipe-board-unified"}:
+                output = wipe_board_run(output, next_run=True)
+            report = run_automatic(config, task.automatic_policy, output, mode="task", task=task)
+        else:
+            from shutil import rmtree
+
+            if output.exists() or output.is_symlink():
+                raise ValueError(f"task session already exists: {output}")
+            volatile.parent.mkdir(parents=True, mode=0o755)
+            try:
+                report = run_automatic(
+                    config, task.automatic_policy, volatile, mode="task", task=task
+                )
+            finally:
+                rmtree(volatile.parent)
         return 0 if report["disabled_verified"] else 1
     return 0
 

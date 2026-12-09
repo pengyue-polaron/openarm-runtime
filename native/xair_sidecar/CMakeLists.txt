@@ -6,6 +6,7 @@ set(CMAKE_CXX_STANDARD_REQUIRED ON)
 set(CMAKE_CXX_EXTENSIONS OFF)
 
 option(VLAI_L1_SAFETY_ONLY "Build only the hardware-free runtime safety tests" OFF)
+option(VLAI_L1_USE_OPENARM_CAN "Build vlai_l1_automatic_follower against open-source OpenArmCAN (zero X-Air)" OFF)
 
 add_library(vlai_l1_motor_feedback STATIC motor_feedback.cpp feedback_wire.cpp feedback_log_buffer.cpp)
 target_compile_options(vlai_l1_motor_feedback PRIVATE -Wall -Wextra -Wpedantic -Werror)
@@ -42,6 +43,52 @@ if(BUILD_TESTING)
 endif()
 
 if(VLAI_L1_SAFETY_ONLY)
+  return()
+endif()
+
+if(VLAI_L1_USE_OPENARM_CAN)
+  find_package(OpenArmCAN REQUIRED)
+  find_package(orocos_kdl REQUIRED)
+  find_package(kdl_parser REQUIRED)
+  find_package(Eigen3 REQUIRED)
+  find_package(urdfdom REQUIRED)
+  find_package(urdfdom_headers REQUIRED)
+  find_package(yaml-cpp REQUIRED)
+  if(NOT TARGET yaml-cpp::yaml-cpp AND TARGET yaml-cpp)
+    add_library(yaml-cpp::yaml-cpp ALIAS yaml-cpp)
+  endif()
+  if(NOT TARGET kdl_parser::kdl_parser)
+    add_library(kdl_parser::kdl_parser INTERFACE IMPORTED)
+    target_link_libraries(kdl_parser::kdl_parser INTERFACE ${kdl_parser_LIBRARIES})
+    target_include_directories(kdl_parser::kdl_parser INTERFACE ${kdl_parser_INCLUDE_DIRS})
+  endif()
+  if(NOT DEFINED OPENARM_UNIFIED_INCLUDE_DIR)
+    set(OPENARM_UNIFIED_INCLUDE_DIR "/home/nvidia/openarm-oss/src/openarm_unified_150hz")
+  endif()
+
+  add_executable(vlai_l1_automatic_follower automatic_main.cpp passive_feedback_log.cpp)
+  target_compile_definitions(vlai_l1_automatic_follower PRIVATE VLAI_L1_USE_OPENARM_CAN=1)
+  target_compile_options(vlai_l1_automatic_follower PRIVATE -O2 -Wall -Wextra -Wpedantic)
+  target_include_directories(vlai_l1_automatic_follower SYSTEM PRIVATE "${OPENARM_UNIFIED_INCLUDE_DIR}")
+  target_link_libraries(
+    vlai_l1_automatic_follower
+    PRIVATE
+      vlai_l1_runtime_safety
+      vlai_l1_motor_feedback
+      OpenArmCAN::openarm_can
+      Eigen3::Eigen
+      ${orocos_kdl_LIBRARIES}
+      kdl_parser::kdl_parser
+      urdfdom::urdfdom_model
+      yaml-cpp::yaml-cpp
+  )
+  if(CMAKE_SYSTEM_NAME STREQUAL "Linux")
+    target_link_options(vlai_l1_automatic_follower PRIVATE "-Wl,--disable-new-dtags")
+    set_target_properties(vlai_l1_automatic_follower PROPERTIES
+      BUILD_RPATH "/home/nvidia/openarm-oss/install/lib;/opt/ros/humble/lib;/opt/ros/humble/lib/${CMAKE_SYSTEM_PROCESSOR}-linux-gnu"
+      BUILD_RPATH_USE_ORIGIN FALSE
+    )
+  endif()
   return()
 endif()
 

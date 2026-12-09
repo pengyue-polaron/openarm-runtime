@@ -21,7 +21,7 @@ from ..configuration import MOTOR_NAMES, MOTOR_TYPE_CODES, SystemConfig, _is_loa
 from ..trajectory import SweepSpec
 
 
-def validate_policy(config: SystemConfig, policy: dict) -> None:
+def validate_policy(config: SystemConfig, policy: dict, *, task: bool = False) -> None:
     if not isinstance(config, SystemConfig) or not _is_loader_validated(config):
         raise ValueError("loader-validated unmodified system config required")
     expected = {
@@ -85,12 +85,22 @@ def validate_policy(config: SystemConfig, policy: dict) -> None:
         "maximum_relative_excursion_deg",
     ):
         v = policy[name]
+        allow_disabled = (
+            task and name == "maximum_observed_speed_deg_s" and "manual_handling" not in policy
+        )
         if (
             type(v) is not list
             or len(v) != 8
-            or any(type(x) not in (float, int) or not math.isfinite(x) or x <= 0 for x in v)
+            or any(
+                not (allow_disabled and x is None)
+                and (type(x) not in (float, int) or not math.isfinite(x) or x <= 0)
+                for x in v
+            )
         ):
-            raise ValueError(f"eight positive finite {name} values required")
+            raise ValueError(
+                f"invalid {name}: expected eight positive finite values"
+                + (" or null for an unlimited joint" if allow_disabled else "")
+            )
     for name in ("enabled_raw_status", "disabled_raw_status"):
         if type(policy[name]) is not int or not 0 <= policy[name] <= 15:
             raise ValueError("invalid status nibble")
@@ -175,9 +185,11 @@ def validate_policy(config: SystemConfig, policy: dict) -> None:
                 raise ValueError("invalid manual handling envelope")
 
 
-def render_native_spec(config: SystemConfig, policy: dict, *, position_gains=None) -> str:
+def render_native_spec(
+    config: SystemConfig, policy: dict, *, position_gains=None, task: bool = False
+) -> str:
     """Only pure rendering; all identities/gains/ranges/bounds come from config."""
-    validate_policy(config, policy)
+    validate_policy(config, policy, task=task)
     endpoint = next(e for e in config.can.endpoints if e.side == "right" and e.role == "follower")
     values = [
         policy["amplitude_deg"],
@@ -251,7 +263,8 @@ def render_native_spec(config: SystemConfig, policy: dict, *, position_gains=Non
                         lo,
                         hi,
                         policy["maximum_tracking_error_deg"][i],
-                        policy["maximum_observed_speed_deg_s"][i],
+                        # The native task format encodes an unrestricted joint as zero.
+                        policy["maximum_observed_speed_deg_s"][i] or 0,
                         policy["maximum_motor_torque_nm"][i],
                         policy["maximum_relative_excursion_deg"][i],
                     ),
@@ -325,11 +338,22 @@ def run_automatic(
         + 4 * policy["cycles"] * (policy["transition_seconds"] + policy["hold_seconds"])
     ) + 2 * policy.get("manual_handling", {}).get("settle_timeout_seconds", 0):
         raise ValueError("paired duration budget too short")
+    runtime_health_options = (
+        {"allow_single_receive_error": True}
+        if task is not None and policy.get("can_receive_error_action") == "warn_one_rx"
+        else {}
+    )
     if os.geteuid() != 0:
         raise RuntimeError("automatic experiment requires root")
     endpoint = next(e for e in config.can.endpoints if e.side == "right" and e.role == "follower")
     interfaces = tuple(e.interface for e in config.can.endpoints)
-    dependency = verify_xair_dependency(config)
+    if os.environ.get("VLAI_TELEOP_BACKEND", "openarm_oss").strip().lower() == "xair":
+        dependency = verify_xair_dependency(config)
+        sdk_revision = dependency.revision
+        probe_can_library = dependency.can_library
+    else:
+        sdk_revision = "openarm_oss"
+        probe_can_library = None
     owner_uid, owner_gid = lifecycle._invoking_identity()
     binary = config.path.parents[2] / "build/xair-sidecar/vlai_l1_automatic_follower"
     binary_hash = digest(read_artifact(binary))
@@ -346,7 +370,7 @@ def run_automatic(
         "config_sha256": digest(read_artifact(config.path)),
         "policy_sha256": digest(policy_bytes),
         "native_sha256": binary_hash,
-        "sdk_revision": dependency.revision,
+        "sdk_revision": sdk_revision,
         "ft_validated": False,
         "coordinate_kind": "raw_motor_coordinates",
         "external_load_present": None,
@@ -361,22 +385,29 @@ def run_automatic(
     stop = False
     old_handlers = {}
     task_controller = None
+    task_timing = None
+    task_status_writer = None
     if task is not None:
         from ..task_runtime import TaskController
+        from .task_status_writer import TaskStatusWriter
+        from .task_timing import TaskLoopTiming
 
         task_controller = TaskController(config, task, policy, output)
+        task_timing = TaskLoopTiming()
         report["task"] = task.id
         report["checkpoint"] = task.expected_checkpoint
         report["start_pose"] = json.loads(task.start_pose.read_text())
         # The invoking operator may submit tiny request files; motor ownership
         # remains exclusively in the existing native child under this lock.
         os.chown(output, owner_uid, owner_gid)
+        task_status_writer = TaskStatusWriter(output)
 
     def request_stop(_sig, _frame):
         nonlocal stop
         stop = True
 
     def supervise(which, raw_name, samples_name, health_baseline):
+        timing = task_timing if which == "task" else None
         command = [
             "chrt",
             "-f",
@@ -415,7 +446,9 @@ def run_automatic(
                 from .task_health import TaskHealthMonitor
 
                 task_health = TaskHealthMonitor(
-                    lambda: _require_healthy(endpoint.interface, health_baseline),
+                    lambda: _require_healthy(
+                        endpoint.interface, health_baseline, **runtime_health_options
+                    ),
                     interval_s=config.teleoperation.can_health_poll_s,
                     timeout_s=config.safety.session_liveness_timeout_s,
                 )
@@ -425,8 +458,14 @@ def run_automatic(
             ):
                 selector.register(child.stdout, selectors.EVENT_READ)
                 while child.poll() is None:
+                    if timing is not None:
+                        timing.mark("select")
                     for key, _mask in selector.select(timeout=0.02):
+                        if timing is not None:
+                            timing.mark("pipe_read")
                         chunk = os.read(key.fd, 65536)
+                        if timing is not None:
+                            timing.mark("console_write")
                         if not chunk:
                             selector.unregister(key.fileobj)
                             continue
@@ -437,6 +476,8 @@ def run_automatic(
                             report["console_rotations"] = report.get("console_rotations", 0) + 1
                         console.write(chunk)
                         console.flush()
+                        if timing is not None:
+                            timing.mark("parse")
                         buffer += chunk
                         while b"\n" in buffer:
                             line, buffer = buffer.split(b"\n", 1)
@@ -449,7 +490,13 @@ def run_automatic(
                             last_line = time.monotonic()
                             startup = False
                             if which == "task" and event["state"] == "task_state":
+                                timing.mark(
+                                    "feedback_update",
+                                    native_ns=event["monotonic_ns"],
+                                    motor_ns=event["earliest_motor_response_ns"],
+                                )
                                 task_controller.on_state(event)
+                                timing.mark("parse")
                                 # Feedback remains in the native bounded raw log;
                                 # do not grow an unbounded in-memory event list.
                                 continue
@@ -468,27 +515,32 @@ def run_automatic(
                         if len(buffer) > 65536:
                             raise RuntimeError("native output line too long")
                     now = time.monotonic()
+                    if timing is not None:
+                        timing.mark("health_check")
                     if task_health is not None and not disabled and failure is None:
                         try:
                             task_health.check()
                         except Exception as exc:
                             failure = f"health:{exc}"
                     if which == "task" and not disabled and failure is None and not stop:
+                        timing.mark("service_request")
                         task_controller.service_request()
                         if task_controller.shutdown_requested:
                             failure = "operator_shutdown"
                         else:
+                            timing.mark("controller_tick")
                             line = task_controller.tick(time.monotonic_ns())
+                            timing.mark("command_write")
                             if line is not None:
                                 payload = line.encode("ascii")
                                 if os.write(child.stdin.fileno(), payload) != len(payload):
                                     raise RuntimeError("native task input blocked/partial")
                         if now - last_task_status >= 0.1:
-                            current = task_controller.status()
-                            temporary = output / "task-status.tmp"
-                            temporary.write_text(json.dumps(current) + "\n")
-                            temporary.replace(output / "task-status.json")
+                            timing.mark("status_enqueue")
+                            task_status_writer.submit(task_controller.status())
                             last_task_status = now
+                    if timing is not None:
+                        timing.mark("loop_tail")
                     timeout = (
                         config.teleoperation.startup_timeout_s
                         if startup
@@ -537,7 +589,9 @@ def run_automatic(
                             failure = "native_heartbeat_timeout"
                     if task_health is None and now >= next_health and failure is None:
                         try:
-                            _require_healthy(endpoint.interface, health_baseline)
+                            _require_healthy(
+                                endpoint.interface, health_baseline, **runtime_health_options
+                            )
                             lifecycle._require_interfaces_down(
                                 tuple(i for i in interfaces if i != endpoint.interface)
                             )
@@ -556,6 +610,8 @@ def run_automatic(
                         child.wait()
                         break
                 # Native disable marker is emitted before final file output and exit.
+                if timing is not None:
+                    timing.mark("final_output")
                 remaining = child.stdout.read()
                 console.write(remaining)
                 for line in (buffer + remaining).splitlines():
@@ -577,7 +633,13 @@ def run_automatic(
                         detail = line[5:4096].decode("utf-8", errors="replace")
                         failure = f"{failure};native:{detail}" if failure else f"native:{detail}"
             return code, disabled, failure
+        except BaseException as exc:
+            if timing is not None:
+                timing.fail(exc)
+            raise
         finally:
+            if timing is not None:
+                timing.mark("supervisor_cleanup")
             if child.poll() is None:
                 child.terminate()
                 try:
@@ -602,14 +664,28 @@ def run_automatic(
         for e in config.can.endpoints:
             lifecycle._require_can_identity(config, e.interface)
         baseline = _link(endpoint.interface)
+        report["can_before"] = baseline
         info = baseline["linkinfo"]
-        if (
-            info["info_data"]["state"] != "STOPPED"
-            or any(info["info_data"]["berr_counter"].values())
-            or (task is None and any(info["info_xstats"].values()))
+        stopped_errors = any(info["info_data"]["berr_counter"].values())
+        if info["info_data"]["state"] != "STOPPED" or (
+            task is None and (stopped_errors or any(info["info_xstats"].values()))
         ):
             raise RuntimeError("startup CAN fault; no reset/retry")
-        report["can_before"] = baseline
+        if task is not None and stopped_errors:
+            # A stopped USB CAN interface can retain its previous error counters.
+            # Ownership, DOWN state and physical identity have already passed.
+            # Perform the normal initialization once, before any motor enable;
+            # retain the old cumulative baseline so new errors cannot be hidden.
+            report["startup_can_initialization"] = {
+                "reason": "stopped_interface_error_counters",
+                "previous_berr_counter": dict(info["info_data"]["berr_counter"]),
+                "attempts": 1,
+            }
+            print(
+                f"INIT {endpoint.interface}: stopped interface retains "
+                f"{info['info_data']['berr_counter']}; initialize once, then verify live feedback",
+                flush=True,
+            )
         configured = True
         lifecycle._configure_can(config, endpoint.interface)
         if task is not None:
@@ -618,7 +694,7 @@ def run_automatic(
         probe = probe_motor_feedback(
             config,
             endpoint.interface,
-            dependency.can_library,
+            probe_can_library,
             check_health=lambda: _require_healthy(endpoint.interface, baseline),
         )
         report["preflight_rounds"] = probe.rounds
@@ -662,7 +738,7 @@ def run_automatic(
                     raise RuntimeError("unrequested or invalid hold completion")
                 report["completion_kind"] = "requested_hold"
                 report["completed_hold_seconds"] = completions[0]["elapsed_seconds"]
-            _require_healthy(endpoint.interface, baseline)
+            _require_healthy(endpoint.interface, baseline, **runtime_health_options)
             if stop:
                 raise InterruptedError("stopped at stage completion")
             report["status"] = "passed"
@@ -700,6 +776,28 @@ def run_automatic(
             for sig, handler in old_handlers.items():
                 signal.signal(sig, handler)
         report["finished_utc"] = time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime())
+        if task_status_writer is not None:
+            terminal = task_controller.status()
+            terminal.update(
+                active=False,
+                phase="stopped",
+                disabled_verified=report["disabled_verified"],
+                failure=report.get("error"),
+            )
+            try:
+                # Join only after native/fallback cleanup and CAN shutdown.
+                # The worker remains the sole writer, including terminal state.
+                task_status_writer.finish(terminal)
+            except Exception as exc:
+                report["status_writer_error"] = f"{type(exc).__name__}: {exc}"
+            report["status_writer"] = task_status_writer.statistics()
+        # No diagnostic disk writes while the native owner or fallback disable
+        # is running. Failure to save diagnostics must not mask the task fault.
+        if task_timing is not None:
+            try:
+                (output / "task-timing.json").write_text(json.dumps(task_timing.payload()) + "\n")
+            except OSError as exc:
+                report["timing_save_error"] = str(exc)
         for name in ("raw_feedback.csv", "samples.csv"):
             if (output / name).exists():
                 report["raw_sha256" if name == "raw_feedback.csv" else "samples_sha256"] = digest(
@@ -728,24 +826,21 @@ def run_automatic(
             )
         )
         if task_controller is not None:
-            terminal = task_controller.status()
-            terminal.update(
-                active=False,
-                phase="stopped",
-                disabled_verified=report["disabled_verified"],
-                failure=report.get("error"),
-            )
-            (output / "task-status.json").write_text(json.dumps(terminal) + "\n")
             task_controller.close()
         for artifact in output.iterdir():
             os.chown(artifact, owner_uid, owner_gid, follow_symlinks=False)
         os.chown(output, owner_uid, owner_gid, follow_symlinks=False)
-    print(
-        json.dumps(
-            {k: report.get(k) for k in ("status", "disabled_verified", "error", "cleanup_error")}
-        ),
-        flush=True,
-    )
+    summary = {k: report.get(k) for k in ("status", "disabled_verified", "error", "cleanup_error")}
+    if task_controller is not None and report["status"] == "failed":
+        state = task_controller.status()
+        summary["task_phase_at_fault"] = state["phase"]
+        native = state.get("native") or {}
+        summary["last_native_feedback"] = {
+            key: native[key]
+            for key in ("phase", "q_deg", "reference_deg", "torque_nm", "monotonic_ns")
+            if key in native
+        }
+    print(json.dumps(summary), flush=True)
     return report
 
 

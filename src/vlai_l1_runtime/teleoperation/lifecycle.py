@@ -908,6 +908,7 @@ def _find_competing_control(
             "unilateral_control",
             "vlai_l1_automatic_follower",
             "vlai_native_reference_owner",
+            "openarm_unified_150hz",
         ):
             return " ".join(arguments)
         if executable != "vlai_l1_xair_sidecar":

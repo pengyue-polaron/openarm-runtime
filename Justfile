@@ -5,9 +5,98 @@ repo := justfile_directory()
 vpy := repo + "/.venv/bin/python"
 uv := env("UV_BIN", "uv")
 system_config := repo + "/configs/system/vlai_l1.toml"
+openarm_root := env("OPENARM_OSS_ROOT", env("HOME") + "/openarm-oss")
+openarm_bin := openarm_root + "/install/bin/openarm_unified_150hz"
+openarm_bringup := openarm_root + "/install/bin/bringup_can_150hz.sh"
+openarm_config := openarm_root + "/teleop-tuning-20261209/calibrated_openarm_params.json"
+vl1s_sock := "/run/vlai-l1/teleop-state.sock"
+openarm_ctrl_sock := "/run/vlai-l1/openarm-control.sock"
+openarm_policy_sock := "/run/vlai-l1/openarm-policy.sock"
 
 default:
     @just --list
+
+# === OpenArm OSS Daily Commands (Zero X-Air, Simple Drop-In) ===
+
+# Bring up 4-bus CAN FD (1M/5M, USB-ID verified) and probe 32/32 MIT+DISABLED.
+up:
+    {{ openarm_bringup }}
+    {{ openarm_bin }} --config {{ openarm_config }} --side both --mode teleop --probe-only
+
+# Passive read-only 4-arm status check (never enables motors).
+probe:
+    {{ openarm_bin }} --config {{ openarm_config }} --side both --mode teleop --probe-only
+
+# Start 150 Hz OpenArm OSS teleop (v4 desk-safe home + graceful park + 100 Hz VL1S).
+teleop side="both" *args:
+    sudo install -d -m 0775 /run/vlai-l1
+    {{ openarm_bringup }}
+    sudo {{ openarm_bin }} --config {{ openarm_config }} --side "{{ side }}" --mode teleop \
+        --home-first --park-on-exit \
+        --vl1s-socket {{ vl1s_sock }} --control-socket {{ openarm_ctrl_sock }} \
+        --rt-priority 20 {{ args }}
+
+# Shortcuts for single-side or FT-sensor-removed teleop.
+teleop-left *args:
+    just teleop left {{ args }}
+
+teleop-right *args:
+    just teleop right {{ args }}
+
+teleop-no-ft *args:
+    just teleop both --no-right-ft {{ args }}
+
+# Start 150 Hz bimanual policy execution runner (OAP1 Unix DGRAM socket, v4 desk-safe home/park).
+policy-bimanual *args:
+    sudo install -d -m 0775 /run/vlai-l1
+    {{ openarm_bringup }}
+    sudo {{ openarm_bin }} --config {{ openarm_config }} --side both --mode policy-exec \
+        --home-first --park-on-exit \
+        --policy-socket {{ openarm_policy_sock }} \
+        --vl1s-socket {{ vl1s_sock }} --control-socket {{ openarm_ctrl_sock }} \
+        --rt-priority 20 {{ args }}
+
+policy-bimanual-no-ft *args:
+    just policy-bimanual --no-right-ft {{ args }}
+
+# Rebuild BOTH OpenArm OSS unified teleop and open-source policy runner (zero X-Air).
+oss-build:
+    #!/usr/bin/env bash
+    set -euo pipefail
+    set +u
+    source /opt/ros/humble/setup.bash
+    set -u
+    cmake -S {{ openarm_root }}/src/openarm_unified_150hz \
+          -B {{ openarm_root }}/build/openarm_unified_150hz \
+          -DCMAKE_PREFIX_PATH="{{ openarm_root }}/install;/opt/ros/humble" \
+          -DCMAKE_INSTALL_PREFIX="{{ openarm_root }}/install"
+    cmake --build {{ openarm_root }}/build/openarm_unified_150hz -j4
+    cmake --install {{ openarm_root }}/build/openarm_unified_150hz
+    cmake -S {{ repo }}/native/xair_sidecar \
+          -B {{ repo }}/build/xair-sidecar \
+          -DVLAI_L1_USE_OPENARM_CAN=ON \
+          -DOPENARM_UNIFIED_INCLUDE_DIR="{{ openarm_root }}/src/openarm_unified_150hz" \
+          -DCMAKE_PREFIX_PATH="{{ openarm_root }}/install;/opt/ros/humble"
+    cmake --build {{ repo }}/build/xair-sidecar -j4
+
+# Full offline verification: C++ ctest + check-only + zero-X-Air ldd audit.
+oss-check:
+    #!/usr/bin/env bash
+    set -euo pipefail
+    ctest --test-dir {{ openarm_root }}/build/openarm_unified_150hz --output-on-failure
+    ctest --test-dir {{ repo }}/build/xair-sidecar --output-on-failure
+    {{ openarm_bin }} --config {{ openarm_config }} --side both --mode teleop --home-first --park-on-exit --check-only
+    {{ openarm_bin }} --config {{ openarm_config }} --side both --mode teleop --no-right-ft --check-only
+    echo "=== ZERO-X-AIR LDD AUDIT ==="
+    for b in {{ openarm_bin }} {{ repo }}/build/xair-sidecar/vlai_l1_automatic_follower; do
+        echo "  checking $b"
+        if ldd "$b" | grep -qE 'not found|libxarm'; then
+            ldd "$b"
+            echo "FAIL: forbidden or missing library in $b" >&2
+            exit 1
+        fi
+    done
+    echo "PASS: OpenArm OSS teleop + policy runner verified offline with ZERO X-Air linkage."
 
 # Development
 
@@ -31,6 +120,13 @@ update-start-pose-right task="push-distance":
 task-check task="push-distance":
     {{ vpy }} -m vlai_l1_runtime.cli task check --config {{ system_config }} --task {{ repo }}/configs/tasks/{{ task }}.json
 
+# Read only: requires an idle Follower with no motor owner. Never enables motors.
+capture-start-pose-right-idle task:
+    sudo {{ vpy }} -m vlai_l1_runtime.start_pose --config {{ system_config }} --task-id "{{ task }}" --idle
+
+update-start-pose-right-idle task:
+    sudo {{ vpy }} -m vlai_l1_runtime.start_pose --config {{ system_config }} --task-id "{{ task }}" --idle --replace
+
 # MOVES HARDWARE. Run this resident command inside Jetson tmux when instructed.
 task-start task output:
     sudo {{ vpy }} -m vlai_l1_runtime.cli task start --config {{ system_config }} --task {{ repo }}/configs/tasks/{{ task }}.json --output "{{ output }}"
@@ -53,6 +149,10 @@ task-finish session:
 capture-park-pose-right:
     sudo {{ vpy }} -m vlai_l1_runtime.cli task record-park --config {{ system_config }}
 
+# Record a task-specific park through existing stationary teleoperation feedback.
+capture-task-park-pose-right task:
+    {{ vpy }} -m vlai_l1_runtime.cli task record-park --config {{ system_config }} --task {{ repo }}/configs/tasks/{{ task }}.json --teleop
+
 # Smoothly move the existing task owner to the parking pose and retain torque.
 task-park session:
     {{ vpy }} -m vlai_l1_runtime.cli task park --session "{{ session }}"
@@ -69,6 +169,14 @@ setup-inference:
 # Prediction only; never starts a motor owner.
 inference-unified:
     {{ vpy }} {{ repo }}/scripts/inference/setup_unified.py
+
+# Verify the existing 5090 contact-force Unified service through Jetson port 8811.
+inference-contact:
+    {{ vpy }} {{ repo }}/scripts/inference/warmup_unified.py --task push-spring
+
+# Start/reuse the separate sand-pouring Unified service on 8810; replay warmup only.
+inference-pour:
+    {{ vpy }} {{ repo }}/scripts/inference/setup_pour.py
 
 infer-right $task $distance_cm $output $samples="1":
     #!/usr/bin/env bash
@@ -130,15 +238,23 @@ sdk-status:
         tc -s qdisc show dev "${interface}"
     done
 
-# Stop managed x_air runtimes and disable both arm pairs.
+# Stop OpenArm OSS (and any legacy sidecar) cleanly with verified park + disable.
 stop:
     #!/usr/bin/env bash
     set -euo pipefail
+    sudo pkill -INT -f '[o]penarm_unified_150hz' || true
     sudo pkill -INT -f '[v]lai_l1_runtime.cli run-xair' || true
     sudo pkill -INT -f '^{{ repo }}/build/xair-sidecar/vlai_l1_xair_sidecar ' || true
-    sleep 2
-    sudo /opt/xarm_teleop/disable_unilateral_pair.sh left_arm
-    sudo /opt/xarm_teleop/disable_unilateral_pair.sh right_arm
+    for _ in $(seq 1 20); do
+        if ! pgrep -f '[o]penarm_unified_150hz|[v]lai_l1_xair_sidecar' >/dev/null; then
+            echo "ALL STOPPED"
+            exit 0
+        fi
+        sleep 0.5
+    done
+    echo "STILL RUNNING (run 'just stop' again to skip park and disable immediately):" >&2
+    pgrep -af '[o]penarm_unified_150hz|[v]lai_l1_xair_sidecar' >&2
+    exit 1
 
 # Cameras and collection
 
