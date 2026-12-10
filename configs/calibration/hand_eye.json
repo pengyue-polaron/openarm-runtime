@@ -1,0 +1,54 @@
+{
+  "schema": "vlai-openarm-hand-eye-v1",
+  "frame_convention": "opencv_optical_to_openarm_base",
+  "cameras": {
+    "agent": {
+      "role": "agent",
+      "parent_frame": "base",
+      "position": [0.942, 0.0, 0.616],
+      "quat_wxyz": [0.393463, -0.587526, -0.587526, 0.393463],
+      "calibrated": false,
+      "intrinsics": {
+        "width": 640,
+        "height": 480,
+        "fx": 385.0,
+        "fy": 385.0,
+        "cx": 320.0,
+        "cy": 240.0
+      },
+      "note": "Nominal desk-far-edge D455 pose from station CAD; refine with ChArUco solve_eye_to_hand()."
+    },
+    "wrist_left": {
+      "role": "wrist_left",
+      "parent_frame": "xarm_left_hand",
+      "position": [0.045, 0.0, 0.035],
+      "quat_wxyz": [0.707107, 0.0, 0.0, 0.707107],
+      "calibrated": false,
+      "intrinsics": {
+        "width": 640,
+        "height": 480,
+        "fx": 425.0,
+        "fy": 425.0,
+        "cx": 320.0,
+        "cy": 240.0
+      },
+      "note": "Nominal left wrist D405 mount relative to xarm_left_hand."
+    },
+    "wrist_right": {
+      "role": "wrist_right",
+      "parent_frame": "xarm_right_hand",
+      "position": [0.045, 0.0, 0.035],
+      "quat_wxyz": [0.707107, 0.0, 0.0, 0.707107],
+      "calibrated": false,
+      "intrinsics": {
+        "width": 640,
+        "height": 480,
+        "fx": 425.0,
+        "fy": 425.0,
+        "cx": 320.0,
+        "cy": 240.0
+      },
+      "note": "Nominal right wrist D405 mount relative to xarm_right_hand."
+    }
+  }
+}

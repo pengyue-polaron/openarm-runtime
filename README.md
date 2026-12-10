@@ -22,6 +22,8 @@ Runtime composition root for the **VLAI L1** bimanual OpenArm station: hardware 
 - **Synchronized Data Collection**: Records joint states, actions, multi-view cameras, and **optional** 6-axis FT wrench / electronic scale into atomic LeRobot v3.0 datasets, with one-command v2.1 export.
 - **Web Operator Workspace**: Lightweight browser console (`just panel` on `:8766`) with live camera streams, 4-arm telemetry, episode controls, real-time joint/gripper plots, and workflow execution.
 - **VLA Policy Deployment**: Guarded right-arm task inference (`native/openarm_follower`) and 150 Hz bimanual policy execution (`OAP1` Unix socket).
+- **7-DOF IK, Motion Planning & GraspGen**: Pure-NumPy damped-LS 7-DOF IK, desk/self/obstacle collision checker, Cartesian & RRT-Connect planner, batch GraspGen candidate ranking, and hand-eye calibration (`configs/calibration/hand_eye.json`).
+- **Sim2Real / Real2Sim Twin & Agent Skills**: 1:1 MuJoCo station twin (`configs/sim/openarm_station.xml`) speaking the exact `OAP1`/`VL1S` protocols, plus a guarded HTTP Skill Server (`:8780`) and zero-dep MCP tool bridge for LLM/VLM Agents.
 
 ---
 
@@ -38,6 +40,7 @@ vlai-l1-runtime/
 ├── native/openarm_follower/                    # C++17 open-source task runner (OpenArmCAN + KDL)
 ├── src/vlai_l1_runtime/
 │   ├── teleoperation/                          # OpenArm OSS runtime, pure-SocketCAN Damiao probe, OAP1 client
+│   ├── control/                                # 7-DOF IK, collision planner, GraspGen, MuJoCo twin, Skill Server & MCP
 │   ├── collection/                             # Synchronized capture, optional FT/scale sources, LeRobot pipeline
 │   ├── web_workspace.py & web_assets/          # React Web workspace + passive VL1S telemetry hub + MJPEG proxy
 │   ├── camera_service.py & camera_ipc.py       # Persistent read-only camera bridge (:8088)
@@ -129,6 +132,25 @@ just task-policy <session_dir>
 just task-finish <session_dir>          # Return to start pose (hold torque)
 just task-park <session_dir>            # Move to parking pose (hold torque)
 just task-shutdown <session_dir>        # Disable motors and close session
+```
+
+### Sim2Real / Real2Sim Digital Twin & Agent Skills
+
+```bash
+# MuJoCo 1:1 digital twin (drop-in OAP1/VL1S virtual robot; also feeds Web Workspace)
+just sim
+
+# Real2Sim live mirror subscribing to physical robot VL1S telemetry
+just sim-mirror
+
+# Guarded Agent Skill HTTP server (:8780) — switch --backend between sim, real, dryrun
+just skill-server sim                   # Physics simulation backend (default)
+just skill-server real                  # Live 150 Hz OAP1 + VL1S (start `just policy-bimanual` first)
+just skill-server real --real-mirror    # Real hardware + live MuJoCo Real2Sim mirror
+
+# Zero-dependency MCP stdio tool bridge for LLM/VLM Agents (12 guarded tools)
+just skill-mcp                          # In-process MuJoCo sim
+just skill-mcp --skill-url http://127.0.0.1:8780
 ```
 
 ---

@@ -1,0 +1,20 @@
+{
+  "schema": "vlai-openarm-station-layout-v1",
+  "frame": "xarm_body_link0",
+  "pedestal_height_m": 0.500,
+  "desk": {
+    "x_min_m": 0.160,
+    "x_max_m": 0.917,
+    "y_min_m": -0.880,
+    "y_max_m": 0.628,
+    "top_z_m": 0.246,
+    "thickness_m": 0.026,
+    "floor_height_m": 0.746
+  },
+  "workspace_overlap_xy_m": {
+    "x_min_m": 0.18,
+    "x_max_m": 0.48,
+    "y_min_m": -0.22,
+    "y_max_m": 0.22
+  }
+}

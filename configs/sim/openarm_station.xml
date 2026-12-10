@@ -1,0 +1,227 @@
+<mujoco model="openarm_vlai_station">
+  <!--
+    Self-contained 1:1 Sim2Real / Real2Sim digital twin of the VLAI OpenArm bimanual station.
+    Kinematic tree, joint axes, limits, and TCP sites match v10_follower.urdf & openarm_base.xml
+    to <1e-6 m. Station desk (746 mm floor height -> z=+0.246 m) and pedestal (500 mm) match
+    real_desk_rig_spec.json and calibrated_openarm_params.json.
+  -->
+  <compiler angle="radian" autolimits="true"/>
+  <option timestep="0.002" gravity="0 0 -9.81" integrator="implicitfast"/>
+
+  <visual>
+    <global offwidth="1280" offheight="720"/>
+    <headlight ambient="0.35 0.35 0.37" diffuse="0.55 0.55 0.55" specular="0.18 0.18 0.18"/>
+    <rgba haze="0.96 0.97 0.98 1"/>
+  </visual>
+
+  <asset>
+    <texture name="skybox" type="skybox" builtin="gradient" rgb1="0.96 0.97 0.99" rgb2="0.86 0.89 0.93"
+             width="256" height="256"/>
+    <texture name="grid_tex" type="2d" builtin="checker" width="512" height="512"
+             rgb1="0.94 0.95 0.96" rgb2="0.90 0.91 0.93"/>
+    <material name="floor_mat" texture="grid_tex" texrepeat="12 12" reflectance="0.04"/>
+    <material name="desk_oak" rgba="0.80 0.68 0.52 1" roughness="0.55" specular="0.12"/>
+    <material name="pedestal_alu" rgba="0.72 0.74 0.78 1" metallic="0.45" roughness="0.35"/>
+    <material name="arm_dark" rgba="0.16 0.18 0.22 1" metallic="0.30" roughness="0.40"/>
+    <material name="arm_silver" rgba="0.78 0.80 0.83 1" metallic="0.55" roughness="0.30"/>
+    <material name="arm_left_accent" rgba="0.16 0.48 0.82 1" roughness="0.35"/>
+    <material name="arm_right_accent" rgba="0.86 0.36 0.18 1" roughness="0.35"/>
+    <material name="hand_mat" rgba="0.22 0.24 0.28 1" roughness="0.45"/>
+  </asset>
+
+  <worldbody>
+    <light pos="0.6 -0.8 1.9" dir="-0.2 0.3 -1.0" diffuse="0.75 0.75 0.75" specular="0.25 0.25 0.25"/>
+    <light pos="0.8 0.9 1.6" dir="-0.3 -0.4 -1.0" diffuse="0.45 0.45 0.48" specular="0.10 0.10 0.10"/>
+
+    <!-- Floor at z = -0.500 m (pedestal height = 500 mm) -->
+    <geom name="floor" type="plane" pos="0.4 0 -0.500" size="3 3 0.05" material="floor_mat"
+          contype="1" conaffinity="1"/>
+
+    <!-- Studio & agent cameras -->
+    <camera name="overview" pos="1.15 -1.10 0.92" xyaxes="0.68 0.73 0.0 -0.25 0.23 0.94" fovy="44"/>
+    <camera name="topdown" pos="0.40 0.0 1.35" xyaxes="0 1 0 -1 0 0" fovy="48"/>
+    <camera name="agent" pos="0.942 0.0 0.616" xyaxes="0.0 1.0 0.0 -0.38075 0.0 0.92468" fovy="58"/>
+
+    <!-- Pedestal (500 mm height, z in [-0.500, 0.0]) -->
+    <body name="pedestal" pos="0 0 -0.250">
+      <geom name="pedestal_base" type="box" pos="0 0 -0.235" size="0.22 0.22 0.015"
+            material="pedestal_alu" contype="1" conaffinity="1"/>
+      <geom name="pedestal_col" type="cylinder" pos="0 0 0" size="0.068 0.250"
+            material="pedestal_alu" contype="1" conaffinity="1"/>
+    </body>
+
+    <!-- Operation desk: x in [0.160, 0.917], y in [-0.880, 0.628], z_top = 0.246 m -->
+    <body name="operation_desk" pos="0.5385 -0.126 0.233">
+      <geom name="desk_top" type="box" pos="0 0 0" size="0.3785 0.754 0.013"
+            material="desk_oak" contype="1" conaffinity="1"/>
+      <geom name="desk_leg_fl" type="box" pos="-0.34  0.70 -0.373" size="0.025 0.025 0.360" material="arm_dark"/>
+      <geom name="desk_leg_fr" type="box" pos="-0.34 -0.70 -0.373" size="0.025 0.025 0.360" material="arm_dark"/>
+      <geom name="desk_leg_bl" type="box" pos=" 0.34  0.70 -0.373" size="0.025 0.025 0.360" material="arm_dark"/>
+      <geom name="desk_leg_br" type="box" pos=" 0.34 -0.70 -0.373" size="0.025 0.025 0.360" material="arm_dark"/>
+    </body>
+
+    <!-- OpenArm bimanual robot (origin = xarm_body_link0 at z = 0) -->
+    <body name="xarm_body_link0" pos="0 0 0">
+      <geom name="torso_column" type="cylinder" pos="0 0 0.35" size="0.055 0.35"
+            material="arm_dark" contype="1" conaffinity="1"/>
+      <geom name="shoulder_bar" type="box" pos="0 0 0.698" size="0.045 0.065 0.045"
+            material="arm_silver" contype="1" conaffinity="1"/>
+
+      <!-- LEFT ARM (exact transforms from v10_follower.urdf / openarm_base.xml) -->
+      <body name="xarm_left_link0" pos="0.0 0.031 0.698" quat="0.70710678 -0.70710678 0 0">
+        <geom name="left_l0" type="cylinder" pos="0 0 0.031" size="0.036 0.031" material="arm_left_accent" contype="0" conaffinity="0"/>
+        <body name="xarm_left_link1" pos="0 0 0.0625">
+          <inertial pos="0 0 0.03" mass="0.9" diaginertia="0.002 0.002 0.002"/>
+          <joint name="xarm_left_joint1" type="hinge" axis="0 0 1" range="-2.094395 1.396263" damping="1.2"/>
+          <geom name="left_l1" type="capsule" fromto="0 0 0 -0.025 0 0.058" size="0.036" material="arm_silver" contype="0" conaffinity="0"/>
+          <body name="xarm_left_link2" pos="-0.0301 0 0.060" quat="0.70710678 -0.70710678 0 0">
+            <inertial pos="0 0 0.03" mass="0.85" diaginertia="0.002 0.002 0.002"/>
+            <joint name="xarm_left_joint2" type="hinge" axis="-1 0 0" range="-1.570796 0.174533" damping="1.2"/>
+            <geom name="left_l2" type="capsule" fromto="0 0 0 0.0301 0 0.06625" size="0.035" material="arm_dark" contype="1" conaffinity="1"/>
+            <body name="xarm_left_link3" pos="0.0301 0 0.06625">
+              <inertial pos="0 0.01 0.08" mass="0.95" diaginertia="0.003 0.003 0.002"/>
+              <joint name="xarm_left_joint3" type="hinge" axis="0 0 1" range="-1.570796 1.570796" damping="1.0"/>
+              <geom name="left_l3" type="capsule" fromto="0 0 0 0 0.0315 0.15375" size="0.034" material="arm_silver" contype="1" conaffinity="1"/>
+              <body name="xarm_left_link4" pos="0 0.0315 0.15375">
+                <inertial pos="0 -0.01 0.05" mass="0.75" diaginertia="0.002 0.002 0.001"/>
+                <joint name="xarm_left_joint4" type="hinge" axis="0 1 0" range="0.0 2.443461" damping="1.0"/>
+                <site name="left_elbow" pos="0 0 0" size="0.01" rgba="0.2 0.6 1 0.8"/>
+                <geom name="left_l4" type="capsule" fromto="0 0 0 0 -0.0315 0.0955" size="0.032" material="arm_dark" contype="1" conaffinity="1"/>
+                <body name="xarm_left_link5" pos="0 -0.0315 0.0955">
+                  <inertial pos="0.01 0 0.06" mass="0.55" diaginertia="0.0015 0.0015 0.001"/>
+                  <joint name="xarm_left_joint5" type="hinge" axis="0 0 1" range="-1.570796 1.570796" damping="0.6"/>
+                  <geom name="left_l5" type="capsule" fromto="0 0 0 0.0375 0 0.1205" size="0.028" material="arm_silver" contype="1" conaffinity="1"/>
+                  <body name="xarm_left_link6" pos="0.0375 0 0.1205">
+                    <inertial pos="-0.02 0 0" mass="0.35" diaginertia="0.0008 0.0008 0.0008"/>
+                    <joint name="xarm_left_joint6" type="hinge" axis="1 0 0" range="-0.785398 0.785398" damping="0.4"/>
+                    <geom name="left_l6" type="capsule" fromto="0 0 0 -0.0375 0 0" size="0.026" material="arm_dark" contype="1" conaffinity="1"/>
+                    <body name="xarm_left_link7" pos="-0.0375 0 0">
+                      <inertial pos="0 0 0.05" mass="0.35" diaginertia="0.0008 0.0008 0.0008"/>
+                      <joint name="xarm_left_joint7" type="hinge" axis="0 -1 0" range="-1.570796 1.570796" damping="0.4"/>
+                      <geom name="left_l7" type="capsule" fromto="0 0 0 0 0 0.1001" size="0.025" material="arm_silver" contype="1" conaffinity="1"/>
+                      <body name="xarm_left_hand" pos="0 0 0.1001">
+                        <inertial pos="0 0 0.03" mass="0.32" diaginertia="0.0006 0.0006 0.0006"/>
+                        <site name="left_wrist_flange" pos="0 0 0" size="0.008" rgba="0.1 0.5 1 1"/>
+                        <camera name="wrist_left" pos="0.045 0 0.035" xyaxes="0 1 0 1 0 0" fovy="60"/>
+                        <geom name="left_hand_body" type="box" pos="0 0 0.020" size="0.022 0.042 0.020" material="hand_mat" contype="1" conaffinity="1"/>
+                        <body name="xarm_left_hand_tcp" pos="0 0 0.080">
+                          <site name="left_tcp" pos="0 0 0" size="0.008" rgba="0.1 0.8 0.3 1"/>
+                        </body>
+                        <body name="xarm_left_right_finger" pos="0 -0.006 0.015">
+                          <inertial pos="0 -0.005 0.035" mass="0.04" diaginertia="0.00005 0.00005 0.00005"/>
+                          <joint name="xarm_left_finger_joint1" type="slide" axis="0 -1 0" range="0.0 0.044" damping="0.5"/>
+                          <geom name="left_f1" type="box" pos="0 -0.005 0.038" size="0.010 0.005 0.035" material="arm_left_accent" contype="1" conaffinity="1"/>
+                        </body>
+                        <body name="xarm_left_left_finger" pos="0 0.006 0.015">
+                          <inertial pos="0 0.005 0.035" mass="0.04" diaginertia="0.00005 0.00005 0.00005"/>
+                          <joint name="xarm_left_finger_joint2" type="slide" axis="0 1 0" range="0.0 0.044" damping="0.5"/>
+                          <geom name="left_f2" type="box" pos="0 0.005 0.038" size="0.010 0.005 0.035" material="arm_left_accent" contype="1" conaffinity="1"/>
+                        </body>
+                      </body>
+                    </body>
+                  </body>
+                </body>
+              </body>
+            </body>
+          </body>
+        </body>
+      </body>
+
+      <!-- RIGHT ARM (exact transforms from v10_follower.urdf / openarm_base.xml) -->
+      <body name="xarm_right_link0" pos="0.0 -0.031 0.698" quat="0.70710678 0.70710678 0 0">
+        <geom name="right_l0" type="cylinder" pos="0 0 0.031" size="0.036 0.031" material="arm_right_accent" contype="0" conaffinity="0"/>
+        <body name="xarm_right_link1" pos="0 0 0.0625">
+          <inertial pos="0 0 0.03" mass="0.9" diaginertia="0.002 0.002 0.002"/>
+          <joint name="xarm_right_joint1" type="hinge" axis="0 0 1" range="-1.396263 2.094395" damping="1.2"/>
+          <geom name="right_l1" type="capsule" fromto="0 0 0 -0.025 0 0.058" size="0.036" material="arm_silver" contype="0" conaffinity="0"/>
+          <body name="xarm_right_link2" pos="-0.0301 0 0.060" quat="0.70710678 0.70710678 0 0">
+            <inertial pos="0 0 0.03" mass="0.85" diaginertia="0.002 0.002 0.002"/>
+            <joint name="xarm_right_joint2" type="hinge" axis="-1 0 0" range="-0.174533 1.570796" damping="1.2"/>
+            <geom name="right_l2" type="capsule" fromto="0 0 0 0.0301 0 0.06625" size="0.035" material="arm_dark" contype="1" conaffinity="1"/>
+            <body name="xarm_right_link3" pos="0.0301 0 0.06625">
+              <inertial pos="0 0.01 0.08" mass="0.95" diaginertia="0.003 0.003 0.002"/>
+              <joint name="xarm_right_joint3" type="hinge" axis="0 0 1" range="-1.570796 1.570796" damping="1.0"/>
+              <geom name="right_l3" type="capsule" fromto="0 0 0 0 0.0315 0.15375" size="0.034" material="arm_silver" contype="1" conaffinity="1"/>
+              <body name="xarm_right_link4" pos="0 0.0315 0.15375">
+                <inertial pos="0 -0.01 0.05" mass="0.75" diaginertia="0.002 0.002 0.001"/>
+                <joint name="xarm_right_joint4" type="hinge" axis="0 1 0" range="0.0 2.443461" damping="1.0"/>
+                <site name="right_elbow" pos="0 0 0" size="0.01" rgba="1 0.5 0.1 0.8"/>
+                <geom name="right_l4" type="capsule" fromto="0 0 0 0 -0.0315 0.0955" size="0.032" material="arm_dark" contype="1" conaffinity="1"/>
+                <body name="xarm_right_link5" pos="0 -0.0315 0.0955">
+                  <inertial pos="0.01 0 0.06" mass="0.55" diaginertia="0.0015 0.0015 0.001"/>
+                  <joint name="xarm_right_joint5" type="hinge" axis="0 0 1" range="-1.570796 1.570796" damping="0.6"/>
+                  <geom name="right_l5" type="capsule" fromto="0 0 0 0.0375 0 0.1205" size="0.028" material="arm_silver" contype="1" conaffinity="1"/>
+                  <body name="xarm_right_link6" pos="0.0375 0 0.1205">
+                    <inertial pos="-0.02 0 0" mass="0.35" diaginertia="0.0008 0.0008 0.0008"/>
+                    <joint name="xarm_right_joint6" type="hinge" axis="1 0 0" range="-0.785398 0.785398" damping="0.4"/>
+                    <geom name="right_l6" type="capsule" fromto="0 0 0 -0.0375 0 0" size="0.026" material="arm_dark" contype="1" conaffinity="1"/>
+                    <body name="xarm_right_link7" pos="-0.0375 0 0">
+                      <inertial pos="0 0 0.05" mass="0.35" diaginertia="0.0008 0.0008 0.0008"/>
+                      <joint name="xarm_right_joint7" type="hinge" axis="0 1 0" range="-1.570796 1.570796" damping="0.4"/>
+                      <geom name="right_l7" type="capsule" fromto="0 0 0 0 0 0.1001" size="0.025" material="arm_silver" contype="1" conaffinity="1"/>
+                      <body name="xarm_right_hand" pos="0 0 0.1001">
+                        <inertial pos="0 0 0.03" mass="0.32" diaginertia="0.0006 0.0006 0.0006"/>
+                        <site name="right_wrist_flange" pos="0 0 0" size="0.008" rgba="1 0.4 0.1 1"/>
+                        <camera name="wrist_right" pos="0.045 0 0.035" xyaxes="0 1 0 1 0 0" fovy="60"/>
+                        <geom name="right_hand_body" type="box" pos="0 0 0.020" size="0.022 0.042 0.020" material="hand_mat" contype="1" conaffinity="1"/>
+                        <body name="xarm_right_hand_tcp" pos="0 0 0.080">
+                          <site name="right_tcp" pos="0 0 0" size="0.008" rgba="0.1 0.8 0.3 1"/>
+                        </body>
+                        <body name="xarm_right_right_finger" pos="0 -0.006 0.015">
+                          <inertial pos="0 -0.005 0.035" mass="0.04" diaginertia="0.00005 0.00005 0.00005"/>
+                          <joint name="xarm_right_finger_joint1" type="slide" axis="0 -1 0" range="0.0 0.044" damping="0.5"/>
+                          <geom name="right_f1" type="box" pos="0 -0.005 0.038" size="0.010 0.005 0.035" material="arm_right_accent" contype="1" conaffinity="1"/>
+                        </body>
+                        <body name="xarm_right_left_finger" pos="0 0.006 0.015">
+                          <inertial pos="0 0.005 0.035" mass="0.04" diaginertia="0.00005 0.00005 0.00005"/>
+                          <joint name="xarm_right_finger_joint2" type="slide" axis="0 1 0" range="0.0 0.044" damping="0.5"/>
+                          <geom name="right_f2" type="box" pos="0 0.005 0.038" size="0.010 0.005 0.035" material="arm_right_accent" contype="1" conaffinity="1"/>
+                        </body>
+                      </body>
+                    </body>
+                  </body>
+                </body>
+              </body>
+            </body>
+          </body>
+        </body>
+      </body>
+    </body>
+  </worldbody>
+
+  <contact>
+    <!-- Exclude wrist gimbal & finger housing internal grandparent pairs -->
+    <exclude body1="xarm_left_link5" body2="xarm_left_link7"/>
+    <exclude body1="xarm_left_link6" body2="xarm_left_hand"/>
+    <exclude body1="xarm_left_link7" body2="xarm_left_left_finger"/>
+    <exclude body1="xarm_left_link7" body2="xarm_left_right_finger"/>
+    <exclude body1="xarm_left_left_finger" body2="xarm_left_right_finger"/>
+    <exclude body1="xarm_right_link5" body2="xarm_right_link7"/>
+    <exclude body1="xarm_right_link6" body2="xarm_right_hand"/>
+    <exclude body1="xarm_right_link7" body2="xarm_right_left_finger"/>
+    <exclude body1="xarm_right_link7" body2="xarm_right_right_finger"/>
+    <exclude body1="xarm_right_left_finger" body2="xarm_right_right_finger"/>
+  </contact>
+
+  <actuator>
+    <position name="act_l1" joint="xarm_left_joint1" kp="300" kv="18"/>
+    <position name="act_l2" joint="xarm_left_joint2" kp="300" kv="18"/>
+    <position name="act_l3" joint="xarm_left_joint3" kp="280" kv="16"/>
+    <position name="act_l4" joint="xarm_left_joint4" kp="300" kv="18"/>
+    <position name="act_l5" joint="xarm_left_joint5" kp="70"  kv="6"/>
+    <position name="act_l6" joint="xarm_left_joint6" kp="70"  kv="6"/>
+    <position name="act_l7" joint="xarm_left_joint7" kp="65"  kv="6"/>
+    <position name="act_lf1" joint="xarm_left_finger_joint1" kp="200" kv="12"/>
+    <position name="act_lf2" joint="xarm_left_finger_joint2" kp="200" kv="12"/>
+
+    <position name="act_r1" joint="xarm_right_joint1" kp="300" kv="18"/>
+    <position name="act_r2" joint="xarm_right_joint2" kp="300" kv="18"/>
+    <position name="act_r3" joint="xarm_right_joint3" kp="280" kv="16"/>
+    <position name="act_r4" joint="xarm_right_joint4" kp="300" kv="18"/>
+    <position name="act_r5" joint="xarm_right_joint5" kp="70"  kv="6"/>
+    <position name="act_r6" joint="xarm_right_joint6" kp="70"  kv="6"/>
+    <position name="act_r7" joint="xarm_right_joint7" kp="65"  kv="6"/>
+    <position name="act_rf1" joint="xarm_right_finger_joint1" kp="200" kv="12"/>
+    <position name="act_rf2" joint="xarm_right_finger_joint2" kp="200" kv="12"/>
+  </actuator>
+</mujoco>

@@ -29,7 +29,7 @@ probe:
 
 # Start 150 Hz OpenArm OSS teleop (v4 desk-safe home + graceful park + 100 Hz VL1S).
 teleop side="both" *args:
-    sudo install -d -m 0775 /run/vlai-l1
+    sudo install -d -m 0777 /run/vlai-l1
     {{ openarm_bringup }}
     sudo {{ openarm_bin }} --config {{ openarm_config }} --side "{{ side }}" --mode teleop \
         --home-first --park-on-exit \
@@ -48,7 +48,7 @@ teleop-no-ft *args:
 
 # Start 150 Hz bimanual policy execution runner (OAP1 Unix DGRAM socket, v4 desk-safe home/park).
 policy-bimanual *args:
-    sudo install -d -m 0775 /run/vlai-l1
+    sudo install -d -m 0777 /run/vlai-l1
     {{ openarm_bringup }}
     sudo {{ openarm_bin }} --config {{ openarm_config }} --side both --mode policy-exec \
         --home-first --park-on-exit \
@@ -58,6 +58,24 @@ policy-bimanual *args:
 
 policy-bimanual-no-ft *args:
     just policy-bimanual --no-right-ft {{ args }}
+
+# === Sim2Real / Real2Sim Digital Twin & Agent Skill Server ===
+
+# Start MuJoCo Sim2Real twin (OAP1/VL1S drop-in, mirrors to Web Workspace).
+sim *args:
+    {{ vpy }} -m vlai_l1_runtime.cli sim {{ args }}
+
+# Start MuJoCo Real2Sim mirror subscribing to live hardware VL1S telemetry.
+sim-mirror *args:
+    {{ vpy }} -m vlai_l1_runtime.cli sim-mirror {{ args }}
+
+# Start guarded IK / Motion Planner / GraspGen / Agent Skill HTTP server (:8780).
+skill-server backend="sim" *args:
+    {{ vpy }} -m vlai_l1_runtime.cli skill-server --backend "{{ backend }}" {{ args }}
+
+# Start zero-dep MCP stdio bridge for LLM/VLM Agents (in-process sim or --skill-url).
+skill-mcp *args:
+    {{ vpy }} -m vlai_l1_runtime.cli skill-mcp {{ args }}
 
 # Rebuild BOTH OpenArm OSS unified teleop and open-source policy runner (zero X-Air).
 oss-build:

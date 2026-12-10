@@ -221,6 +221,47 @@ def build_parser() -> argparse.ArgumentParser:
         _add_collection_selection(child)
         child.add_argument("--experiment", required=True)
         child.add_argument("--json", action="store_true")
+    sim_cmd = subparsers.add_parser(
+        "sim", help="run MuJoCo Sim2Real digital twin on OAP1/VL1S sockets"
+    )
+    sim_cmd.add_argument("--mjcf", type=Path, default=None)
+    sim_cmd.add_argument("--policy-socket", type=Path, default=Path("/tmp/vlai-l1-sim-policy.sock"))
+    sim_cmd.add_argument("--vl1s-socket", type=Path, default=Path("/tmp/vlai-l1-sim-state.sock"))
+    sim_cmd.add_argument(
+        "--web-vl1s-socket", type=Path, default=Path("/tmp/vlai-l1-teleop-web.sock")
+    )
+    sim_cmd.add_argument("--rate-hz", type=float, default=150.0)
+
+    mirror_cmd = subparsers.add_parser(
+        "sim-mirror", help="run MuJoCo Real2Sim live mirror listening to hardware VL1S"
+    )
+    mirror_cmd.add_argument("--mjcf", type=Path, default=None)
+    mirror_cmd.add_argument(
+        "--vl1s-socket", type=Path, default=Path("/tmp/vlai-l1-sim-mirror.sock")
+    )
+
+    skill_cmd = subparsers.add_parser(
+        "skill-server", help="serve guarded OpenArm IK/Planner/GraspGen/Agent Skill HTTP API"
+    )
+    skill_cmd.add_argument("--backend", choices=("dryrun", "sim", "real"), default="sim")
+    skill_cmd.add_argument("--host", default="127.0.0.1")
+    skill_cmd.add_argument("--port", type=int, default=8780)
+    skill_cmd.add_argument("--mjcf", type=Path, default=None)
+    skill_cmd.add_argument("--realtime-sim", action="store_true")
+    skill_cmd.add_argument(
+        "--policy-socket", type=Path, default=Path("/run/vlai-l1/openarm-policy.sock")
+    )
+    skill_cmd.add_argument(
+        "--vl1s-socket", type=Path, default=Path("/run/vlai-l1/teleop-state.sock")
+    )
+    skill_cmd.add_argument("--calibration", type=Path, default=None)
+    skill_cmd.add_argument("--real-mirror", action="store_true")
+
+    mcp_cmd = subparsers.add_parser(
+        "skill-mcp", help="run MCP JSON-RPC stdio tool bridge for LLM/VLM Agents"
+    )
+    mcp_cmd.add_argument("--skill-url", default=None)
+    mcp_cmd.add_argument("--backend", choices=("dryrun", "sim"), default="sim")
     return parser
 
 
@@ -296,6 +337,43 @@ def main(argv: Sequence[str] | None = None) -> int:
                 feedback_max_frames=args.feedback_max_frames,
                 feedback_retention=args.feedback_retention,
             )
+        if args.command == "sim":
+            from .control.sim_twin import OpenArmSimDaemon
+
+            return OpenArmSimDaemon(
+                mode="sim",
+                mjcf_path=args.mjcf,
+                policy_socket=args.policy_socket,
+                vl1s_socket=args.vl1s_socket,
+                web_vl1s_socket=args.web_vl1s_socket,
+                rate_hz=args.rate_hz,
+            ).serve_forever()
+        if args.command == "sim-mirror":
+            from .control.sim_twin import OpenArmSimDaemon
+
+            return OpenArmSimDaemon(
+                mode="mirror",
+                mjcf_path=args.mjcf,
+                vl1s_socket=args.vl1s_socket,
+            ).serve_forever()
+        if args.command == "skill-server":
+            from .control.skill_server import serve_skill_server
+
+            return serve_skill_server(
+                backend=args.backend,
+                host=args.host,
+                port=args.port,
+                mjcf_path=args.mjcf,
+                realtime_sim=args.realtime_sim,
+                policy_socket=args.policy_socket,
+                vl1s_socket=args.vl1s_socket,
+                calibration_path=args.calibration,
+                enable_real_mirror=args.real_mirror,
+            )
+        if args.command == "skill-mcp":
+            from .control.mcp_bridge import serve_mcp_stdio
+
+            return serve_mcp_stdio(skill_url=args.skill_url, backend=args.backend)
         if args.command == "camera-check":
             return _run_camera_check(args)
         if args.command in {"camera-service", "camera-service-run"}:

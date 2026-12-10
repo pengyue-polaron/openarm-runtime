@@ -65,10 +65,10 @@ def encode_oap1_packet(
 class OpenArmBimanualPolicyClient:
     """Non-blocking Unix DGRAM sender for bimanual OpenArm 150 Hz policy-exec."""
 
-    def __init__(self, socket_path: Path = DEFAULT_POLICY_SOCKET) -> None:
+    def __init__(self, socket_path: Path = DEFAULT_POLICY_SOCKET, *, initial_seq: int = 0) -> None:
         self._path = str(socket_path)
         self._socket: socket.socket | None = None
-        self._seq = {"left": 0, "right": 0}
+        self._seq = {"left": int(initial_seq), "right": int(initial_seq)}
 
     def __enter__(self) -> OpenArmBimanualPolicyClient:
         if self._socket is not None:

@@ -31,6 +31,10 @@ dataset = [
     "torch==2.11.0+cpu; python_version >= '3.12'",
     "torchvision==0.26.0+cpu; python_version >= '3.12'",
 ]
+sim = [
+    "mujoco>=3.2",
+    "numpy>=2.2,<3",
+]
 
 [project.scripts]
 vlai-l1 = "vlai_l1_runtime.cli:main"
