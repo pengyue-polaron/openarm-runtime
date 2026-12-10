@@ -23,25 +23,57 @@
     "root_link": "xarm_body_link0"
   },
   "safety": {
-    "max_ee_following_error_m": 0.10,
+    "max_ee_following_error_m": 0.1,
     "max_joint_tracking_error_deg": 28.0,
     "max_joint_step_jump_deg": 12.0,
-    "bus_freshness_timeout_s": 0.10,
+    "bus_freshness_timeout_s": 0.1,
     "soft_align_duration_s": 1.5,
     "limits_deg": {
       "left": {
-        "min": [-120.0, -90.0, -90.0, 0.0, -90.0, -50.0, -90.0],
-        "max": [80.0, 10.0, 90.0, 140.0, 90.0, 50.0, 90.0]
+        "min": [
+          -120.0,
+          -90.0,
+          -90.0,
+          0.0,
+          -90.0,
+          -50.0,
+          -90.0
+        ],
+        "max": [
+          80.0,
+          10.0,
+          90.0,
+          140.0,
+          90.0,
+          50.0,
+          90.0
+        ]
       },
       "right": {
-        "min": [-80.0, -10.0, -90.0, 0.0, -95.0, -50.0, -91.0],
-        "max": [120.0, 180.0, 90.0, 140.0, 95.0, 50.0, 90.0]
+        "min": [
+          -80.0,
+          -10.0,
+          -90.0,
+          0.0,
+          -95.0,
+          -50.0,
+          -91.0
+        ],
+        "max": [
+          120.0,
+          180.0,
+          90.0,
+          140.0,
+          95.0,
+          50.0,
+          90.0
+        ]
       }
     }
   },
   "poses": {
     "desk_guard_enabled": true,
-    "desk_front_x_m": 0.160,
+    "desk_front_x_m": 0.16,
     "desk_top_z_m": 0.246,
     "desk_clearance_margin_m": 0.045,
     "roll_duration_s": 1.1,
@@ -54,20 +86,84 @@
     "ready_gripper_open_frac": 0.5,
     "park_gripper_open_frac": 0.25,
     "roll_out_deg": {
-      "left":  [ 58.0, -12.0, 0.0,  65.0, 0.0, 0.0, 0.0],
-      "right": [-58.0,  12.0, 0.0,  65.0, 0.0, 0.0, 0.0]
+      "left": [
+        58.0,
+        -12.0,
+        0.0,
+        65.0,
+        0.0,
+        0.0,
+        0.0
+      ],
+      "right": [
+        -58.0,
+        12.0,
+        0.0,
+        65.0,
+        0.0,
+        0.0,
+        0.0
+      ]
     },
     "fold_high_deg": {
-      "left":  [ 58.0, -12.0, 0.0, 130.0, 0.0, 0.0, 0.0],
-      "right": [-58.0,  12.0, 0.0, 130.0, 0.0, 0.0, 0.0]
+      "left": [
+        58.0,
+        -12.0,
+        0.0,
+        130.0,
+        0.0,
+        0.0,
+        0.0
+      ],
+      "right": [
+        -58.0,
+        12.0,
+        0.0,
+        130.0,
+        0.0,
+        0.0,
+        0.0
+      ]
     },
     "ready_deg": {
-      "left":  [0.0, -18.0, 0.0, 86.0, 0.0, 0.0, 0.0],
-      "right": [0.0,  18.0, 0.0, 86.0, 0.0, 0.0, 0.0]
+      "left": [
+        0.0,
+        -18.0,
+        0.0,
+        86.0,
+        0.0,
+        0.0,
+        0.0
+      ],
+      "right": [
+        0.0,
+        18.0,
+        0.0,
+        86.0,
+        0.0,
+        0.0,
+        0.0
+      ]
     },
     "park_deg": {
-      "left":  [0.0, -4.0, 0.0, 5.0, 0.0, 0.0, 0.0],
-      "right": [0.0,  4.0, 0.0, 5.0, 0.0, 0.0, 0.0]
+      "left": [
+        0.0,
+        -4.0,
+        0.0,
+        5.0,
+        0.0,
+        0.0,
+        0.0
+      ],
+      "right": [
+        0.0,
+        4.0,
+        0.0,
+        5.0,
+        0.0,
+        0.0,
+        0.0
+      ]
     }
   },
   "arms": {
@@ -76,13 +172,48 @@
       "parentdev": "1-3.1.3:1.0",
       "side": "left",
       "role": "follower",
-      "kp": [300.0, 300.0, 280.0, 300.0, 58.0, 72.0, 60.0, 16.0],
-      "kd": [5.4, 5.4, 5.0, 5.4, 0.95, 1.05, 0.95, 0.28],
-      "gravity_scale": [1.199, 1.213, 1.078, 1.147, 1.080, 1.258, 1.124, 0.0],
-      "measured_static_friction_nm": [0.149, 0.304, 0.430, 0.727, 0.010, 0.086, 0.036],
+      "kp": [
+        320.0,
+        320.0,
+        300.0,
+        320.0,
+        82.0,
+        96.0,
+        82.0,
+        18.0
+      ],
+      "kd": [
+        5.0,
+        5.0,
+        4.9,
+        5.0,
+        1.25,
+        1.35,
+        1.25,
+        0.32
+      ],
+      "gravity_scale": [
+        1.199,
+        1.213,
+        1.078,
+        1.147,
+        1.08,
+        1.258,
+        1.124,
+        0.0
+      ],
+      "measured_static_friction_nm": [
+        0.149,
+        0.304,
+        0.43,
+        0.727,
+        0.01,
+        0.086,
+        0.036
+      ],
       "rne_dyn_scale": 0.85,
       "friction_ff_scale": 0.65,
-      "teleop_friction_ff_scale": 0.30,
+      "teleop_friction_ff_scale": 0.3,
       "teleop_lead_gain": 0.85,
       "teleop_rne_dyn_scale": 0.55,
       "use_velocity_ff": true,
@@ -91,7 +222,10 @@
         "enabled": true,
         "closed_deg": 2.0,
         "open_deg": -67.0,
-        "measured_stops_deg": [0.84, -68.47]
+        "measured_stops_deg": [
+          0.84,
+          -68.47
+        ]
       },
       "extra_payload": null,
       "verified_150hz_metrics_deg": {
@@ -104,13 +238,39 @@
       "parentdev": "1-3.1.2:1.0",
       "side": "right",
       "role": "follower",
-      "kp": [300.0, 300.0, 280.0, 300.0, 58.0, 72.0, 65.0, 16.0],
-      "kd": [5.8, 5.8, 5.2, 5.8, 1.00, 1.15, 1.05, 0.28],
+      "kp": [
+        320.0,
+        320.0,
+        300.0,
+        320.0,
+        85.0,
+        108.0,
+        88.0,
+        18.0
+      ],
+      "kd": [
+        5.0,
+        5.0,
+        5.0,
+        5.0,
+        1.35,
+        1.55,
+        1.35,
+        0.32
+      ],
       "bare_gravity_scale": 1.2924,
-      "measured_static_friction_nm": [0.326, 0.024, 0.154, 0.109, 0.020, 0.081, 0.029],
+      "measured_static_friction_nm": [
+        0.326,
+        0.024,
+        0.154,
+        0.109,
+        0.02,
+        0.081,
+        0.029
+      ],
       "rne_dyn_scale": 0.85,
       "friction_ff_scale": 0.65,
-      "teleop_friction_ff_scale": 0.30,
+      "teleop_friction_ff_scale": 0.3,
       "teleop_lead_gain": 0.85,
       "teleop_rne_dyn_scale": 0.65,
       "use_velocity_ff": true,
@@ -119,15 +279,26 @@
         "enabled": true,
         "closed_deg": 6.8,
         "open_deg": -64.5,
-        "measured_stops_deg": [5.63, -66.00]
+        "measured_stops_deg": [
+          5.63,
+          -66.0
+        ]
       },
       "extra_payload": {
         "enabled": true,
         "name": "ft_sensor_assembly",
         "link": "xarm_right_hand",
         "mass_kg": 0.3404,
-        "com_in_hand_m": [0.0094, -0.0140, 0.0703],
-        "inertia_diag_kgm2": [0.0018, 0.0018, 0.0018]
+        "com_in_hand_m": [
+          0.0094,
+          -0.014,
+          0.0703
+        ],
+        "inertia_diag_kgm2": [
+          0.0018,
+          0.0018,
+          0.0018
+        ]
       },
       "verified_150hz_metrics_deg": {
         "fast_7axis_sine_mean_rms": 0.303,
@@ -139,17 +310,53 @@
       "parentdev": "1-3.1.1:1.0",
       "side": "left",
       "role": "leader",
-      "gravity_scale": [1.062, 1.086, 1.042, 1.126, 0.802, 1.003, 0.848, 0.0],
-      "measured_static_friction_nm": [0.037, 0.235, 0.250, 0.849, 0.046, 0.029, 0.071],
+      "gravity_scale": [
+        1.062,
+        1.086,
+        1.042,
+        1.126,
+        0.802,
+        1.003,
+        0.848,
+        0.0
+      ],
+      "measured_static_friction_nm": [
+        0.037,
+        0.235,
+        0.25,
+        0.849,
+        0.046,
+        0.029,
+        0.071
+      ],
       "sub_friction_ratio": 0.32,
       "sub_friction_tanh_k": 5.0,
-      "fo_bias_nm": [0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0],
-      "virtual_damping_nm_s_rad": [0.24, 0.24, 0.16, 0.16, 0.04, 0.05, 0.04],
+      "fo_bias_nm": [
+        0.0,
+        0.0,
+        0.0,
+        0.0,
+        0.0,
+        0.0,
+        0.0
+      ],
+      "virtual_damping_nm_s_rad": [
+        0.24,
+        0.24,
+        0.16,
+        0.16,
+        0.04,
+        0.05,
+        0.04
+      ],
       "gripper_map": {
         "enabled": true,
         "closed_deg": -0.3,
         "open_deg": -27.8,
-        "measured_stops_deg": [0.27, -28.80]
+        "measured_stops_deg": [
+          0.27,
+          -28.8
+        ]
       },
       "verified_150hz_3s_hands_off_max_drift_deg": {
         "pose1": 0.04,
@@ -162,17 +369,53 @@
       "parentdev": "1-3.1.4:1.0",
       "side": "right",
       "role": "leader",
-      "gravity_scale": [1.088, 1.098, 0.907, 1.123, 0.811, 0.834, 0.799, 0.0],
-      "measured_static_friction_nm": [0.288, 0.328, 0.179, 0.776, 0.061, 0.077, 0.044],
+      "gravity_scale": [
+        1.088,
+        1.098,
+        0.907,
+        1.123,
+        0.811,
+        0.834,
+        0.799,
+        0.0
+      ],
+      "measured_static_friction_nm": [
+        0.288,
+        0.328,
+        0.179,
+        0.776,
+        0.061,
+        0.077,
+        0.044
+      ],
       "sub_friction_ratio": 0.32,
       "sub_friction_tanh_k": 5.0,
-      "fo_bias_nm": [0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0],
-      "virtual_damping_nm_s_rad": [0.24, 0.24, 0.16, 0.16, 0.04, 0.05, 0.04],
+      "fo_bias_nm": [
+        0.0,
+        0.0,
+        0.0,
+        0.0,
+        0.0,
+        0.0,
+        0.0
+      ],
+      "virtual_damping_nm_s_rad": [
+        0.24,
+        0.24,
+        0.16,
+        0.16,
+        0.04,
+        0.05,
+        0.04
+      ],
       "gripper_map": {
         "enabled": true,
         "closed_deg": 3.8,
         "open_deg": -34.2,
-        "measured_stops_deg": [4.49, -35.42]
+        "measured_stops_deg": [
+          4.49,
+          -35.42
+        ]
       },
       "verified_150hz_3s_hands_off_max_drift_deg": {
         "pose1": 0.09,
