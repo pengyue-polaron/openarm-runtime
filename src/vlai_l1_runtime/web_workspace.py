@@ -51,6 +51,9 @@ DEFAULT_WEB_VL1S_SOCKET = Path(
 DEFAULT_RUNTIME_ALERT_PATH = Path(
     os.environ.get("VLAI_RUNTIME_ALERT_PATH", "/run/vlai-l1/runtime_alert.json")
 )
+DEFAULT_LAST_POSE_PATH = Path(
+    os.environ.get("VLAI_LAST_POSE_PATH", "/run/vlai-l1/last_pose.json")
+)
 DEFAULT_SKILL_SERVER_URL = os.environ.get("VLAI_SKILL_SERVER_URL", "http://127.0.0.1:8780")
 DEFAULT_ASSET_ROOT = Path(__file__).with_name("web_assets")
 
@@ -465,11 +468,17 @@ class _SkillServerProxy:
 class _DigitalTwinManager:
     """Real2Sim FK/IK + collision clearance engine powering the WebGL 3D viewport."""
 
-    def __init__(self) -> None:
+    def __init__(self, last_pose_path: Path = DEFAULT_LAST_POSE_PATH) -> None:
         self._lock = threading.Lock()
         self._kin: Any = None
         self._checker: Any = None
         self._init_error: str | None = None
+        self._last_pose_path = Path(last_pose_path)
+        self._last_pose_mtime = 0.0
+        self._last_q_left: list[float] | None = None
+        self._last_q_right: list[float] | None = None
+        self._last_g_left: float = 0.5
+        self._last_g_right: float = 0.5
         try:
             from .control.collision import SceneCollisionChecker
             from .control.openarm_model import OpenArmKinematics
@@ -479,6 +488,28 @@ class _DigitalTwinManager:
         except Exception as exc:
             self._init_error = str(exc)
 
+    def _refresh_saved_pose(self) -> None:
+        kin = self._kin
+        if kin is None:
+            return
+        try:
+            st = self._last_pose_path.stat()
+            if st.st_mtime <= self._last_pose_mtime:
+                return
+            data = json.loads(self._last_pose_path.read_text(encoding="utf-8"))
+            if isinstance(data, dict):
+                l_rad = data.get("left_rad")
+                r_rad = data.get("right_rad")
+                if isinstance(l_rad, list) and len(l_rad) >= 8:
+                    self._last_q_left = [float(v) for v in l_rad[:7]]
+                    self._last_g_left = float(kin.j8_rad_to_gripper_open_frac("left", float(l_rad[7])))
+                if isinstance(r_rad, list) and len(r_rad) >= 8:
+                    self._last_q_right = [float(v) for v in r_rad[:7]]
+                    self._last_g_right = float(kin.j8_rad_to_gripper_open_frac("right", float(r_rad[7])))
+                self._last_pose_mtime = st.st_mtime
+        except (OSError, ValueError, TypeError):
+            pass
+
     def _resolve_bimanual_pose(
         self,
         hub: Vl1sTelemetryHub,
@@ -486,22 +517,36 @@ class _DigitalTwinManager:
     ) -> tuple[list[float], list[float], float, float, str]:
         (left_rad, left_live), (right_rad, right_live) = hub.latest_follower_rad()
         kin = self._kin
+        self._refresh_saved_pose()
+
+        fallback_l = (
+            list(self._last_q_left)
+            if self._last_q_left is not None
+            else [float(v) for v in kin.park_rad["left"]]
+        )
+        fallback_r = (
+            list(self._last_q_right)
+            if self._last_q_right is not None
+            else [float(v) for v in kin.park_rad["right"]]
+        )
 
         if left_live or right_live:
-            q_left = list(left_rad[:7]) if left_live else [float(v) for v in kin.ready_rad["left"]]
+            q_left = list(left_rad[:7]) if left_live else fallback_l
             g_left = (
-                kin.j8_rad_to_gripper_open_frac("left", left_rad[7])
+                float(kin.j8_rad_to_gripper_open_frac("left", left_rad[7]))
                 if left_live
-                else float(kin.ready_gripper_open_frac)
+                else self._last_g_left
             )
-            q_right = (
-                list(right_rad[:7]) if right_live else [float(v) for v in kin.ready_rad["right"]]
-            )
+            q_right = list(right_rad[:7]) if right_live else fallback_r
             g_right = (
-                kin.j8_rad_to_gripper_open_frac("right", right_rad[7])
+                float(kin.j8_rad_to_gripper_open_frac("right", right_rad[7]))
                 if right_live
-                else float(kin.ready_gripper_open_frac)
+                else self._last_g_right
             )
+            self._last_q_left = list(q_left)
+            self._last_q_right = list(q_right)
+            self._last_g_left = g_left
+            self._last_g_right = g_right
             source = "live_bimanual" if (left_live and right_live) else "live_partial"
             return q_left, q_right, g_left, g_right, source
 
@@ -514,12 +559,15 @@ class _DigitalTwinManager:
             backend = str(skill_state.get("backend") or "sim")
             return q_left, q_right, g_left, g_right, f"skill_{backend}"
 
+        if self._last_q_left is not None or self._last_q_right is not None:
+            return fallback_l, fallback_r, self._last_g_left, self._last_g_right, "last_real_pose"
+
         return (
-            [float(v) for v in kin.ready_rad["left"]],
-            [float(v) for v in kin.ready_rad["right"]],
-            float(kin.ready_gripper_open_frac),
-            float(kin.ready_gripper_open_frac),
-            "ready_preview",
+            [float(v) for v in kin.park_rad["left"]],
+            [float(v) for v in kin.park_rad["right"]],
+            0.25,
+            0.25,
+            "park_idle",
         )
 
     def _clearance_dict(self, q_left: list[float], q_right: list[float]) -> dict[str, Any]:
