@@ -262,10 +262,10 @@ def _run_collection_command(args: argparse.Namespace) -> int:
     config = _load_selected_collection_config(args)
     if args.command == "panel":
         from .panel import L1OperatorPanelAdapter
-        from .web_workspace import serve_web_workspace
+        from .web_workspace import serve_openarm_workspace
 
         adapter = L1OperatorPanelAdapter(config.repo_root, config.path)
-        return serve_web_workspace(adapter, bind=adapter.panel_bind, port=adapter.panel_port)
+        return serve_openarm_workspace(adapter, bind=adapter.panel_bind, port=adapter.panel_port)
     if args.command == "validate-collection":
         print(f"PASS {config.path}")
         return 0
