@@ -257,6 +257,29 @@ def build_parser() -> argparse.ArgumentParser:
     skill_cmd.add_argument("--calibration", type=Path, default=None)
     skill_cmd.add_argument("--real-mirror", action="store_true")
 
+    infer_cmd = subparsers.add_parser(
+        "infer",
+        help="manage remote 4090 inference services and SSH tunnels (start/stop/status/run)",
+    )
+    infer_sub = infer_cmd.add_subparsers(dest="infer_command", required=True)
+    infer_st = infer_sub.add_parser("status", help="show 4090 GPU and inference profile status")
+    infer_st.add_argument("--json", action="store_true")
+    infer_start = infer_sub.add_parser(
+        "start", help="start remote 4090 service + tunnel (+ warmup)"
+    )
+    infer_start.add_argument("profile", choices=("pi0", "unified", "pour", "wipe"))
+    infer_start.add_argument("--no-warmup", action="store_true")
+    infer_stop = infer_sub.add_parser("stop", help="stop remote 4090 service + tunnel (or 'all')")
+    infer_stop.add_argument(
+        "profile", choices=("pi0", "unified", "pour", "wipe", "all"), default="all", nargs="?"
+    )
+    infer_run = infer_sub.add_parser(
+        "run", help="auto-start 4090 profile, run command, auto-stop on exit"
+    )
+    infer_run.add_argument("profile", choices=("pi0", "unified", "pour", "wipe"))
+    infer_run.add_argument("--no-warmup", action="store_true")
+    infer_run.add_argument("cmd", nargs=argparse.REMAINDER)
+
     mcp_cmd = subparsers.add_parser(
         "skill-mcp", help="run MCP JSON-RPC stdio tool bridge for LLM/VLM Agents"
     )
@@ -370,6 +393,31 @@ def main(argv: Sequence[str] | None = None) -> int:
                 calibration_path=args.calibration,
                 enable_real_mirror=args.real_mirror,
             )
+        if args.command == "infer":
+            from .remote_inference import (
+                print_status,
+                run_with_profile,
+                start_profile,
+                stop_all,
+                stop_profile,
+            )
+
+            if args.infer_command == "status":
+                return print_status(as_json=args.json)
+            if args.infer_command == "start":
+                start_profile(args.profile, warmup=not args.no_warmup)
+                return 0
+            if args.infer_command == "stop":
+                if args.profile == "all":
+                    stop_all()
+                else:
+                    stop_profile(args.profile)
+                return 0
+            if args.infer_command == "run":
+                cmd = list(args.cmd)
+                if cmd and cmd[0] == "--":
+                    cmd = cmd[1:]
+                return run_with_profile(args.profile, cmd, warmup=not args.no_warmup)
         if args.command == "skill-mcp":
             from .control.mcp_bridge import serve_mcp_stdio
 

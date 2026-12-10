@@ -120,6 +120,12 @@ Sensors can also be toggled per profile (`record_ft = false` / `record_scale = f
 ### Policy Execution
 
 ```bash
+# Remote 4090 inference lifecycle (auto-start systemd unit + tunnel, auto-stop to free VRAM)
+just infer-status                       # 4090 GPU memory + profile/tunnel status (pi0, unified, pour, wipe)
+just infer-start unified                # Start 4090 service (30G cap) + SSH tunnel + WS handshake
+just infer-stop unified                 # Stop 4090 service + close tunnel (or `just infer-stop all`)
+just infer-run unified <cmd...>         # Auto-start 4090, run command, auto-stop on exit / Ctrl+C
+
 # 150 Hz bimanual policy runner (OAP1 Unix DGRAM at /run/vlai-l1/openarm-policy.sock)
 just policy-bimanual
 just policy-bimanual-no-ft

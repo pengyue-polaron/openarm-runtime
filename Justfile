@@ -185,6 +185,24 @@ task-shutdown session:
 setup-inference:
     {{ uv }} pip install --python {{ vpy }} -r {{ repo }}/configs/inference/requirements.txt
 
+# === Remote 4090 Inference Lifecycle (Auto Start / Auto Stop, No Motor Access) ===
+
+# Show 4090 GPU memory and all managed inference service/tunnel states.
+infer-status *args:
+    {{ vpy }} -m vlai_l1_runtime.cli infer status {{ args }}
+
+# Start remote 4090 service + Jetson SSH tunnel + warmup (profiles: pi0, unified, pour, wipe).
+infer-start profile="unified" *args:
+    {{ vpy }} -m vlai_l1_runtime.cli infer start "{{ profile }}" {{ args }}
+
+# Stop remote 4090 service + tunnel to free VRAM immediately (profile or "all").
+infer-stop profile="all":
+    {{ vpy }} -m vlai_l1_runtime.cli infer stop "{{ profile }}"
+
+# Auto-managed run: start 4090 profile, execute command, and auto-stop 4090 on exit / Ctrl+C.
+infer-run profile *cmd:
+    {{ vpy }} -m vlai_l1_runtime.cli infer run "{{ profile }}" -- {{ cmd }}
+
 # Start/reuse Unified on work-pc:8809 and warm it with a saved real observation.
 # Prediction only; never starts a motor owner.
 inference-unified:
