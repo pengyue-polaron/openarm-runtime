@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import argparse
+from .remote_inference import INFERENCE_PROFILES
 import json
 import sys
 from collections.abc import Sequence
@@ -130,14 +131,14 @@ def build_parser() -> argparse.ArgumentParser:
     infer_start = infer_sub.add_parser(
         "start", help="start remote 4090 service + tunnel + handshake"
     )
-    infer_start.add_argument("profile", choices=("pi0", "unified", "pour", "wipe"))
+    infer_start.add_argument("profile", choices=tuple(INFERENCE_PROFILES.keys()))
     infer_start.add_argument("--no-warmup", action="store_true")
     infer_stop = infer_sub.add_parser("stop", help="stop remote 4090 service + tunnel (or all)")
     infer_stop.add_argument(
-        "profile", choices=("pi0", "unified", "pour", "wipe", "all"), default="all", nargs="?"
+        "profile", choices=(*INFERENCE_PROFILES.keys(), "all"), default="all", nargs="?"
     )
     infer_run = infer_sub.add_parser("run", help="auto-start 4090 profile, run command, auto-stop")
-    infer_run.add_argument("profile", choices=("pi0", "unified", "pour", "wipe"))
+    infer_run.add_argument("profile", choices=tuple(INFERENCE_PROFILES.keys()))
     infer_run.add_argument("--no-warmup", action="store_true")
     infer_run.add_argument("cmd", nargs=argparse.REMAINDER)
 

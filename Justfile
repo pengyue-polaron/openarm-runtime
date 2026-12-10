@@ -146,6 +146,14 @@ infer-start profile="unified" *args:
 infer-stop profile="all":
     {{ vpy }} -m vlai_l1_runtime.cli infer stop "{{ profile }}"
 
+# Capture live agent-only D455 RGB-D -> 4090 GraspGen-X -> Sim IK/collision check (no robot motion)
+graspgen-check *args:
+    {{ vpy }} scripts/graspgen_check.py {{ args }}
+
+# Generate printable A4 ChArUco board or run automated Eye-to-Hand calibration for Agent D455
+calibrate-handeye *args:
+    {{ vpy }} scripts/calibrate_handeye.py {{ args }}
+
 infer-run profile *cmd:
     {{ vpy }} -m vlai_l1_runtime.cli infer run "{{ profile }}" -- {{ cmd }}
 

@@ -131,6 +131,22 @@ MCP_TOOLS: list[dict[str, Any]] = [
         },
     },
     {
+        "name": "robot_perceive_grasp",
+        "description": (
+            "Capture live agent-view D455 RGB-D, run remote RTX 4090 GraspGen-X for 6-DoF grasp proposals, "
+            "and filter/plan (or execute) a collision-free multi-stage grasp."
+        ),
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "side": {"type": "string", "enum": ["auto", "left", "right"], "default": "auto"},
+                "bbox_xyxy": {"type": "array", "items": {"type": "integer"}, "minItems": 4, "maxItems": 4},
+                "execute": {"type": "boolean", "default": False},
+                "speed_scale": {"type": "number", "default": 0.75},
+            },
+        },
+    },
+    {
         "name": "robot_execute_grasp",
         "description": "Rank GraspGen candidates and execute the top collision-free multi-stage grasp (approach -> descend -> close -> lift).",
         "inputSchema": {
@@ -260,6 +276,8 @@ class _HttpSkillProxy:
             return self._call("POST", "/api/skill/move_bimanual_eef", args)
         if tool_name == "robot_plan_grasp":
             return self._call("POST", "/api/plan/grasp", args)
+        if tool_name == "robot_perceive_grasp":
+            return self._call("POST", "/api/skill/perceive_grasp", args)
         if tool_name == "robot_execute_grasp":
             return self._call("POST", "/api/skill/grasp", args)
         if tool_name == "robot_place":
@@ -304,6 +322,8 @@ def dispatch_local_tool(
     if tool_name == "robot_plan_grasp":
         _, res = service.plan_grasp(args)
         return res
+    if tool_name == "robot_perceive_grasp":
+        return service.perceive_and_grasp(args)
     if tool_name == "robot_execute_grasp":
         return service.execute_grasp(args)
     if tool_name == "robot_place":

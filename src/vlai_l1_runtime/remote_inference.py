@@ -43,6 +43,7 @@ class InferenceProfile:
     warmup_task: str | None = None
     sync_files: tuple[tuple[str, str], ...] = ()  # (repo_rel_src, remote_rel_dst)
     memory_max: str = DEFAULT_MEMORY_MAX
+    protocol: str = "ws"  # "ws" or "http" 
 
     @property
     def unit_service(self) -> str:
@@ -109,6 +110,21 @@ INFERENCE_PROFILES: dict[str, InferenceProfile] = {
         ),
         warmup_task="wipe-board-unified",
         sync_files=(("configs/inference/wipe_board_unified/features.json", "bin/features.json"),),
+    ),
+    "graspgen": InferenceProfile(
+        name="graspgen",
+        port=8816,
+        unit="vlai-graspgen-live",
+        tunnel_session="vlai-graspgen-tunnel",
+        remote_dir="/home/asus/graspgen-service",
+        serve_cmd=(
+            "export GRASPGENX_CHECKPOINT_DIR=/home/asus/graspgen-service/weights/GraspGenXModel; "
+            "export GRASPGENX_GRIPPER_CFG_DIR=/home/asus/graspgen-service/weights/gripper_descriptions; "
+            "exec /home/asus/graspgen-service/GraspGenX/.venv/bin/python "
+            "/home/asus/graspgen-service/serve_graspgenx.py --host 127.0.0.1 --port 8816"
+        ),
+        warmup_task=None,
+        protocol="http",
     ),
 }
 
@@ -355,27 +371,39 @@ def start_profile(
 
         metadata: dict[str, Any] = {}
         if warmup:
-            metadata = _verify_ws_handshake(profile.port)
-            ckpt = metadata.get("checkpoint", {})
-            ckpt_path = ckpt.get("path", "") if isinstance(ckpt, dict) else ""
-            print(
-                f"[HANDSHAKE OK] kind={metadata.get('kind')} fps={metadata.get('fps')} "
-                f"horizon={metadata.get('prediction_horizon')} checkpoint={ckpt_path}",
-                flush=True,
-            )
+            if profile.protocol == "http":
+                import urllib.request
+
+                with urllib.request.urlopen(f"http://127.0.0.1:{profile.port}/health", timeout=15.0) as resp:
+                    metadata = json.loads(resp.read().decode("utf-8"))
+                print(
+                    f"[HEALTH OK] model={metadata.get('model')} gripper={metadata.get('gripper')} "
+                    f"gpu={metadata.get('gpu')}",
+                    flush=True,
+                )
+            else:
+                metadata = _verify_ws_handshake(profile.port)
+                ckpt = metadata.get("checkpoint", {})
+                ckpt_path = ckpt.get("path", "") if isinstance(ckpt, dict) else ""
+                print(
+                    f"[HANDSHAKE OK] kind={metadata.get('kind')} fps={metadata.get('fps')} "
+                    f"horizon={metadata.get('prediction_horizon')} checkpoint={ckpt_path}",
+                    flush=True,
+                )
     except Exception:
         if started_here:
             stop_profile(profile.name)
         raise
 
+    scheme = "http" if profile.protocol == "http" else "ws"
     print(
-        f"[READY] 4090 profile={profile.name} endpoint=ws://127.0.0.1:{profile.port}",
+        f"[READY] 4090 profile={profile.name} endpoint={scheme}://127.0.0.1:{profile.port}",
         flush=True,
     )
     return {
         "ok": True,
         "profile": profile.name,
-        "endpoint": f"ws://127.0.0.1:{profile.port}",
+        "endpoint": f"{scheme}://127.0.0.1:{profile.port}",
         "already_active": already_active,
         "warmed": warmup,
         "metadata": metadata,

@@ -448,6 +448,136 @@ class OpenArmSkillService:
 
         return self._run_exclusive("execute_grasp", _do)
 
+    def perceive_and_grasp(self, params: dict[str, Any]) -> dict[str, Any]:
+        """Capture agent-only D455 RGB-D -> 4090 GraspGen-X -> IK/collision plan (and optional execute)."""
+        from .agent_rgbd import capture_agent_rgbd
+        from .graspgen_client import GraspGenClient
+
+        serial = str(params.get("serial", "251643060089"))
+        graspgen_url = str(params.get("graspgen_url", "http://127.0.0.1:8816"))
+        bbox_xyxy = params.get("bbox_xyxy")
+        num_grasps = int(params.get("num_grasps", 128))
+        topk = int(params.get("topk", 20))
+        execute = bool(params.get("execute", False))
+        side_req = str(params.get("side", "auto")).lower()
+        debug_img = params.get("debug_image_path")
+
+        intr_dict = None
+        if "agent" in self.calibration.cameras and self.calibration.cameras["agent"].intrinsics is not None:
+            ci = self.calibration.cameras["agent"].intrinsics
+            intr_dict = {"fx": ci.fx, "fy": ci.fy, "cx": ci.cx, "cy": ci.cy}
+
+        frame = capture_agent_rgbd(serial=serial, with_rgb=bool(debug_img), intrinsics=intr_dict)
+        client = GraspGenClient(base_url=graspgen_url)
+        infer = client.infer_from_rgbd(
+            frame,
+            bbox_xyxy=bbox_xyxy,
+            num_grasps=num_grasps,
+            topk=topk,
+            collision_filter=bool(params.get("collision_filter", True)),
+            camera_role="agent",
+        )
+        candidates = infer.get("candidates") or []
+        if debug_img and frame.rgb is not None and candidates:
+            self._save_grasp_debug_overlay(frame, candidates[:5], Path(str(debug_img)))
+
+        if not candidates:
+            return {
+                "ok": False,
+                "executed": False,
+                "reason": "NO_GRASP_CANDIDATES",
+                "inference": infer,
+            }
+
+        sides_to_try: list[Side] = ["right", "left"] if side_req == "auto" else [self._parse_side(side_req)]
+        best_side: Side | None = None
+        best_plan: MultiStagePlan | None = None
+        best_summary: dict[str, Any] | None = None
+        last_summary: dict[str, Any] | None = None
+
+        for s_try in sides_to_try:
+            plan_params = dict(params)
+            plan_params["side"] = s_try
+            plan_params["candidates"] = candidates
+            gplan, summary = self.plan_grasp(plan_params)
+            last_summary = summary
+            if gplan.success and (best_plan is None or gplan.selected_score > best_plan.selected_score):
+                best_side = s_try
+                best_plan = gplan
+                best_summary = summary
+
+        if best_plan is None or best_summary is None or best_side is None:
+            return {
+                "ok": False,
+                "executed": False,
+                "reason": (last_summary or {}).get("plan", {}).get("reason", "NO_FEASIBLE_GRASP"),
+                "inference": {k: v for k, v in infer.items() if k != "candidates"},
+                "candidate_count": len(candidates),
+                "top_candidate_cam": candidates[0],
+                "plan": (last_summary or {}).get("plan"),
+            }
+
+        if not execute:
+            return {
+                "ok": True,
+                "executed": False,
+                "selected_side": best_side,
+                "inference": {k: v for k, v in infer.items() if k != "candidates"},
+                "candidate_count": len(candidates),
+                "plan": best_summary["plan"],
+            }
+
+        exec_params = dict(params)
+        exec_params["side"] = best_side
+        exec_params["candidates"] = candidates
+        exec_res = self.execute_grasp(exec_params)
+        exec_res["selected_side"] = best_side
+        exec_res["inference"] = {k: v for k, v in infer.items() if k != "candidates"}
+        return exec_res
+
+    @staticmethod
+    def _save_grasp_debug_overlay(frame: Any, candidates: list[dict[str, Any]], out_path: Path) -> None:
+        import cv2
+        from .openarm_model import quat_wxyz_to_matrix
+
+        img = cv2.cvtColor(frame.rgb, cv2.COLOR_RGB2BGR)
+        fx, fy, cx, cy = frame.fx, frame.fy, frame.cx, frame.cy
+
+        def proj(pt: np.ndarray) -> tuple[int, int] | None:
+            if pt[2] <= 0.05:
+                return None
+            return (int(round(pt[0] * fx / pt[2] + cx)), int(round(pt[1] * fy / pt[2] + cy)))
+
+        for rank, c in enumerate(candidates):
+            p = np.asarray(c["position"], dtype=np.float64)
+            R = quat_wxyz_to_matrix(c["quat_wxyz"])
+            p_pre = p - R[:, 2] * 0.07
+            p_l = p + R[:, 1] * 0.04
+            p_r = p - R[:, 1] * 0.04
+            uv = proj(p)
+            uv_pre = proj(p_pre)
+            uv_l = proj(p_l)
+            uv_r = proj(p_r)
+            color = (0, 230, 120) if rank == 0 else (255, 190, 40)
+            if uv and uv_pre:
+                cv2.arrowedLine(img, uv_pre, uv, color, 2, tipLength=0.28)
+            if uv_l and uv_r:
+                cv2.line(img, uv_l, uv_r, (80, 180, 255), 2)
+            if uv:
+                cv2.circle(img, uv, 4, color, -1)
+                cv2.putText(
+                    img,
+                    f"#{rank} {c.get('score', 0):.2f}",
+                    (uv[0] + 6, uv[1] - 6),
+                    cv2.FONT_HERSHEY_SIMPLEX,
+                    0.45,
+                    color,
+                    1,
+                    cv2.LINE_AA,
+                )
+        out_path.parent.mkdir(parents=True, exist_ok=True)
+        cv2.imwrite(str(out_path), img)
+
     def place(self, params: dict[str, Any]) -> dict[str, Any]:
         side = self._parse_side(str(params["side"]))
 
@@ -689,6 +819,8 @@ def create_skill_http_server(
                     _, res = service.plan_grasp(body)
                 elif path == "/api/skill/grasp":
                     res = service.execute_grasp(body)
+                elif path == "/api/skill/perceive_grasp":
+                    res = service.perceive_and_grasp(body)
                 elif path == "/api/skill/place":
                     res = service.place(body)
                 elif path == "/api/skill/gripper":
