@@ -811,7 +811,8 @@ class OpenArmMotionPlanner:
             max_joint_vel_rad_s=1.2 * scale,
             max_joint_acc_rad_s2=3.0 * scale,
         )
-        stride = max(1, len(samples) // 30)
+        # Dense verification across 150 Hz trajectory (~50 Hz / <=0.025 rad spacing)
+        stride = max(1, int(self.rate_hz // 50))
         min_desk = math.inf
         min_self = math.inf
         min_obs = math.inf
@@ -869,34 +870,56 @@ class OpenArmMotionPlanner:
 
         st = self.checker.station
 
-        def _is_behind_or_low(side: Side, q0: np.ndarray) -> bool:
-            tcp = self.kinematics.forward_kinematics(side, q0).position
-            return bool(tcp[0] < (st.desk_x_min - 0.01) and tcp[2] < (st.desk_top_z + 0.08))
-
-        def _arm_waypoints(side: Side, q0: np.ndarray) -> list[np.ndarray]:
-            behind = _is_behind_or_low(side, q0)
+        def _arm_waypoints(side: Side, q0: np.ndarray) -> tuple[list[np.ndarray], bool]:
+            poses = self.kinematics.forward_kinematics_all(side, q0)
+            tcp = poses[f"xarm_{side}_hand_tcp"].position
+            hand = poses[f"xarm_{side}_hand"].position
+            behind = bool(tcp[0] < (st.desk_x_min - 0.01) and tcp[2] < (st.desk_top_z + 0.08))
+            low_over_desk = bool(
+                not behind and (tcp[2] < (st.desk_top_z + 0.14) or hand[2] < (st.desk_top_z + 0.14))
+            )
             if to_park:
                 if behind:
-                    # Already behind/below desk front edge: settle directly to park
-                    return [q0, self.kinematics.park_rad[side]]
-                return [
-                    q0,
-                    self.kinematics.ready_rad[side],
-                    self.kinematics.fold_high_rad[side],
-                    self.kinematics.roll_out_rad[side],
-                    self.kinematics.park_rad[side],
-                ]
+                    return [q0, self.kinematics.park_rad[side]], False
+                wps = [q0]
+                if low_over_desk:
+                    w_lift = q0.copy()
+                    w_lift[3] = max(float(q0[3]), math.radians(92.0))
+                    w_lift[5] = 0.0
+                    w_lift[6] = 0.0
+                    wps.append(self.kinematics.clamp_joints(side, w_lift))
+                if float(np.max(np.abs(wps[-1] - self.kinematics.ready_rad[side]))) > 0.07:
+                    wps.append(self.kinematics.ready_rad[side])
+                wps.extend(
+                    [
+                        self.kinematics.fold_high_rad[side],
+                        self.kinematics.roll_out_rad[side],
+                        self.kinematics.park_rad[side],
+                    ]
+                )
+                return wps, low_over_desk
             if behind:
-                return [
-                    q0,
-                    self.kinematics.roll_out_rad[side],
-                    self.kinematics.fold_high_rad[side],
-                    self.kinematics.ready_rad[side],
-                ]
-            return [q0, self.kinematics.ready_rad[side]]
+                return (
+                    [
+                        q0,
+                        self.kinematics.roll_out_rad[side],
+                        self.kinematics.fold_high_rad[side],
+                        self.kinematics.ready_rad[side],
+                    ],
+                    False,
+                )
+            wps = [q0]
+            if low_over_desk:
+                w_lift = q0.copy()
+                w_lift[3] = max(float(q0[3]), math.radians(92.0))
+                w_lift[5] = 0.0
+                w_lift[6] = 0.0
+                wps.append(self.kinematics.clamp_joints(side, w_lift))
+            wps.append(self.kinematics.ready_rad[side])
+            return wps, low_over_desk
 
-        wl = _arm_waypoints("left", ql0)
-        wr = _arm_waypoints("right", qr0)
+        wl, low_l = _arm_waypoints("left", ql0)
+        wr, low_r = _arm_waypoints("right", qr0)
         # Pad shorter side by holding its final waypoint so both sequences align
         max_len = max(len(wl), len(wr))
         while len(wl) < max_len:
@@ -917,13 +940,34 @@ class OpenArmMotionPlanner:
             max_joint_acc_rad_s2=2.5 * scale,
         )
 
-        # Verify clearances along the sampled homing trajectory (fail closed on collision)
-        stride = max(1, len(samples) // 30)
+        # Exact segment-0 duration for low-over-desk lift relaxation (only on lifting side(s))
+        _, seg0_dur = parameterize_bimanual_waypoints(
+            wl[:2],
+            wr[:2],
+            gl[:2],
+            gr[:2],
+            rate_hz=self.rate_hz,
+            max_joint_vel_rad_s=1.0 * scale,
+            max_joint_acc_rad_s2=2.5 * scale,
+        )
+        lifting_sides: set[Side] = set()
+        if low_l:
+            lifting_sides.add("left")
+        if low_r:
+            lifting_sides.add("right")
+
+        stride = max(1, int(self.rate_hz // 50))
         min_desk = math.inf
         min_self = math.inf
         min_obs = math.inf
         for s in samples[::stride] + ([samples[-1]] if samples else []):
-            rep = self.checker.check_state(s.q_left, s.q_right)
+            in_lift = bool(lifting_sides) and s.t_s <= seg0_dur + 1e-6
+            rep = self.checker.check_state(
+                s.q_left,
+                s.q_right,
+                allow_tcp_near_desk_m=0.030 if in_lift else 0.0,
+                allow_tcp_near_desk_sides=lifting_sides if in_lift else None,
+            )
             if rep.collision:
                 return PlannedTrajectory(
                     success=False,

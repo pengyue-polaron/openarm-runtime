@@ -20,12 +20,14 @@ default:
 
 # Bring up 4-bus CAN FD (1M/5M, USB-ID verified) and probe 32/32 MIT+DISABLED.
 up:
+    sudo install -d -m 0777 /run/vlai-l1
     {{ openarm_bringup }}
-    {{ openarm_bin }} --config {{ openarm_config }} --side both --mode teleop --probe-only
+    sudo {{ openarm_bin }} --config {{ openarm_config }} --side both --mode teleop --probe-only
 
 # Passive read-only 4-arm status check (never enables motors).
 probe:
-    {{ openarm_bin }} --config {{ openarm_config }} --side both --mode teleop --probe-only
+    sudo install -d -m 0777 /run/vlai-l1
+    sudo {{ openarm_bin }} --config {{ openarm_config }} --side both --mode teleop --probe-only
 
 # Start 150 Hz OpenArm OSS teleop (v4 desk-safe home + graceful park + 100 Hz VL1S).
 teleop side="both" *args:
@@ -260,18 +262,29 @@ sdk-status:
 stop:
     #!/usr/bin/env bash
     set -euo pipefail
-    sudo pkill -INT -f '[o]penarm_unified_150hz' || true
-    sudo pkill -INT -f '[v]lai_l1_runtime.cli run-xair' || true
-    sudo pkill -INT -f '^{{ repo }}/build/openarm-follower/vlai_l1_xair_sidecar ' || true
-    for _ in $(seq 1 20); do
-        if ! pgrep -f '[o]penarm_unified_150hz|[v]lai_l1_xair_sidecar' >/dev/null; then
+    pattern='^([^[:space:]]*/)?(openarm_unified_150hz|vlai_l1_automatic_follower|vlai_l1_xair_sidecar)([[:space:]]|$)|[v]lai_l1_runtime\.cli run-xair'
+    mapfile -t pids < <(pgrep -f "$pattern" || true)
+    if [ "${#pids[@]}" -eq 0 ]; then
+        echo "ALL STOPPED"
+        exit 0
+    fi
+    sudo kill -INT "${pids[@]}" 2>/dev/null || true
+    for _ in $(seq 1 30); do
+        alive=0
+        for pid in "${pids[@]}"; do
+            if sudo kill -0 "$pid" 2>/dev/null; then
+                alive=1
+                break
+            fi
+        done
+        if [ "$alive" -eq 0 ]; then
             echo "ALL STOPPED"
             exit 0
         fi
         sleep 0.5
     done
     echo "STILL RUNNING (run 'just stop' again to skip park and disable immediately):" >&2
-    pgrep -af '[o]penarm_unified_150hz|[v]lai_l1_xair_sidecar' >&2
+    ps -fp "${pids[@]}" >&2 || true
     exit 1
 
 # Cameras and collection

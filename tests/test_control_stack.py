@@ -459,6 +459,21 @@ def test_mujoco_sim_twin_multithread_render_oap1_and_skill_execution(tmp_path: P
         park1 = svc.go_park()
         assert park1["ok"] is True
         assert park1["state"]["clearance"]["collision"] is False
+        assert len(park1["state"]["contacts"]) == 0
+        # Test graceful Lift->Ready->Fold->Roll->Park from a low tabletop pose directly
+        low_l = kin.make_topdown_pose("left", [0.35, 0.14, 0.31], yaw_rad=0.1, pitch_tilt_rad=0.25)
+        low_r = kin.make_topdown_pose(
+            "right", [0.35, -0.14, 0.31], yaw_rad=-0.1, pitch_tilt_rad=0.25
+        )
+        ik_l = kin.solve_ik("left", low_l, avoid_collisions=False)
+        ik_r = kin.solve_ik("right", low_r, avoid_collisions=False)
+        assert ik_l.success
+        assert ik_r.success
+        svc.backend.twin.set_bimanual_state(ik_l.q_rad, ik_r.q_rad, 0.5, 0.5)
+        park_from_low = svc.go_park()
+        assert park_from_low["ok"] is True
+        assert len(park_from_low["state"]["contacts"]) == 0
+        # Double-park when already hanging behind desk stays collision-free
         park2 = svc.go_park()
         assert park2["ok"] is True
         assert len(park2["state"]["contacts"]) == 0

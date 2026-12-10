@@ -309,6 +309,7 @@ class SceneCollisionChecker:
         *,
         margin_m: float | None = None,
         allow_tcp_near_desk_m: float = 0.0,
+        allow_tcp_near_desk_sides: set[Side] | None = None,
         ignore_obstacles: set[str] | None = None,
         ignore_obstacles_tcp_side: Side | None = None,
     ) -> CollisionReport:
@@ -330,7 +331,11 @@ class SceneCollisionChecker:
         torso_p1 = np.array([0.0, 0.0, self.station.torso_z_max], dtype=np.float64)
 
         for name, p0, p1, radius in (*caps_l, *caps_r):
-            is_tcp = name.endswith(("hand-hand_tcp", ":finger_l", ":finger_r"))
+            cap_side: Side = "left" if name.startswith("left:") else "right"
+            side_allowed = (
+                allow_tcp_near_desk_sides is None or cap_side in allow_tcp_near_desk_sides
+            )
+            is_tcp = side_allowed and name.endswith(("hand-hand_tcp", ":finger_l", ":finger_r"))
             eff_radius = max(0.008, radius - allow_tcp_near_desk_m) if is_tcp else radius
             d_desk = _segment_to_aabb_distance(p0, p1, desk_min, desk_max) - eff_radius
             if d_desk < min_desk:

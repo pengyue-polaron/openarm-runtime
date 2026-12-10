@@ -50,6 +50,7 @@ class OpenArmSkillService:
         self.planner = OpenArmMotionPlanner(kinematics=self.kinematics, checker=self.checker)
         self.calibration = calibration or HandEyeCalibration.load()
         self._exec_lock = threading.Lock()
+        self._state_lock = threading.Lock()
         self._stop_event = threading.Event()
         self._busy = False
         self._last_action: dict[str, Any] = {"action": "idle", "ok": True}
@@ -60,8 +61,10 @@ class OpenArmSkillService:
             self.backend.close()
 
     def stop(self) -> dict[str, Any]:
-        self._stop_event.set()
-        return {"ok": True, "reason": "STOP_SIGNALLED", "busy": self._busy}
+        with self._state_lock:
+            self._stop_event.set()
+            was_busy = self._busy
+        return {"ok": True, "reason": "STOP_SIGNALLED", "busy": was_busy}
 
     def get_state(self) -> dict[str, Any]:
         st = self.backend.get_state()
@@ -227,12 +230,14 @@ class OpenArmSkillService:
         """Serialize state read -> plan -> execute under `_exec_lock` to avoid stale-start races."""
         if not self._exec_lock.acquire(blocking=False):
             return {"ok": False, "reason": "BUSY", "detail": "Another robot action is executing"}
-        self._busy = True
-        self._stop_event.clear()
+        with self._state_lock:
+            self._stop_event.clear()
+            self._busy = True
         try:
             return plan_and_exec(action_name)
         finally:
-            self._busy = False
+            with self._state_lock:
+                self._busy = False
             self._exec_lock.release()
 
     def plan_move_eef(self, params: dict[str, Any]) -> tuple[PlannedTrajectory, dict[str, Any]]:
@@ -568,7 +573,7 @@ def build_skill_service(
     enable_real_mirror: bool = False,
 ) -> OpenArmSkillService:
     """Factory creating `OpenArmSkillService` for `dryrun`, `sim`, or `real`."""
-    kin = OpenArmKinematics()
+    kin = OpenArmKinematics(mjcf_path=mjcf_path)
     cal = HandEyeCalibration.load(calibration_path)
     if backend_name == "dryrun":
         backend: RobotBackend = DryRunBackend(kin)

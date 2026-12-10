@@ -134,6 +134,12 @@ class MinkOpenArmIK:
     ) -> None:
         import mink
         import mujoco
+        import qpsolvers
+
+        if solver not in qpsolvers.available_solvers:
+            raise RuntimeError(
+                f"QP solver {solver!r} unavailable (installed: {qpsolvers.available_solvers})"
+            )
 
         self._mink = mink
         self._mj = mujoco
@@ -216,6 +222,15 @@ class MinkOpenArmIK:
         if l_all and r_all:
             self._collision_pairs_full.append((l_all, r_all))
 
+        self._collision_geom_id_pairs: list[tuple[int, int]] = []
+        for gset_a, gset_b in self._collision_pairs_full:
+            for na in gset_a:
+                ia = mujoco.mj_name2id(self.model, mujoco.mjtObj.mjOBJ_GEOM, na)
+                for nb in gset_b:
+                    ib = mujoco.mj_name2id(self.model, mujoco.mjtObj.mjOBJ_GEOM, nb)
+                    if ia >= 0 and ib >= 0:
+                        self._collision_geom_id_pairs.append((ia, ib))
+
         self._collision_limit = (
             mink.CollisionAvoidanceLimit(
                 self.model,
@@ -253,6 +268,17 @@ class MinkOpenArmIK:
 
     def _extract_side_q(self, side: Side) -> np.ndarray:
         return np.array([self._config.q[i] for i in self._qpos_idx[side]], dtype=np.float64)
+
+    def _min_collision_dist_m(self) -> float:
+        """Exact minimum MuJoCo geom-to-geom distance across all monitored collision pairs."""
+        mj = self._mj
+        best = math.inf
+        fromto = np.zeros(6, dtype=np.float64)
+        for ia, ib in self._collision_geom_id_pairs:
+            d = float(mj.mj_geomDistance(self.model, self._config.data, ia, ib, 0.10, fromto))
+            if d < best:
+                best = d
+        return best
 
     def _tcp_error(self, side: Side, target: PoseSE3, position_only: bool) -> tuple[float, float]:
         sid = self._site_id[side]
@@ -361,10 +387,15 @@ class MinkOpenArmIK:
                 self._config.update(q_full)
 
                 iters_done = 0
+                last_qp_err = ""
                 for it in range(1, max_iters + 1):
                     iters_done = it
                     pos_err, rot_err = self._tcp_error(side, target, position_only)
-                    if pos_err <= pos_tol_m and (position_only or rot_err <= rot_tol_rad):
+                    if (
+                        pos_err <= pos_tol_m
+                        and (position_only or rot_err <= rot_tol_rad)
+                        and (not avoid_collisions or self._min_collision_dist_m() >= 0.005)
+                    ):
                         return IKResult(
                             success=True,
                             q_rad=self._extract_side_q(side),
@@ -385,7 +416,8 @@ class MinkOpenArmIK:
                             limits=limits,
                             constraints=constraints,
                         )
-                    except Exception:
+                    except Exception as exc:
+                        last_qp_err = f"qp_error: {exc}"
                         break
                     step_norm = float(np.max(np.abs(vel * dt)))
                     if step_norm > 0.35:
@@ -395,7 +427,8 @@ class MinkOpenArmIK:
                         break
 
                 pos_err, rot_err = self._tcp_error(side, target, position_only)
-                ok = pos_err <= pos_tol_m and (position_only or rot_err <= rot_tol_rad)
+                col_ok = not avoid_collisions or self._min_collision_dist_m() >= 0.005
+                ok = pos_err <= pos_tol_m and (position_only or rot_err <= rot_tol_rad) and col_ok
                 cand = IKResult(
                     success=ok,
                     q_rad=self._extract_side_q(side),
@@ -404,7 +437,14 @@ class MinkOpenArmIK:
                     iterations=iters_done,
                     seed_index=seed_idx,
                     solver="mink_qp",
-                    message="converged" if ok else "max_iters_reached",
+                    message=(
+                        "converged"
+                        if ok
+                        else (
+                            last_qp_err
+                            or ("collision_violated" if not col_ok else "max_iters_reached")
+                        )
+                    ),
                 )
                 if ok:
                     return cand
@@ -480,6 +520,7 @@ class MinkOpenArmIK:
                     l_pe <= pos_tol_m
                     and r_pe <= pos_tol_m
                     and (position_only or (l_re <= rot_tol_rad and r_re <= rot_tol_rad))
+                    and (not avoid_collisions or self._min_collision_dist_m() >= 0.005)
                 ):
                     return BimanualIKResult(
                         success=True,
@@ -520,10 +561,12 @@ class MinkOpenArmIK:
 
             l_pe, l_re = self._tcp_error("left", left_target, position_only)
             r_pe, r_re = self._tcp_error("right", right_target, position_only)
+            col_ok = not avoid_collisions or self._min_collision_dist_m() >= 0.005
             ok = (
                 l_pe <= pos_tol_m
                 and r_pe <= pos_tol_m
                 and (position_only or (l_re <= rot_tol_rad and r_re <= rot_tol_rad))
+                and col_ok
             )
             return BimanualIKResult(
                 success=ok,
@@ -534,5 +577,7 @@ class MinkOpenArmIK:
                 right_pos_error_m=r_pe,
                 right_rot_error_rad=r_re,
                 iterations=iters_done,
-                message="converged" if ok else "max_iters_reached",
+                message="converged"
+                if ok
+                else ("collision_violated" if not col_ok else "max_iters_reached"),
             )
