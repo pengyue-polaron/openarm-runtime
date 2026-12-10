@@ -170,7 +170,7 @@ class L1OperatorPanelAdapter:
             cmd_line = (
                 "sudo install -d -m 0777 /run/vlai-l1 && "
                 f"{DEFAULT_OPENARM_BRINGUP} && "
-                f"exec sudo {DEFAULT_OPENARM_BIN} "
+                f"exec sudo stdbuf -oL -eL {DEFAULT_OPENARM_BIN} "
                 f"--config {DEFAULT_OPENARM_CONFIG} "
                 f"--side {side} --mode teleop "
                 f"--home-first --park-on-exit{ft_flag} "
@@ -182,6 +182,72 @@ class L1OperatorPanelAdapter:
                 "teleop",
                 f"teleop:{side}",
                 ("bash", "-euo", "pipefail", "-c", cmd_line),
+            )
+        if workflow == "control-sim":
+            return WorkflowLaunch(
+                "control-sim",
+                "3d-control:sim",
+                (
+                    sys.executable,
+                    "-u",
+                    "-m",
+                    "vlai_l1_runtime.cli",
+                    "skill-server",
+                    "--backend",
+                    "sim",
+                ),
+            )
+        if workflow == "control-real":
+            from .configuration import load_system_config
+            from .teleoperation.openarm_oss import (
+                DEFAULT_OPENARM_BIN,
+                DEFAULT_OPENARM_BRINGUP,
+                DEFAULT_OPENARM_CONFIG,
+            )
+
+            sys_cfg = load_system_config(self.collection_config.system.path)
+            ft_flag = "" if sys_cfg.ft_sensor.enabled else " --no-right-ft"
+            cmd_line = f"""
+set -euo pipefail
+sudo install -d -m 0777 /run/vlai-l1
+{DEFAULT_OPENARM_BRINGUP}
+sudo stdbuf -oL -eL {DEFAULT_OPENARM_BIN} \
+  --config {DEFAULT_OPENARM_CONFIG} \
+  --side both --mode policy-exec \
+  --home-first --park-on-exit{ft_flag} \
+  --policy-socket /run/vlai-l1/openarm-policy.sock \
+  --vl1s-socket {sys_cfg.teleoperation.state_socket_path} \
+  --control-socket /run/vlai-l1/openarm-control.sock \
+  --rt-priority {sys_cfg.teleoperation.rt_priority} &
+OPENARM_WRAP_PID=$!
+SKILL_PID=""
+cleanup() {{
+  trap - INT TERM
+  if [ -n "$SKILL_PID" ]; then kill -TERM "$SKILL_PID" 2>/dev/null || true; fi
+  sudo -n pkill -INT -f "^{DEFAULT_OPENARM_BIN}([[:space:]]|$)" 2>/dev/null || true
+  wait "$OPENARM_WRAP_PID" 2>/dev/null || true
+  if [ -n "$SKILL_PID" ]; then wait "$SKILL_PID" 2>/dev/null || true; fi
+}}
+trap cleanup INT TERM
+for _ in $(seq 1 120); do
+  if ! kill -0 "$OPENARM_WRAP_PID" 2>/dev/null; then
+    echo "[FAIL] openarm_unified_150hz exited during startup" >&2
+    exit 1
+  fi
+  if [ -S /run/vlai-l1/openarm-policy.sock ]; then
+    break
+  fi
+  sleep 0.2
+done
+{sys.executable} -u -m vlai_l1_runtime.cli skill-server --backend real &
+SKILL_PID=$!
+wait -n "$OPENARM_WRAP_PID" "$SKILL_PID" || true
+cleanup
+"""
+            return WorkflowLaunch(
+                "control-real",
+                "3d-control:real",
+                ("bash", "-c", cmd_line),
             )
         if workflow == "camera":
             if set(values) != {"action"} or values["action"] not in {"start", "stop"}:

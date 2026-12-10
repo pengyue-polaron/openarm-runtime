@@ -30,6 +30,7 @@ import os
 import select
 import socket
 import struct
+import subprocess
 import threading
 import time
 from collections import deque
@@ -895,7 +896,26 @@ def create_workspace_server(
                     else:
                         result = app.workflow.send(action)
                 elif path == "/api/stop":
-                    result = app.workflow.stop()
+                    snap = app.workflow.snapshot()
+                    wf_kind = str(snap.get("workflow", ""))
+                    if wf_kind in {"teleop", "control-real"}:
+                        # OpenArm C++ runs under sudo (root), so signal it directly via sudo -n
+                        subprocess.run(
+                            [
+                                "sudo",
+                                "-n",
+                                "pkill",
+                                "-INT",
+                                "-f",
+                                "^([^[:space:]]*/)?openarm_unified_150hz([[:space:]]|$)",
+                            ],
+                            check=False,
+                            capture_output=True,
+                        )
+                    try:
+                        result = app.workflow.stop()
+                    except PermissionError:
+                        result = app.workflow.snapshot()
                 elif path == "/api/ik/solve":
                     result = twin_mgr.solve_ik(hub, skill_proxy, payload)
                 elif path == "/api/fk/check":

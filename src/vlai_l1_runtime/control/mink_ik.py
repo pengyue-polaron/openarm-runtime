@@ -501,83 +501,98 @@ class MinkOpenArmIK:
 
         tasks = [left_task, right_task, self._posture_task, self._damping_task]
         constraints = [self._freeze_fingers]
-        limits: list[Any] = [self._config_limit, self._vel_limit]
+        limits: list[Any] = [self._config_limit]
         if avoid_collisions and self._collision_limit is not None:
             limits.append(self._collision_limit)
 
+        seeds: list[tuple[np.ndarray, np.ndarray]] = [(ql0, qr0)]
+        if (
+            float(np.linalg.norm(ql0 - DEFAULT_READY_RAD["left"])) > 0.15
+            or float(np.linalg.norm(qr0 - DEFAULT_READY_RAD["right"])) > 0.15
+        ):
+            seeds.append((DEFAULT_READY_RAD["left"].copy(), DEFAULT_READY_RAD["right"].copy()))
+
         dt = 0.45
+        best_res: BimanualIKResult | None = None
         with self._lock:
             q_nom_full = self._pack_q(DEFAULT_READY_RAD["left"], DEFAULT_READY_RAD["right"])
             self._posture_task.set_target(q_nom_full)
-            self._config.update(self._pack_q(ql0, qr0))
 
-            iters_done = 0
-            for it in range(1, max_iters + 1):
-                iters_done = it
+            for s_ql, s_qr in seeds:
+                self._config.update(self._pack_q(s_ql, s_qr))
+                iters_done = 0
+                qp_err = ""
+                for it in range(1, max_iters + 1):
+                    iters_done = it
+                    l_pe, l_re = self._tcp_error("left", left_target, position_only)
+                    r_pe, r_re = self._tcp_error("right", right_target, position_only)
+                    if (
+                        l_pe <= pos_tol_m
+                        and r_pe <= pos_tol_m
+                        and (position_only or (l_re <= rot_tol_rad and r_re <= rot_tol_rad))
+                        and (not avoid_collisions or self._min_collision_dist_m() >= 0.005)
+                    ):
+                        return BimanualIKResult(
+                            success=True,
+                            q_left_rad=self._extract_side_q("left"),
+                            q_right_rad=self._extract_side_q("right"),
+                            left_pos_error_m=l_pe,
+                            left_rot_error_rad=l_re,
+                            right_pos_error_m=r_pe,
+                            right_rot_error_rad=r_re,
+                            iterations=it,
+                            message="converged",
+                        )
+                    try:
+                        vel = mink.solve_ik(
+                            self._config,
+                            tasks,
+                            dt,
+                            solver=self.solver,
+                            damping=1e-4,
+                            limits=limits,
+                            constraints=constraints,
+                        )
+                    except Exception as exc:
+                        qp_err = f"qp_failed: {exc}"
+                        break
+                    self._config.integrate_inplace(vel, dt)
+                    if float(np.linalg.norm(vel * dt)) < 1e-6:
+                        break
+
                 l_pe, l_re = self._tcp_error("left", left_target, position_only)
                 r_pe, r_re = self._tcp_error("right", right_target, position_only)
-                if (
-                    l_pe <= pos_tol_m
+                col_ok = not avoid_collisions or self._min_collision_dist_m() >= 0.005
+                ok = (
+                    not qp_err
+                    and l_pe <= pos_tol_m
                     and r_pe <= pos_tol_m
                     and (position_only or (l_re <= rot_tol_rad and r_re <= rot_tol_rad))
-                    and (not avoid_collisions or self._min_collision_dist_m() >= 0.005)
+                    and col_ok
+                )
+                cand = BimanualIKResult(
+                    success=ok,
+                    q_left_rad=self._extract_side_q("left"),
+                    q_right_rad=self._extract_side_q("right"),
+                    left_pos_error_m=l_pe,
+                    left_rot_error_rad=l_re,
+                    right_pos_error_m=r_pe,
+                    right_rot_error_rad=r_re,
+                    iterations=iters_done,
+                    message=(
+                        "converged"
+                        if ok
+                        else (
+                            qp_err or ("collision_violated" if not col_ok else "max_iters_reached")
+                        )
+                    ),
+                )
+                if ok:
+                    return cand
+                if best_res is None or (cand.left_pos_error_m + cand.right_pos_error_m) < (
+                    best_res.left_pos_error_m + best_res.right_pos_error_m
                 ):
-                    return BimanualIKResult(
-                        success=True,
-                        q_left_rad=self._extract_side_q("left"),
-                        q_right_rad=self._extract_side_q("right"),
-                        left_pos_error_m=l_pe,
-                        left_rot_error_rad=l_re,
-                        right_pos_error_m=r_pe,
-                        right_rot_error_rad=r_re,
-                        iterations=it,
-                        message="converged",
-                    )
-                try:
-                    vel = mink.solve_ik(
-                        self._config,
-                        tasks,
-                        dt,
-                        solver=self.solver,
-                        damping=1e-4,
-                        limits=limits,
-                        constraints=constraints,
-                    )
-                except Exception as exc:
-                    return BimanualIKResult(
-                        success=False,
-                        q_left_rad=self._extract_side_q("left"),
-                        q_right_rad=self._extract_side_q("right"),
-                        left_pos_error_m=l_pe,
-                        left_rot_error_rad=l_re,
-                        right_pos_error_m=r_pe,
-                        right_rot_error_rad=r_re,
-                        iterations=it,
-                        message=f"qp_failed: {exc}",
-                    )
-                self._config.integrate_inplace(vel, dt)
-                if float(np.linalg.norm(vel * dt)) < 1e-6:
-                    break
+                    best_res = cand
 
-            l_pe, l_re = self._tcp_error("left", left_target, position_only)
-            r_pe, r_re = self._tcp_error("right", right_target, position_only)
-            col_ok = not avoid_collisions or self._min_collision_dist_m() >= 0.005
-            ok = (
-                l_pe <= pos_tol_m
-                and r_pe <= pos_tol_m
-                and (position_only or (l_re <= rot_tol_rad and r_re <= rot_tol_rad))
-                and col_ok
-            )
-            return BimanualIKResult(
-                success=ok,
-                q_left_rad=self._extract_side_q("left"),
-                q_right_rad=self._extract_side_q("right"),
-                left_pos_error_m=l_pe,
-                left_rot_error_rad=l_re,
-                right_pos_error_m=r_pe,
-                right_rot_error_rad=r_re,
-                iterations=iters_done,
-                message="converged"
-                if ok
-                else ("collision_violated" if not col_ok else "max_iters_reached"),
-            )
+        assert best_res is not None
+        return best_res

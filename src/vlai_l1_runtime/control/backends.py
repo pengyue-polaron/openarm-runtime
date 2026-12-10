@@ -645,7 +645,7 @@ class RealOap1Backend:
                 if rem > 0.0:
                     time.sleep(rem)
 
-            # Latch final commanded pose into 150 Hz background hold with dq=0
+            # Latch final commanded pose into 150 Hz background hold with dq=0 and settle 60 ms
             last = samples[-1]
             with self._lock:
                 self._hold_ql = last.q_left.copy()
@@ -653,17 +653,21 @@ class RealOap1Backend:
                 self._hold_gl = float(last.gripper_left)
                 self._hold_gr = float(last.gripper_right)
                 self._streaming_traj = False
-            with contextlib.suppress(OSError):
-                self._send_oap1_pair(
-                    last.q_left, last.gripper_left, last.q_right, last.gripper_right
-                )
+            for _ in range(9):
+                if stop_event.is_set():
+                    break
+                with contextlib.suppress(OSError):
+                    self._send_oap1_pair(
+                        last.q_left, last.gripper_left, last.q_right, last.gripper_right
+                    )
+                time.sleep(dt)
             return ExecutionResult(
                 True,
                 "OK",
                 total,
                 total,
                 time.monotonic() - t_start,
-                "150 Hz OAP1 trajectory complete (holding pose)",
+                "150 Hz OAP1 trajectory complete (settled & holding pose)",
             )
         finally:
             with self._lock:
