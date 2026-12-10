@@ -18,8 +18,8 @@
     }
   },
   "urdf_base": {
-    "leader": "/home/nvidia/vlai-l1-runtime/build/xair-assets/v10_leader.urdf",
-    "follower": "/home/nvidia/vlai-l1-runtime/build/xair-assets/v10_follower.urdf",
+    "leader": "/home/nvidia/vlai-l1-runtime/configs/openarm/openarm_v10.urdf",
+    "follower": "/home/nvidia/vlai-l1-runtime/configs/openarm/openarm_v10.urdf",
     "root_link": "xarm_body_link0"
   },
   "safety": {

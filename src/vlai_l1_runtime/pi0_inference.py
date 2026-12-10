@@ -176,9 +176,8 @@ class Pi0ObservationBuilder:
             if image.dtype != np.uint8 or image.shape != (camera_spec.height, camera_spec.width, 3):
                 raise ValueError(f"configured RGB uint8 camera shape required: {role}")
             if (
-                (self.target_force_n is not None or self.language_only)
-                and camera_spec.crop is not None
-            ):
+                self.target_force_n is not None or self.language_only
+            ) and camera_spec.crop is not None:
                 x, y, width, height = camera_spec.crop.xywh
                 image = image[y : y + height, x : x + width]
             images[key] = self._resize(image)
@@ -369,7 +368,7 @@ def unpack_message(raw):
 
 def run_predictions(config, spec, *, task, distance_cm, samples, output):
     from .camera_ipc import RawCameraBridgeClient
-    from .teleoperation.xair import XAirStateReceiver
+    from .teleoperation import TeleopStateReceiver
 
     builder = Pi0ObservationBuilder(config, spec, task=task, distance_cm=distance_cm)
     if type(samples) is not int or samples <= 0:
@@ -379,7 +378,7 @@ def run_predictions(config, spec, *, task, distance_cm, samples, output):
     with ExitStack() as stack:
         client = stack.enter_context(Pi0PredictionClient(spec))
         cameras = stack.enter_context(RawCameraBridgeClient(config))
-        states = stack.enter_context(XAirStateReceiver(config, sides=("right",)))
+        states = stack.enter_context(TeleopStateReceiver(config, sides=("right",)))
         for index in range(samples):
             images = cameras.capture(timeout_s=config.cameras.startup_timeout_s)
             times = [images[role].metadata.monotonic_ns for role in ("agent", "wrist_right")]

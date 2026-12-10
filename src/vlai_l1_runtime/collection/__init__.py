@@ -16,7 +16,6 @@ from .migration import (
     plan_leading_stillness,
     trim_leading_stillness_dataset,
 )
-from .mock import SyntheticSampleSource
 from .orchestration import EpisodeResult, record_episode
 from .schema import (
     ACTION_KEY,
@@ -46,7 +45,6 @@ __all__ = [
     "EpisodeTrimPlan",
     "LeadingStillnessMigrationPlan",
     "SampleAssembler",
-    "SyntheticSampleSource",
     "identity_from_config",
     "inspect_direct_dataset",
     "load_collection_config",

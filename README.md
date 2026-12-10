@@ -20,8 +20,8 @@ Runtime composition root for the **VLAI L1** bimanual OpenArm station: hardware 
 
 - **150 Hz Open-Source Teleoperation**: Single-process C++17 controller (`openarm_unified_150hz`) driving 4 arms (32 Damiao MIT motors over 4 SocketCAN FD buses) with calibrated KDL gravity/RNE/friction feedforward, full-stroke gripper mapping, and desk-safe homing & reverse park.
 - **Synchronized Data Collection**: Records joint states, actions, multi-view cameras, and **optional** 6-axis FT wrench / electronic scale into atomic LeRobot v3.0 datasets, with one-command v2.1 export.
-- **Web Operator Workspace**: Lightweight browser console (`just panel` on `:8766`) with live camera streams, 4-arm telemetry, episode controls, real-time joint/gripper plots, and workflow execution.
-- **VLA Policy Deployment**: Guarded right-arm task inference (`native/openarm_follower`) and 150 Hz bimanual policy execution (`OAP1` Unix socket).
+- **Web Operator Workspace**: Lightweight browser console (`just panel` on `:8766`) with live camera streams, embedded **3D Real2Sim Digital Twin** (`Overview` / `Topdown` / `Agent` / `Wrist` views + real-time desk/self clearance indicators), quick **Skill Controls** (`Go Ready` / `Go Park` / `Stop`), 4-arm telemetry, episode controls, and real-time joint/gripper plots.
+- **VLA Policy Deployment**: 150 Hz bimanual policy execution (`OAP1` Unix socket) paired with managed remote RTX 4090 inference (`just infer-*`).
 - **7-DOF IK, Motion Planning & GraspGen**: MuJoCo Lie-group SE(3) QP-IK (`mink` + `daqp`, with hard joint/velocity/desk/self-collision barriers and coupled 14-DOF bimanual IK, plus pure-NumPy fallback), desk/self/obstacle collision checker, Cartesian & RRT-Connect planner, batch GraspGen candidate ranking, and hand-eye calibration (`configs/calibration/hand_eye.json`).
 - **Sim2Real / Real2Sim Twin & Agent Skills**: 1:1 MuJoCo station twin (`configs/sim/openarm_station.xml`) speaking the exact `OAP1`/`VL1S` protocols, plus a guarded HTTP Skill Server (`:8780`) and zero-dep MCP tool bridge for LLM/VLM Agents.
 
@@ -31,20 +31,21 @@ Runtime composition root for the **VLAI L1** bimanual OpenArm station: hardware 
 
 ```text
 vlai-l1-runtime/
-├── Justfile                                    # Operator commands (up, teleop, panel, collect, policy-*, task-*)
+├── Justfile                                    # Operator commands (up, teleop, panel, collect, infer-*, policy-*, sim, skill-*)
 ├── configs/
 │   ├── system/vlai_l1.toml                     # CAN endpoints, cameras, optional FT/scale, Web & IPC ports
-│   ├── openarm/calibrated_openarm_params.json  # Calibrated KDL dynamics, gains, FT payload, J8 limits, poses
+│   ├── openarm/                                # calibrated_openarm_params.json & tracked openarm_v10.urdf
+│   ├── sim/                                    # 1:1 MuJoCo station MJCF & station_layout.json
+│   ├── calibration/hand_eye.json               # Camera-to-base hand-eye extrinsics
 │   ├── collection/                             # Collection contracts (default.toml, right_only.toml)
-│   └── tasks/ & poses/ & inference/            # Task specs, start/park poses, remote policy server configs
-├── native/openarm_follower/                    # C++17 open-source task runner (OpenArmCAN + KDL)
+│   └── tasks/ & inference/                     # Prompt catalogs and remote 4090 policy configs
 ├── src/vlai_l1_runtime/
-│   ├── teleoperation/                          # OpenArm OSS runtime, pure-SocketCAN Damiao probe, OAP1 client
-│   ├── control/                                # 7-DOF IK, collision planner, GraspGen, MuJoCo twin, Skill Server & MCP
-│   ├── collection/                             # Synchronized capture, optional FT/scale sources, LeRobot pipeline
-│   ├── web_workspace.py & web_assets/          # React Web workspace + passive VL1S telemetry hub + MJPEG proxy
-│   ├── camera_service.py & camera_ipc.py       # Persistent read-only camera bridge (:8088)
-│   └── task_runtime.py & *_inference.py        # Policy supervision & remote inference clients
+│   ├── teleoperation/                          # OpenArm OSS runtime, VL1S receiver, 150 Hz OAP1 bimanual policy client
+│   ├── control/                                # mink QP-IK, collision planner, GraspGen, MuJoCo twin, Skill Server & MCP
+│   ├── collection/                             # Synchronized capture, optional FT/scale sources, LeRobot v3.0/v2.1 pipeline
+│   ├── web_workspace.py & web_assets/          # React Web workspace + 3D Real2Sim twin + Skill proxy + VL1S hub + MJPEG proxy
+│   ├── remote_inference.py                     # Managed RTX 4090 inference lifecycle (start/stop/tunnel/VRAM cleanup)
+│   └── camera_service.py & camera_ipc.py       # Persistent read-only camera bridge (:8088)
 └── external/embodied-ops/                      # Hardware-agnostic dataset & operator panel contracts
 ```
 
@@ -90,7 +91,7 @@ All commands run from `~/vlai-l1-runtime` on Jetson Orin NX.
 
 ```bash
 # Build & offline verification (no motor power required)
-just oss-build    # Build openarm_unified_150hz & native/openarm_follower (OpenArmCAN)
+just oss-build    # Build openarm_unified_150hz (OpenArmCAN + KDL)
 just oss-check    # C++ ctest, --check-only (FT on/off), and zero-X-Air ldd audit
 just check        # Python ruff check & ruff format --check
 
@@ -128,15 +129,6 @@ just infer-run unified <cmd...>         # Auto-start 4090, run command, auto-sto
 # 150 Hz bimanual policy runner (OAP1 Unix DGRAM at /run/vlai-l1/openarm-policy.sock)
 just policy-bimanual
 just policy-bimanual-no-ft
-
-# Guarded right-arm task inference (Pi0 / Unified / Pour / Contact on work-pc)
-just task-check <task>
-just task-start <task> <session_dir>
-just task-status <session_dir>
-just task-policy <session_dir>
-just task-finish <session_dir>          # Return to start pose (hold torque)
-just task-park <session_dir>            # Move to parking pose (hold torque)
-just task-shutdown <session_dir>        # Disable motors and close session
 ```
 
 ### Sim2Real / Real2Sim Digital Twin & Agent Skills

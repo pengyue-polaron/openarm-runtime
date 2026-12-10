@@ -1,22 +1,12 @@
-"""Managed collection session that owns teleoperation, cameras, and cleanup."""
+"""Managed OpenArm OSS teleoperation and camera orchestration for episode collection."""
 
 from __future__ import annotations
 
-import os
-import re
 import select
-import subprocess
 import sys
-import threading
 import time
-from collections import deque
 from collections.abc import Callable, Iterable
-from concurrent.futures import ThreadPoolExecutor
-from contextlib import nullcontext
-from dataclasses import dataclass
-from datetime import datetime, timezone
-from pathlib import Path
-from typing import Protocol, TextIO
+from typing import Protocol
 
 from embodied_ops import (
     EpisodeCaptureReport,
@@ -35,16 +25,7 @@ from embodied_ops.operator_panel import announce_input, announce_progress
 from .. import console
 from ..camera_service import CameraServiceController
 from ..cameras import CameraSetValidator
-from ..teleoperation import (
-    XAirStateReceiver,
-    describe_xair_side,
-    remove_orphaned_xair_control_socket,
-    request_xair_adjust_position,
-    verify_xair_dependency,
-)
-from ..teleoperation.lifecycle import _read_link_is_up, validate_feedback_log_options
-from ..teleoperation.openarm_oss import ManagedOpenArmRuntime
-from .can_diagnostic import CollectionCanDiagnostic
+from ..teleoperation import ManagedOpenArmRuntime, TeleopStateReceiver
 from .configuration import CollectionConfig
 from .dataset import (
     DirectLeRobotEpisode,
@@ -57,276 +38,27 @@ from .interaction import L1_COLLECTION_INTERACTION
 from .orchestration import EpisodeResult, complete_episode
 from .schema import CameraSample, CollectionSample, SampleAssembler, normalize_task
 
-_LEVEL = re.compile(r"^(INFO|STEP|PASS|WARN|FAIL)\s+(.*)$")
-
 
 class RuntimeSession(Protocol):
+    def __init__(self, config: CollectionConfig) -> None: ...
+
     def __enter__(self) -> RuntimeSession: ...
-
-    def wait_until_ready(self, receiver: XAirStateReceiver) -> None: ...
-
-    def require_running(self) -> None: ...
-
-    def adjust_position(self, receiver: XAirStateReceiver) -> None: ...
 
     def __exit__(self, exc_type, exc, traceback) -> None: ...
 
+    def wait_until_ready(self, receiver: TeleopStateReceiver) -> None: ...
+
+    def require_running(self) -> None: ...
+
+    def adjust_position(self, receiver: TeleopStateReceiver) -> None: ...
+
 
 class CameraCaptureSource(Protocol):
-    def capture(self, *, timeout_s: float) -> dict[str, CameraSample]: ...
-
-
-@dataclass
-class _RuntimeProcess:
-    side: str
-    process: subprocess.Popen[str]
-    output: deque[str]
-    pump: threading.Thread
-    preflight_ready: threading.Event
-
-
-class ManagedXAirRuntimes:
-    """Start exactly the selected sidecars and disable only their owned CAN links."""
-
-    def __init__(
-        self,
-        config: CollectionConfig,
-        *,
-        feedback_log: Path | None = None,
-        feedback_max_frames: int | None = None,
-        feedback_retention: str = "full",
-    ) -> None:
-        self._config = config
-        self._sides = config.teleoperation_sides
-        self._runtimes: list[_RuntimeProcess] = []
-        self._sudo = () if os.geteuid() == 0 else ("sudo", "-n")
-        self._feedback_arguments: tuple[str, ...] = ()
-        if (
-            feedback_log is not None
-            or feedback_max_frames is not None
-            or feedback_retention != "full"
-        ):
-            if len(self._sides) != 1:
-                raise ValueError("passive feedback logging requires one isolated side")
-            arguments = validate_feedback_log_options(
-                config.system, self._sides[0], feedback_log, feedback_max_frames, feedback_retention
-            )
-            # Response IDs come from System config in the child, never user overrides.
-            self._feedback_arguments = arguments[:4] + arguments[6:]
-
-    @staticmethod
-    def authorize() -> None:
-        if os.geteuid() != 0:
-            try:
-                subprocess.run(
-                    ("sudo", "-n", "true"),
-                    check=True,
-                    stdout=subprocess.DEVNULL,
-                    stderr=subprocess.DEVNULL,
-                )
-            except (OSError, subprocess.CalledProcessError) as exc:
-                raise RuntimeError(
-                    "managed robot lifecycle requires working passwordless sudo"
-                ) from exc
-
-    def __enter__(self) -> ManagedXAirRuntimes:
-        if self._runtimes:
-            raise RuntimeError("managed x_air runtimes are already active")
-        system = self._config.system
-        bimanual = self._sides == ("left", "right")
-        try:
-            verify_xair_dependency(system)
-            for side in self._sides:
-                console.step(f"Starting {side} teleoperation runtime")
-                command = (
-                    *self._sudo,
-                    sys.executable,
-                    "-m",
-                    "vlai_l1_runtime.cli",
-                    "run-xair",
-                    "--config",
-                    str(system.path),
-                    "--side",
-                    side,
-                    *(("--managed-startup-gate",) if bimanual else ("--isolated-side",)),
-                    *self._feedback_arguments,
-                )
-                process = subprocess.Popen(
-                    command,
-                    stdin=subprocess.PIPE if bimanual else subprocess.DEVNULL,
-                    stdout=subprocess.PIPE,
-                    stderr=subprocess.STDOUT,
-                    text=True,
-                    bufsize=1,
-                    start_new_session=True,
-                )
-                if process.stdout is None or (bimanual and process.stdin is None):
-                    process.kill()
-                    process.wait()
-                    raise RuntimeError(
-                        f"{side} teleoperation runtime has no required process stream"
-                    )
-                output: deque[str] = deque(maxlen=40)
-                preflight_ready = threading.Event()
-                pump = threading.Thread(
-                    target=_pump_runtime_output,
-                    args=(side, process.stdout, output, preflight_ready),
-                    name=f"vlai-{side}-runtime-output",
-                    daemon=True,
-                )
-                runtime = _RuntimeProcess(side, process, output, pump, preflight_ready)
-                self._runtimes.append(runtime)
-                pump.start()
-            if bimanual:
-                _release_bimanual_startup(
-                    self._runtimes,
-                    timeout_s=system.teleoperation.startup_timeout_s,
-                )
-        except BaseException:
-            self._stop_all()
-            raise
-        return self
-
-    def wait_until_ready(self, receiver: XAirStateReceiver) -> None:
-        timeout_s = self._config.system.teleoperation.startup_timeout_s
-        deadline = time.monotonic() + timeout_s
-        status = console.LiveStatusLine()
-        try:
-            while True:
-                self._raise_if_runtime_exited()
-                remaining = deadline - time.monotonic()
-                if remaining <= 0:
-                    raise TimeoutError(
-                        f"selected teleoperation did not become ready within {timeout_s:.1f}s"
-                    )
-                status.update(
-                    f"Waiting for selected robot state · {timeout_s - remaining:4.1f}s",
-                )
-                sample = receiver.receive(timeout_s=min(0.25, remaining))
-                if sample is not None:
-                    status.close()
-                    sides = ", ".join(self._sides)
-                    console.success(f"Teleoperation runtime state is fresh · sides={sides}")
-                    return
-        finally:
-            status.close()
-
-    def adjust_position(self, receiver: XAirStateReceiver) -> None:
-        """Run SDK alignment on the selected sides and require fresh state."""
-
-        if tuple(runtime.side for runtime in self._runtimes) != self._sides:
-            raise RuntimeError("all selected x_air runtimes must be active before AdjustPosition")
-        self._raise_if_runtime_exited()
-        console.step(
-            "Resetting selected teleoperation sides with x_air AdjustPosition · "
-            + ",".join(self._sides)
-        )
-        system = self._config.system
-        with ThreadPoolExecutor(
-            max_workers=len(self._sides),
-            thread_name_prefix="vlai-adjust-position",
-        ) as pool:
-            requests = {
-                side: pool.submit(request_xair_adjust_position, system, side)
-                for side in self._sides
-            }
-            for side in self._sides:
-                try:
-                    requests[side].result()
-                except BaseException as exc:
-                    raise RuntimeError(f"{side} AdjustPosition failed: {exc}") from exc
-        self._raise_if_runtime_exited()
-        receiver.reset_pairing()
-        timeout_s = system.teleoperation.startup_timeout_s
-        deadline = time.monotonic() + timeout_s
-        while True:
-            self._raise_if_runtime_exited()
-            remaining = deadline - time.monotonic()
-            if remaining <= 0:
-                raise TimeoutError(
-                    "fresh selected robot state did not resume after AdjustPosition "
-                    f"within {timeout_s:.1f}s"
-                )
-            if receiver.receive(timeout_s=min(0.25, remaining)) is not None:
-                console.success("AdjustPosition complete; fresh selected state resumed")
-                return
-
-    def require_running(self) -> None:
-        self._raise_if_runtime_exited()
-
-    def __exit__(self, exc_type, exc, traceback) -> None:
-        self._stop_all()
-
-    def _raise_if_runtime_exited(self) -> None:
-        for runtime in self._runtimes:
-            status = runtime.process.poll()
-            if status is not None:
-                detail = runtime.output[-1] if runtime.output else "no runtime output"
-                raise RuntimeError(
-                    f"{runtime.side} teleoperation exited unexpectedly "
-                    f"with status {status}: {detail}"
-                )
-
-    def _stop_all(self) -> None:
-        if not self._runtimes:
-            return
-        console.step("Stopping teleoperation runtimes")
-        system = self._config.system
-        timeout_s = system.teleoperation.shutdown_timeout_s
-        cleanup_failures = []
-        for runtime in self._runtimes:
-            if runtime.process.stdin is not None and not runtime.process.stdin.closed:
-                runtime.process.stdin.close()
-            _signal_runtime(self._sudo, runtime.process.pid, signal_name="INT")
-        deadline = time.monotonic() + timeout_s
-        for runtime in self._runtimes:
-            remaining = max(0.0, deadline - time.monotonic())
-            try:
-                runtime.process.wait(timeout=remaining)
-            except subprocess.TimeoutExpired:
-                console.warning(f"{runtime.side} runtime exceeded graceful shutdown timeout")
-                cleanup_failures.append(f"{runtime.side}: graceful shutdown timed out")
-                _signal_runtime(self._sudo, runtime.process.pid, signal_name="KILL")
-                try:
-                    runtime.process.wait(timeout=2)
-                except subprocess.TimeoutExpired:
-                    runtime.process.kill()
-                    runtime.process.wait()
-        for runtime in self._runtimes:
-            if runtime.pump.ident is not None:
-                runtime.pump.join(timeout=1)
-            if runtime.process.returncode != 0:
-                cleanup_failures.append(
-                    f"{runtime.side}: lifecycle exited with status {runtime.process.returncode}; "
-                    + " | ".join(runtime.output)
-                )
-            # The lifecycle owns motor disable and link teardown. The parent
-            # verifies completion without opening a second motor handle.
-            side = runtime.side
-            launch = describe_xair_side(system, side)
-            for role in ("leader_can", "follower_can"):
-                interface = str(launch[role])
-                try:
-                    if _read_link_is_up(interface):
-                        cleanup_failures.append(f"{side}: {interface} remains UP after shutdown")
-                except (OSError, RuntimeError, subprocess.SubprocessError) as exc:
-                    cleanup_failures.append(f"{side}: cannot verify {interface} DOWN: {exc}")
-            try:
-                remove_orphaned_xair_control_socket(system, side)
-            except (OSError, RuntimeError) as exc:
-                cleanup_failures.append(f"{side}: {exc}")
-        self._runtimes.clear()
-        if cleanup_failures:
-            raise RuntimeError(
-                "teleoperation shutdown could not be verified: " + "; ".join(cleanup_failures)
-            )
-        console.success("Teleoperation stopped; selected CAN links are disabled and down")
+    def latest(self) -> dict[str, CameraSample]: ...
 
 
 def default_runtime_factory() -> type[RuntimeSession]:
-    """Use OpenArm OSS unified 150 Hz runtime by default (override via VLAI_TELEOP_BACKEND=xair)."""
-    if os.environ.get("VLAI_TELEOP_BACKEND", "openarm_oss").strip().lower() == "xair":
-        return ManagedXAirRuntimes
+    """Return the unified OpenArm OSS 150 Hz runtime."""
     return ManagedOpenArmRuntime
 
 
@@ -373,9 +105,7 @@ def collect_managed_session(
     console.step("Authorizing realtime lifecycle")
     if hasattr(runtime_factory, "authorize"):
         runtime_factory.authorize()
-    else:
-        ManagedXAirRuntimes.authorize()
-    receiver = XAirStateReceiver(config.system, sides=config.teleoperation_sides)
+    receiver = TeleopStateReceiver(config.system, sides=config.teleoperation_sides)
     from .live import LiveCollectionSource
 
     source = LiveCollectionSource(
@@ -384,20 +114,8 @@ def collect_managed_session(
     )
     results: list[EpisodeResult] = []
 
-    diagnostic = nullcontext()
-    if runtime_factory is ManagedXAirRuntimes and config.teleoperation_sides == ("right",):
-        interface = str(describe_xair_side(config.system, "right")["follower_can"])
-        run_id = (
-            datetime.now(timezone.utc).strftime("%Y%m%dT%H%M%S")
-            + f"-{time.time_ns() % 1_000_000_000:09d}"
-        )
-        diagnostic = CollectionCanDiagnostic(
-            config.system,
-            interface,
-            config.repo_root / "data" / "collection-diagnostics" / experiment / run_id,
-        )
     console.step("Preflighting state socket and recorded cameras")
-    with source, diagnostic:
+    with source:
         _preflight_cameras(source.camera_source, config)
         console.success("Recorded cameras are fresh, synchronized, and ready")
         with runtime_factory(config) as runtimes:
@@ -536,11 +254,8 @@ def reset_managed_teleoperation(config: CollectionConfig) -> None:
     """Run startup alignment for the selected sides, then shut them down."""
 
     factory = default_runtime_factory()
-    if factory is ManagedXAirRuntimes and config.system.teleoperation.blockers:
-        blockers = ", ".join(config.system.teleoperation.blockers)
-        raise RuntimeError(f"teleoperation reset is unavailable: {blockers}")
     factory.authorize()
-    receiver = XAirStateReceiver(config.system, sides=config.teleoperation_sides)
+    receiver = TeleopStateReceiver(config.system, sides=config.teleoperation_sides)
     with receiver, factory(config) as runtimes:
         runtimes.wait_until_ready(receiver)
     console.success("Standalone teleoperation reset complete; startup alignment succeeded")
@@ -664,91 +379,3 @@ def _preflight_cameras(cameras: CameraCaptureSource, config: CollectionConfig) -
             {role: sample.metadata for role, sample in samples.items()},
             now_ns=time.monotonic_ns(),
         )
-
-
-def _release_bimanual_startup(
-    runtimes: list[_RuntimeProcess],
-    *,
-    timeout_s: float,
-) -> None:
-    if tuple(runtime.side for runtime in runtimes) != ("left", "right"):
-        raise RuntimeError("bimanual startup requires exactly left and right runtimes")
-    deadline = time.monotonic() + timeout_s
-    status = console.LiveStatusLine()
-    try:
-        while not all(runtime.preflight_ready.is_set() for runtime in runtimes):
-            for runtime in runtimes:
-                returncode = runtime.process.poll()
-                if returncode is not None:
-                    detail = runtime.output[-1] if runtime.output else "no runtime output"
-                    raise RuntimeError(
-                        f"{runtime.side} teleoperation exited during motion-free preflight "
-                        f"with status {returncode}: {detail}"
-                    )
-            remaining = deadline - time.monotonic()
-            if remaining <= 0:
-                waiting = ", ".join(
-                    runtime.side for runtime in runtimes if not runtime.preflight_ready.is_set()
-                )
-                raise TimeoutError(
-                    f"motion-free bimanual preflight did not complete within {timeout_s:.1f}s; "
-                    f"waiting for {waiting}"
-                )
-            status.update(
-                f"Waiting for both motion-free arm preflights · {timeout_s - remaining:4.1f}s"
-            )
-            time.sleep(min(0.05, remaining))
-
-        for runtime in runtimes:
-            if runtime.process.poll() is not None:
-                raise RuntimeError(
-                    f"{runtime.side} teleoperation exited before bimanual startup release"
-                )
-            if runtime.process.stdin is None or runtime.process.stdin.closed:
-                raise RuntimeError(f"{runtime.side} teleoperation startup gate is unavailable")
-        for runtime in runtimes:
-            try:
-                runtime.process.stdin.write("START\n")
-                runtime.process.stdin.flush()
-            except (BrokenPipeError, OSError) as exc:
-                raise RuntimeError(
-                    f"cannot release {runtime.side} teleoperation startup gate"
-                ) from exc
-        for runtime in runtimes:
-            runtime.process.stdin.close()
-    finally:
-        status.close()
-    console.success("Both motion-free arm preflights passed; releasing bimanual startup")
-
-
-def _pump_runtime_output(
-    side: str,
-    stream: TextIO,
-    output: deque[str],
-    preflight_ready: threading.Event | None = None,
-) -> None:
-    for raw in stream:
-        line = raw.strip()
-        if not line:
-            continue
-        output.append(line)
-        if preflight_ready is not None and line == f"PASS x_air {side} motion-free preflight ready":
-            preflight_ready.set()
-        match = _LEVEL.fullmatch(line)
-        if match is not None:
-            console.emit(match.group(1), f"{side.upper():>5} · {match.group(2)}")
-
-
-def _signal_runtime(sudo: tuple[str, ...], process_group: int, *, signal_name: str) -> None:
-    subprocess.run(
-        (
-            *sudo,
-            "kill",
-            f"-{signal_name}",
-            "--",
-            f"-{process_group}",
-        ),
-        check=False,
-        stdout=subprocess.DEVNULL,
-        stderr=subprocess.DEVNULL,
-    )

@@ -11,7 +11,6 @@ from .contracts import (
     SampleMetadata,
     robot_description,
 )
-from .session import CommandSession, SessionError, SessionMode
 
 __all__ = [
     "FEATURE_NAMES",
@@ -19,14 +18,11 @@ __all__ = [
     "CameraFrameMetadata",
     "CameraSetValidator",
     "CommandEnvelope",
-    "CommandSession",
     "ConfigError",
     "ContractError",
     "NamedJointVector",
     "RobotDescription",
     "SampleMetadata",
-    "SessionError",
-    "SessionMode",
     "SystemConfig",
     "load_system_config",
     "robot_description",

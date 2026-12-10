@@ -1,8 +1,0 @@
-{
-  "reversal_excursion_deg": 0.1,
-  "maximum_hold_span_deg": 0.1,
-  "maximum_other_joint_delta_deg": 0.1,
-  "position_support_margin_deg": 0.05,
-  "minimum_hold_samples": 100,
-  "maximum_feature_condition": 100
-}
