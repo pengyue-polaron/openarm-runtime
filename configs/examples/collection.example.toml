@@ -1,0 +1,28 @@
+# Example OpenArm Runtime collection configuration (schema v7).
+schema_version = 7
+system_config = "../system/vlai_l1.toml"
+dataset_root = "../../data/datasets"
+derivative_root = "../../data/derivatives"
+repo_id_prefix = "<YOUR_HF_ORG>/openarm"
+teleoperation_sides = ["left", "right"]
+record_camera_roles = ["wrist_left", "wrist_right", "agent"]
+fps = 30
+minimum_capture_fps = 27.0
+image_writer_threads = 12
+max_sample_age_s = 0.25
+max_state_action_skew_s = 0.05
+max_robot_camera_skew_s = 0.05
+max_ft_skew_s = 0.05
+max_scale_age_s = 0.6
+max_scale_skew_s = 0.5
+auto_reset_before_collection = true
+auto_reset_after_save = true
+auto_reset_after_discard = true
+
+[leading_stillness]
+enabled = true
+# Joint targets are in degrees: 7 arm joints + gripper, repeated per side.
+action_thresholds = [0.5, 0.5, 0.5, 0.5, 0.5, 0.5, 0.5, 1.0, 0.5, 0.5, 0.5, 0.5, 0.5, 0.5, 0.5, 1.0]
+reference_frames = 3
+motion_frames = 3
+preroll_frames = 6

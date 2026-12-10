@@ -1,0 +1,129 @@
+# Example OpenArm Runtime system configuration (schema v5).
+# Copy and replace placeholder USB port IDs, camera serials, and serial device paths.
+schema_version = 5
+robot_id = "openarm_station"
+topology_id = "openarm_oss_bimanual"
+position_unit = "degree"
+
+[can]
+fd = true
+nominal_bitrate = 1000000
+data_bitrate = 5000000
+restart_ms = 100
+tx_queue_length = 1000
+
+[[can.endpoints]]
+id = "leader_right"
+interface = "can0"
+parentdev = "<USB_PARENT_DEV_CAN0>"
+side = "right"
+role = "leader"
+
+[[can.endpoints]]
+id = "leader_left"
+interface = "can1"
+parentdev = "<USB_PARENT_DEV_CAN1>"
+side = "left"
+role = "leader"
+
+[[can.endpoints]]
+id = "follower_right"
+interface = "can2"
+parentdev = "<USB_PARENT_DEV_CAN2>"
+side = "right"
+role = "follower"
+
+[[can.endpoints]]
+id = "follower_left"
+interface = "can3"
+parentdev = "<USB_PARENT_DEV_CAN3>"
+side = "left"
+role = "follower"
+
+[cameras]
+max_age_s = 0.5
+max_pair_skew_s = 0.05
+startup_timeout_s = 2.0
+
+[cameras.wrist_left]
+required_for_collection = false
+enabled = false
+exposure_mode = "device"
+width = 640
+height = 480
+fps = 30
+driver = "v4l2"
+video_index = 2
+crop_enabled = false
+
+[cameras.wrist_right]
+required_for_collection = true
+enabled = true
+device_id = "<WRIST_RIGHT_CAMERA_SERIAL>"
+exposure_mode = "device"
+width = 640
+height = 480
+fps = 30
+driver = "v4l2"
+video_index = 4
+crop_enabled = false
+
+[cameras.agent]
+required_for_collection = true
+enabled = true
+exposure_mode = "manual"
+exposure_absolute = 200
+device_id = "<AGENT_CAMERA_SERIAL>"
+width = 640
+height = 480
+fps = 30
+driver = "v4l2"
+video_index = 0
+crop_enabled = true
+crop_x = 80
+crop_y = 0
+crop_width = 480
+crop_height = 480
+
+# Set enabled = false if no wrist F/T sensor is installed (also disables 340 g payload comp).
+[ft_sensor]
+enabled = true
+port = "/dev/serial/by-id/<HKV_USB_RS485_SERIAL_ID>"
+baudrate = 1000000
+data_bits = 8
+parity = "none"
+stop_bits = 1
+startup_timeout_s = 2.0
+
+[scale]
+enabled = false
+port = "/dev/serial/by-id/<SCALE_SERIAL_ID>"
+baudrate = 9600
+data_bits = 8
+parity = "none"
+stop_bits = 1
+startup_timeout_s = 3.0
+
+[teleoperation]
+provider = "openarm_oss"
+state_protocol_version = 1
+state_socket_path = "/run/vlai-l1/teleop-state.sock"
+max_side_skew_s = 0.05
+rt_priority = 20
+startup_timeout_s = 45.0
+shutdown_timeout_s = 8.0
+commissioned = true
+
+[operator_panel]
+bind = "0.0.0.0"
+port = 8766
+
+[camera_preview]
+bind = "0.0.0.0"
+port = 8088
+fps = 10
+jpeg_quality = 80
+max_age_s = 0.5
+bridge_socket_path = "/run/vlai-l1/camera-bridge.sock"
+startup_timeout_s = 5.0
+shutdown_timeout_s = 5.0

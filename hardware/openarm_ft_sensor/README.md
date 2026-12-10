@@ -1,8 +1,8 @@
 # OpenArm v1.0 Wrist Force/Torque Sensor Mounting
 
-The right follower arm of the **VLAI L1** OpenArm v1.0 station mounts a six-axis **Hangkai HKVL-75B** force/torque (F/T) sensor inline between the silver `link7` U-fork wrist bracket and the DM4310 parallel-link gripper actuator using two custom CNC aluminum adapters. The **Intel RealSense D405** wrist camera clamps around the DM4310 housing distal to the sensor. [OpenArm CAD & BOM](https://github.com/enactic/openarm_hardware) · [OpenArm URDF & xacro](https://github.com/enactic/openarm_description)
+The right follower arm in **OpenArm Runtime** (OpenArm v1.0 / v1.1) mounts a six-axis **Hangkai HKVL-75B** force/torque (F/T) sensor inline between the silver `link7` U-fork wrist bracket and the DM4310 parallel-link gripper actuator using two custom CNC aluminum adapters. The **Intel RealSense D405** wrist camera clamps around the DM4310 housing distal to the sensor. [OpenArm CAD & BOM](https://github.com/enactic/openarm_hardware) · [OpenArm URDF & xacro](https://github.com/enactic/openarm_description)
 
-![VLAI L1 OpenArm wrist showing the robot wrist, inline Hangkai HKVL-75B F/T sensor, RealSense D405 wrist camera, and parallel-link gripper](../../docs/assets/openarm_oss/openarm_ft_sensor_installation.webp)
+![OpenArm Runtime wrist showing the robot wrist, inline Hangkai HKVL-75B F/T sensor, RealSense D405 wrist camera, and parallel-link gripper](../../docs/assets/openarm_oss/openarm_ft_sensor_installation.webp)
 
 The inline stack from arm to tool is `link7` U-fork → **6 mm proximal adapter** → **Hangkai HKVL-75B (31.5 mm)** → **14 mm distal adapter** → **DM4310 gripper actuator + D405 wrist camera**. In the stock OpenArm v1.0 assembly, four M3 screws on a Ø38 mm pitch circle connect the `link7` wrist bracket directly to the rear of the DM4310 actuator. [OpenArm wrist bracket mesh](https://github.com/enactic/openarm_description/blob/1717c4fa8948cb8156fb1eea48307f5634a269e2/assets/end_effector/parallel_link/meshes/visual/link7.stl)
 
@@ -22,7 +22,7 @@ Manufactured by **Suzhou Hangkai Microelectronics (苏州航凯微电子)**. The
 | Accuracy / repeatability | 0.5% FS / 0.1% FS |
 | Sampling rate | 150–1,000 Hz (factory configurable) |
 | Supply voltage | 24 VDC in the public listing (unit notes list 12–36 VDC; verify against the actual unit label) |
-| Interface | RS-485 or CAN-FD (VLAI L1 uses USB–RS-485 at `1,000,000` baud, 8N1) |
+| Interface | RS-485 or CAN-FD (OpenArm Runtime uses USB–RS-485 at `1,000,000` baud, 8N1) |
 | Tool-face mounting | 4 × M6 on Ø50 mm PCD (ISO 9409-1-50-4-M6, 8 mm thread depth in public drawing) |
 
 ---
@@ -61,8 +61,8 @@ Both binary STL exports are in millimetres and verified watertight. CNC-machined
 
 ## Runtime Configuration, Serial & Calibration
 
-- **Enable / disable in runtime**: Configured under `[ft_sensor]` in [`configs/system/vlai_l1.toml`](../../configs/system/vlai_l1.toml) (`/dev/serial/by-id/usb-hkvtech.cn_HKV_USB-RS485_CANFD_*-if00`, `1,000,000` baud, 8N1). Setting `[ft_sensor].enabled = false` automatically turns off both FT recording and right-arm 340 g KDL payload compensation across `just teleop`, `just policy-bimanual`, and `just collect`.
+- **Enable / disable in runtime**: Configured under `[ft_sensor]` in [`configs/system/vlai_l1.toml`](../../configs/system/vlai_l1.toml) (see [`configs/examples/station.example.toml`](../../configs/examples/station.example.toml) for a clean template). Setting `[ft_sensor].enabled = false` automatically turns off both FT recording and right-arm 340 g KDL payload compensation across `just teleop`, `just policy-bimanual`, and `just collect`.
 - **Serial protocol & standalone capture**: See [`docs/HKVL_SERIAL.md`](../../docs/HKVL_SERIAL.md) for the 28-byte binary frame format (`53 54` + 6×float32 + CRC16/MODBUS) and standalone CLI test command.
 - **Kinematics & gravity compensation**:
   - The inline stack adds **+51.5 mm** (6.0 + 31.5 + 14.0 mm) along `link7` local Z relative to the stock OpenArm v1.0 URDF `link7 -> hand` offset (+100.1 mm → nominal +151.6 mm). Update TCP / D405 hand-eye calibration (`configs/calibration/hand_eye.json`) after mounting or removing the sensor.
-  - Right-follower arm KDL gravity compensation uses the calibrated `ft_sensor_assembly` payload (**0.3404 kg**, `com_in_hand_m = [0.0094, -0.0140, 0.0703]`) in [`configs/openarm/calibrated_openarm_params.json`](../../configs/openarm/calibrated_openarm_params.json).
+  - Right-follower arm KDL gravity compensation uses the calibrated `ft_sensor_assembly` payload (**0.3404 kg**, `com_in_hand_m = [0.0094, -0.0140, 0.0703]`) in [`configs/openarm/calibrated_openarm_params.json`](../../configs/openarm/calibrated_openarm_params.json). Full dynamics and gain tuning details are in [`docs/DYNAMICS_AND_CALIBRATION.md`](../../docs/DYNAMICS_AND_CALIBRATION.md).
