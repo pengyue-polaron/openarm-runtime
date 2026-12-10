@@ -195,6 +195,7 @@ class FTSensorConfig:
     parity: str
     stop_bits: int
     startup_timeout_s: float
+    enabled: bool = True
 
 
 @dataclass(frozen=True)
@@ -205,6 +206,7 @@ class ScaleConfig:
     parity: str
     stop_bits: int
     startup_timeout_s: float
+    enabled: bool = True
 
 
 @dataclass(frozen=True)
@@ -489,11 +491,13 @@ def _parse_cameras(value: Any) -> CamerasConfig:
 
 def _parse_ft_sensor(value: Any) -> FTSensorConfig:
     raw = _mapping(value, "ft_sensor")
-    _exact_keys(
+    _allowed_keys(
         raw,
         {"port", "baudrate", "data_bits", "parity", "stop_bits", "startup_timeout_s"},
+        {"enabled"},
         "ft_sensor",
     )
+    enabled = _boolean(raw["enabled"], "ft_sensor.enabled") if "enabled" in raw else True
     port = Path(_text(raw["port"], "ft_sensor.port"))
     if port.parent != Path("/dev/serial/by-id") or port.name in ("", ".", ".."):
         raise ConfigError("ft_sensor.port must be a stable /dev/serial/by-id path")
@@ -504,16 +508,18 @@ def _parse_ft_sensor(value: Any) -> FTSensorConfig:
     if (data_bits, parity, stop_bits) != (8, "none", 1):
         raise ConfigError("ft_sensor currently supports only 8N1")
     timeout = _positive_number(raw["startup_timeout_s"], "ft_sensor.startup_timeout_s")
-    return FTSensorConfig(port, baudrate, data_bits, parity, stop_bits, timeout)
+    return FTSensorConfig(port, baudrate, data_bits, parity, stop_bits, timeout, enabled=enabled)
 
 
 def _parse_scale(value: Any) -> ScaleConfig:
     raw = _mapping(value, "scale")
-    _exact_keys(
+    _allowed_keys(
         raw,
         {"port", "baudrate", "data_bits", "parity", "stop_bits", "startup_timeout_s"},
+        {"enabled"},
         "scale",
     )
+    enabled = _boolean(raw["enabled"], "scale.enabled") if "enabled" in raw else True
     port = Path(_text(raw["port"], "scale.port"))
     if port.parent != Path("/dev") or not port.name.startswith("vlai-"):
         raise ConfigError("scale.port must be a tracked /dev/vlai-* udev path")
@@ -524,7 +530,7 @@ def _parse_scale(value: Any) -> ScaleConfig:
     if (data_bits, parity, stop_bits) != (8, "none", 1):
         raise ConfigError("scale currently supports only 8N1")
     timeout = _positive_number(raw["startup_timeout_s"], "scale.startup_timeout_s")
-    return ScaleConfig(port, baudrate, data_bits, parity, stop_bits, timeout)
+    return ScaleConfig(port, baudrate, data_bits, parity, stop_bits, timeout, enabled=enabled)
 
 
 def _parse_teleoperation(value: Any) -> TeleoperationConfig:

@@ -61,26 +61,33 @@ def inspect_hardware(config: CollectionConfig) -> tuple[HardwareCheck, ...]:
             )
         )
 
-    for service in ("xarm-teleop-left.service", "xarm-teleop-right.service"):
-        try:
-            result = subprocess.run(
-                ("systemctl", "is-active", service),
-                check=False,
-                capture_output=True,
-                text=True,
-                timeout=2,
-            )
-            state = result.stdout.strip() or "unknown"
-        except (OSError, subprocess.SubprocessError) as exc:
-            checks.append(HardwareCheck(service, "WARN", f"cannot inspect service: {exc}"))
-            continue
+    if config.system.ft_sensor.enabled:
+        ft_present = config.system.ft_sensor.port.exists()
         checks.append(
             HardwareCheck(
-                service,
-                "PASS" if state == "inactive" else "WARN",
-                state,
+                "ft_sensor",
+                "PASS" if ft_present else "WARN",
+                str(config.system.ft_sensor.port)
+                if ft_present
+                else f"enabled in config but missing: {config.system.ft_sensor.port}",
             )
         )
+    else:
+        checks.append(HardwareCheck("ft_sensor", "PASS", "disabled in vlai_l1.toml"))
+
+    if config.system.scale.enabled:
+        scale_present = config.system.scale.port.exists()
+        checks.append(
+            HardwareCheck(
+                "scale",
+                "PASS" if scale_present else "WARN",
+                str(config.system.scale.port)
+                if scale_present
+                else f"enabled in config but missing: {config.system.scale.port}",
+            )
+        )
+    else:
+        checks.append(HardwareCheck("scale", "PASS", "disabled in vlai_l1.toml"))
     return tuple(checks)
 
 

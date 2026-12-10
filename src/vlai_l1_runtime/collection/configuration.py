@@ -145,14 +145,10 @@ def load_collection_config(path: Path) -> CollectionConfig:
     extra = sorted(set(root) - (keys | optional_keys))
     if missing or extra:
         _exact_keys(root, keys, "collection")
-    record_ft = _boolean(root["record_ft"], "record_ft") if "record_ft" in root else True
-    record_scale = (
+    profile_record_ft = _boolean(root["record_ft"], "record_ft") if "record_ft" in root else True
+    profile_record_scale = (
         _boolean(root["record_scale"], "record_scale") if "record_scale" in root else True
     )
-    if os.environ.get("VLAI_COLLECT_NO_FT", "0") == "1":
-        record_ft = False
-    if os.environ.get("VLAI_COLLECT_NO_SCALE", "0") == "1":
-        record_scale = False
     schema_version = _integer(root["schema_version"], "schema_version", minimum=1)
     if schema_version != 7:
         raise ConfigError(f"unsupported collection schema_version: {schema_version}")
@@ -298,8 +294,8 @@ def load_collection_config(path: Path) -> CollectionConfig:
         system_config_sha256=hashlib.sha256(
             _read_local_regular_file(system_path, label="system config")
         ).hexdigest(),
-        record_ft=record_ft,
-        record_scale=record_scale,
+        record_ft=system.ft_sensor.enabled and profile_record_ft,
+        record_scale=system.scale.enabled and profile_record_scale,
     )
 
 

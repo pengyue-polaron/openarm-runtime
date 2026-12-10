@@ -102,7 +102,7 @@ class ManagedOpenArmRuntime:
         self._home_first = home_first
         self._park_on_exit = park_on_exit
         if no_right_ft is None:
-            no_right_ft = os.environ.get("VLAI_OPENARM_NO_RIGHT_FT", "0") == "1"
+            no_right_ft = not config.system.ft_sensor.enabled
         self._no_right_ft = no_right_ft
         self._sudo = () if os.geteuid() == 0 else ("sudo", "-n")
         self._process: subprocess.Popen[str] | None = None

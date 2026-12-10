@@ -102,20 +102,18 @@ just panel        # Open Web Workspace at http://<jetson-ip>:8766
 just stop         # Graceful reverse park + verified 8/8 DISABLED (run twice to disable immediately)
 ```
 
-Shortcuts: `just probe`, `just teleop-left`, `just teleop-right`, `just teleop-no-ft`.
+Shortcuts: `just probe`, `just teleop-left`, `just teleop-right`.
 
-### Data Collection (FT Sensor & Scale Optional)
+### Data Collection (Optional FT Sensor & Scale)
 
 ```bash
-just collect <exp> "<prompt>"           # Bimanual (cameras + FT + scale)
-just collect-no-ft <exp> "<prompt>"     # Bimanual without FT/scale (also disables right FT payload comp)
-just collect-right <exp> "<prompt>"     # Right-only (cameras + FT + scale)
-just collect-right-no-ft <exp> "<prompt>"
+just collect <exp> "<prompt>"           # Bimanual collection
+just collect-right <exp> "<prompt>"     # Right-arm collection
 just dataset-doctor <exp>               # Validate canonical LeRobot v3.0 dataset
 just export-v21 <exp>                   # Export LeRobot v2.1 derivative
 ```
 
-Sensors can also be toggled per profile (`record_ft = false` / `record_scale = false` in `configs/collection/*.toml`) or via `VLAI_COLLECT_NO_FT=1` / `VLAI_COLLECT_NO_SCALE=1`.
+FT sensor and scale are configured in `configs/system/vlai_l1.toml` (`[ft_sensor].enabled` and `[scale].enabled`). Setting `[ft_sensor].enabled = false` automatically disables both FT recording and right-arm 340 g payload compensation across `just teleop`, `just policy-bimanual`, and `just collect`.
 
 ### Policy Execution
 
@@ -128,7 +126,6 @@ just infer-run unified <cmd...>         # Auto-start 4090, run command, auto-sto
 
 # 150 Hz bimanual policy runner (OAP1 Unix DGRAM at /run/vlai-l1/openarm-policy.sock)
 just policy-bimanual
-just policy-bimanual-no-ft
 ```
 
 ### Sim2Real / Real2Sim Digital Twin & Agent Skills

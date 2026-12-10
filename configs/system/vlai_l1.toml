@@ -84,6 +84,7 @@ crop_width = 480
 crop_height = 480
 
 [ft_sensor]
+enabled = true
 port = "/dev/serial/by-id/usb-hkvtech.cn_HKV_USB-RS485_CANFD_20260717-if00"
 baudrate = 1000000
 data_bits = 8
@@ -92,6 +93,7 @@ stop_bits = 1
 startup_timeout_s = 2.0
 
 [scale]
+enabled = true
 port = "/dev/vlai-scale"
 baudrate = 9600
 data_bits = 8

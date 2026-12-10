@@ -528,6 +528,7 @@ def _build_state_payload(
     camera_health_fn: Any,
     twin_mgr: _DigitalTwinManager,
     skill_proxy: _SkillServerProxy,
+    ft_enabled: bool = True,
 ) -> dict[str, Any]:
     teleop = hub.snapshot()
     workflow = app.workflow.snapshot()
@@ -551,7 +552,6 @@ def _build_state_payload(
             "error": info.get("error"),
         }
 
-    no_ft = os.environ.get("VLAI_OPENARM_NO_RIGHT_FT", "0") == "1"
     desk_mm = twin_state.get("min_desk_clearance_mm")
     self_mm = twin_state.get("min_self_clearance_mm")
     diagnostics = [
@@ -565,7 +565,9 @@ def _build_state_payload(
             ),
             "values": {
                 "teleop_backend": "OpenArm OSS 150 Hz",
-                "right_ft_comp": "OFF (--no-right-ft)" if no_ft else "ON (340 g payload)",
+                "right_ft_comp": (
+                    "ON (340 g payload)" if ft_enabled else "OFF (ft_sensor.enabled = false)"
+                ),
                 "vl1s_web_socket": teleop["socket_path"],
                 "left_rate": f"{teleop['sides']['left']['rate_hz']} Hz"
                 if teleop["sides"]["left"]["online"]
@@ -645,6 +647,10 @@ def create_workspace_server(
     twin_mgr = _DigitalTwinManager()
     skill_proxy = _SkillServerProxy(skill_server_url)
     hub.add_cleanup(twin_mgr.close)
+    ft_enabled = True
+    col_cfg = getattr(adapter, "collection_config", None)
+    if col_cfg is not None and hasattr(col_cfg, "system"):
+        ft_enabled = bool(col_cfg.system.ft_sensor.enabled)
     resolved_assets = asset_root.resolve()
     catalog = app.catalog()
     camera_ports = {
@@ -701,6 +707,7 @@ def create_workspace_server(
                         camera_health_fn=_safe_camera_health,
                         twin_mgr=twin_mgr,
                         skill_proxy=skill_proxy,
+                        ft_enabled=ft_enabled,
                     ),
                 )
                 return

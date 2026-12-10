@@ -30,11 +30,16 @@ probe:
     sudo {{ openarm_bin }} --config {{ openarm_config }} --side both --mode teleop --probe-only
 
 # Start 150 Hz bimanual teleop (desk-safe homing + graceful 4-stage park + 100 Hz VL1S).
+# Right-arm FT payload compensation automatically follows `[ft_sensor].enabled` in vlai_l1.toml.
 teleop side="both" *args:
+    #!/usr/bin/env bash
+    set -euo pipefail
+    ft_flag="$({{ vpy }} -c 'from pathlib import Path; from vlai_l1_runtime.configuration import load_system_config; print("" if load_system_config(Path("{{ system_config }}")).ft_sensor.enabled else "--no-right-ft")')"
     sudo install -d -m 0777 /run/vlai-l1
     {{ openarm_bringup }}
+    # shellcheck disable=SC2086
     sudo {{ openarm_bin }} --config {{ openarm_config }} --side "{{ side }}" --mode teleop \
-        --home-first --park-on-exit \
+        --home-first --park-on-exit ${ft_flag} \
         --vl1s-socket {{ vl1s_sock }} --control-socket {{ openarm_ctrl_sock }} \
         --rt-priority 20 {{ args }}
 
@@ -44,21 +49,19 @@ teleop-left *args:
 teleop-right *args:
     just teleop right {{ args }}
 
-teleop-no-ft *args:
-    just teleop both --no-right-ft {{ args }}
-
 # Start 150 Hz bimanual policy execution runner (OAP1 Unix DGRAM + 100 Hz VL1S).
 policy-bimanual *args:
+    #!/usr/bin/env bash
+    set -euo pipefail
+    ft_flag="$({{ vpy }} -c 'from pathlib import Path; from vlai_l1_runtime.configuration import load_system_config; print("" if load_system_config(Path("{{ system_config }}")).ft_sensor.enabled else "--no-right-ft")')"
     sudo install -d -m 0777 /run/vlai-l1
     {{ openarm_bringup }}
+    # shellcheck disable=SC2086
     sudo {{ openarm_bin }} --config {{ openarm_config }} --side both --mode policy-exec \
-        --home-first --park-on-exit \
+        --home-first --park-on-exit ${ft_flag} \
         --policy-socket {{ openarm_policy_sock }} \
         --vl1s-socket {{ vl1s_sock }} --control-socket {{ openarm_ctrl_sock }} \
         --rt-priority 20 {{ args }}
-
-policy-bimanual-no-ft *args:
-    just policy-bimanual --no-right-ft {{ args }}
 
 # Gracefully stop OpenArm controller (Lift -> Ready -> Fold -> Roll -> Park; run twice for instant E-stop).
 stop:
@@ -176,15 +179,7 @@ reset-right:
 collect experiment task:
     {{ repo }}/scripts/collect.sh --task "{{ task }}" "{{ experiment }}"
 
-collect-no-ft experiment task:
-    VLAI_COLLECT_NO_FT=1 VLAI_COLLECT_NO_SCALE=1 VLAI_OPENARM_NO_RIGHT_FT=1 \
-    {{ repo }}/scripts/collect.sh --task "{{ task }}" "{{ experiment }}"
-
 collect-right experiment task:
-    {{ repo }}/scripts/collect.sh --side right --task "{{ task }}" "{{ experiment }}"
-
-collect-right-no-ft experiment task:
-    VLAI_COLLECT_NO_FT=1 VLAI_COLLECT_NO_SCALE=1 VLAI_OPENARM_NO_RIGHT_FT=1 \
     {{ repo }}/scripts/collect.sh --side right --task "{{ task }}" "{{ experiment }}"
 
 dataset-doctor experiment *args:
