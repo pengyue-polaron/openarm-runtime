@@ -39,6 +39,8 @@ vlai-l1-runtime/
 │   ├── calibration/hand_eye.json               # Camera-to-base hand-eye extrinsics
 │   ├── collection/                             # Collection contracts (default.toml, right_only.toml)
 │   └── tasks/ & inference/                     # Prompt catalogs and remote 4090 policy configs
+├── hardware/openarm_ft_sensor/                 # Hangkai HKVL-75B wrist mounting guide & custom adapter STLs
+├── docs/                                       # Dataset contracts, HKVL serial protocol, and station figures
 ├── src/vlai_l1_runtime/
 │   ├── teleoperation/                          # OpenArm OSS runtime, VL1S receiver, 150 Hz OAP1 bimanual policy client
 │   ├── control/                                # mink QP-IK, collision planner, GraspGen, MuJoCo twin, Skill Server & MCP
@@ -82,6 +84,26 @@ The robot sits on a **50.0 cm** pedestal **16.0 cm** behind the front edge of th
 <p align="center">
   <img src="docs/assets/openarm_oss/openarm_homing.gif" alt="Desk-safe startup homing and reverse park animation" width="76%">
 </p>
+
+---
+
+## Wrist F/T Sensor Mounting (Hangkai HKVL-75B)
+
+The right follower arm mounts a six-axis **Hangkai HKVL-75B** F/T sensor (Ø75 × 31.5 mm, ±200 N / ±8 N·m, USB–RS-485 at `1,000,000` baud 8N1) inline between the OpenArm v1.0 `link7` U-fork wrist bracket and the DM4310 parallel-link gripper actuator using two custom CNC aluminum adapters, adding **+51.5 mm** axial wrist length and **0.34 kg** calibrated payload (`configs/openarm/calibrated_openarm_params.json`). The **Intel RealSense D405** wrist camera clamps distal to the sensor on the DM4310 housing.
+
+<p align="center">
+  <img src="docs/assets/openarm_oss/openarm_ft_sensor_installation.webp" alt="OpenArm wrist, inline Hangkai HKVL-75B F/T sensor, RealSense D405 wrist camera, and gripper" width="76%">
+</p>
+
+<p align="center">
+  <img src="docs/assets/openarm_oss/openarm_ft_sensor_adapters.webp" alt="Dimensioned CAD views of the two custom adapter STLs and exploded inline wrist assembly" width="100%">
+  <br>
+  <em><strong>Custom wrist adapter CAD &amp; inline assembly.</strong> (A) 6 mm proximal plate adapting OpenArm <code>link7</code> (Ø38 mm PCD) to the HKVL-75B base (Ø66 mm PCD). (B) 14 mm stepped 4-lobe flange adapting the HKVL-75B ISO-50 tool face (4 × M6 on Ø50 mm PCD) to the DM4310 gripper actuator (4 × M3 on Ø38 mm PCD, counterbored from the sensor side). (C) Assembly order: fasten the distal adapter to the DM4310 actuator first with 4 × M3, then bolt the subassembly to the HKVL-75B with 4 × M6 through the radial scallops.</em>
+</p>
+
+- **Full assembly guide & BOM**: [`hardware/openarm_ft_sensor/README.md`](hardware/openarm_ft_sensor/README.md) · **Serial protocol**: [`docs/HKVL_SERIAL.md`](docs/HKVL_SERIAL.md)
+- **Custom adapter STLs**: [`wrist_to_hkvl75b_adapter.stl`](hardware/openarm_ft_sensor/cad/wrist_to_hkvl75b_adapter.stl) (proximal, Ø75 × 6 mm) · [`hkvl75b_to_gripper_adapter.stl`](hardware/openarm_ft_sensor/cad/hkvl75b_to_gripper_adapter.stl) (distal, Ø65 × 14 mm)
+- **Upstream OpenArm v1.0 CAD / URDF**: [enactic/openarm_hardware](https://github.com/enactic/openarm_hardware) · [enactic/openarm_description](https://github.com/enactic/openarm_description)
 
 ---
 
