@@ -1,0 +1,19 @@
+[Unit]
+Description=VLAI L1 OpenArm OSS Web Workspace (:8766)
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+User=nvidia
+Group=nvidia
+WorkingDirectory=/home/nvidia/vlai-l1-runtime
+Environment=PYTHONUNBUFFERED=1
+Environment=MUJOCO_GL=egl
+Environment=PATH=/home/nvidia/.local/bin:/usr/local/bin:/usr/bin:/bin
+ExecStart=/home/nvidia/vlai-l1-runtime/.venv/bin/python -m vlai_l1_runtime.cli panel
+Restart=on-failure
+RestartSec=2
+
+[Install]
+WantedBy=multi-user.target
