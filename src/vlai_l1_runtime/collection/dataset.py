@@ -47,8 +47,6 @@ _REPRODUCIBILITY_FIELDS = {
     "feature_names",
     "camera_roles",
     "teleoperation_provider",
-    "teleoperation_sdk_version",
-    "teleoperation_source_revision",
     "teleoperation_state_protocol_version",
 }
 
@@ -375,8 +373,6 @@ def provenance_from_config(config: Any) -> dict[str, Any]:
         "feature_names": list(config.feature_names),
         "camera_roles": list(config.record_camera_roles),
         "teleoperation_provider": config.system.teleoperation.provider,
-        "teleoperation_sdk_version": config.system.teleoperation.sdk_version,
-        "teleoperation_source_revision": config.system.teleoperation.source_revision,
         "teleoperation_state_protocol_version": (
             config.system.teleoperation.state_protocol_version
         ),

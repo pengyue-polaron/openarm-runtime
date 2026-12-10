@@ -386,12 +386,11 @@ def _description_json(description: RobotDescription) -> dict[str, object]:
     return {
         "robot_id": description.robot_id,
         "topology_id": description.topology_id,
+        "provider": description.provider,
         "observation_features": [feature.__dict__ for feature in description.observation_features],
         "action_features": [feature.__dict__ for feature in description.action_features],
         "teleoperation_ready": description.teleoperation_ready,
         "teleoperation_blockers": list(description.teleoperation_blockers),
-        "command_ready": description.command_ready,
-        "command_blockers": list(description.command_blockers),
         "camera_roles": list(description.camera_roles),
         "collection_ready": description.collection_ready,
     }

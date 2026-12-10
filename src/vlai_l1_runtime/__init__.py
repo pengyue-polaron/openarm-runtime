@@ -4,7 +4,6 @@ from .cameras import CameraContractError, CameraFrameMetadata, CameraSetValidato
 from .configuration import ConfigError, SystemConfig, load_system_config
 from .contracts import (
     FEATURE_NAMES,
-    CommandEnvelope,
     ContractError,
     NamedJointVector,
     RobotDescription,
@@ -17,7 +16,6 @@ __all__ = [
     "CameraContractError",
     "CameraFrameMetadata",
     "CameraSetValidator",
-    "CommandEnvelope",
     "ConfigError",
     "ContractError",
     "NamedJointVector",

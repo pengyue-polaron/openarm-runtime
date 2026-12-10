@@ -1,6 +1,6 @@
 """Open-source OpenArm 150 Hz unified C++ runtime session for vlai-l1-runtime.
 
-Drop-in replacement for ManagedXAirRuntimes: drives all selected arms from ONE
+Drives all selected OpenArm arms from ONE
 single-threaded C++17 process (`openarm_unified_150hz`), publishes 152-byte VL1S
 state packets at 100 Hz, supports ADJUST_POSITION via Unix stream control socket,
 and performs verified parallel 8/8 DISABLED shutdown with zero X-Air SDK linkage.

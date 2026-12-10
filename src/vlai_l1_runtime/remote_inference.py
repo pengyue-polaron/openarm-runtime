@@ -12,6 +12,7 @@ Strictly software/network only: never opens CAN interfaces or enables motors.
 from __future__ import annotations
 
 import json
+import math
 import shlex
 import signal
 import socket
@@ -166,11 +167,37 @@ def _query_remote_gpu(host: str = DEFAULT_SSH_HOST) -> str:
     return res.stdout.strip()
 
 
+def _unpack_message(raw: bytes) -> Any:
+    """Decode one msgpack-numpy payload from the remote policy WebSocket server."""
+    import msgpack
+    import numpy as np
+
+    def _decode(item: Any) -> Any:
+        if b"__ndarray__" in item or b"__npgeneric__" in item:
+            dtype = np.dtype(item[b"dtype"])
+            if dtype.kind not in "biuf":
+                raise ValueError("non-numeric array dtype rejected")
+            if b"__ndarray__" in item:
+                shape = item[b"shape"]
+                if (
+                    not isinstance(shape, (list, tuple))
+                    or len(shape) > 4
+                    or any(type(n) is not int or n < 0 for n in shape)
+                ):
+                    raise ValueError("invalid prediction array shape")
+                data = item[b"data"]
+                if not isinstance(data, bytes) or math.prod(shape) * dtype.itemsize != len(data):
+                    raise ValueError("prediction array buffer size mismatch")
+                return np.frombuffer(data, dtype=dtype).reshape(shape)
+            return dtype.type(item[b"data"])
+        return item
+
+    return msgpack.unpackb(raw, object_hook=_decode, strict_map_key=False)
+
+
 def _verify_ws_handshake(port: int, *, timeout_s: float = 15.0) -> dict[str, Any]:
     """Connect over the local tunnel and verify the inference server's metadata handshake."""
     from websockets.sync.client import connect
-
-    from .pi0_inference import unpack_message
 
     deadline = time.monotonic() + float(timeout_s)
     last_err: Exception | None = None
@@ -178,7 +205,11 @@ def _verify_ws_handshake(port: int, *, timeout_s: float = 15.0) -> dict[str, Any
         try:
             with connect(f"ws://127.0.0.1:{port}", open_timeout=5.0, close_timeout=2.0) as ws:
                 raw = ws.recv(timeout=5.0)
-                meta = unpack_message(raw) if isinstance(raw, (bytes, bytearray)) else {"raw": raw}
+                meta = (
+                    _unpack_message(bytes(raw))
+                    if isinstance(raw, (bytes, bytearray))
+                    else {"raw": raw}
+                )
                 return dict(meta) if isinstance(meta, dict) else {"meta": meta}
         except Exception as exc:
             last_err = exc
