@@ -48,6 +48,9 @@ from embodied_ops.operator_panel.server import MAX_REQUEST_BYTES, _CapabilityUna
 DEFAULT_WEB_VL1S_SOCKET = Path(
     os.environ.get("VLAI_WEB_VL1S_SOCKET", "/tmp/vlai-l1-teleop-web.sock")
 )
+DEFAULT_RUNTIME_ALERT_PATH = Path(
+    os.environ.get("VLAI_RUNTIME_ALERT_PATH", "/run/vlai-l1/runtime_alert.json")
+)
 DEFAULT_SKILL_SERVER_URL = os.environ.get("VLAI_SKILL_SERVER_URL", "http://127.0.0.1:8780")
 DEFAULT_ASSET_ROOT = Path(__file__).with_name("web_assets")
 
@@ -657,6 +660,28 @@ class _DigitalTwinManager:
         }
 
 
+def _read_runtime_alert(path: Path = DEFAULT_RUNTIME_ALERT_PATH) -> dict[str, Any] | None:
+    try:
+        if not path.is_file():
+            return None
+        data = json.loads(path.read_text(encoding="utf-8"))
+        if isinstance(data, dict) and data.get("active"):
+            return data
+    except (OSError, ValueError):
+        pass
+    return None
+
+
+def _clear_runtime_alert(path: Path = DEFAULT_RUNTIME_ALERT_PATH) -> None:
+    try:
+        if path.exists():
+            path.unlink()
+    except PermissionError:
+        subprocess.run(["sudo", "-n", "rm", "-f", str(path)], check=False, capture_output=True)
+    except OSError:
+        pass
+
+
 def _build_state_payload(
     app: OperatorPanelApplication,
     hub: Vl1sTelemetryHub,
@@ -665,11 +690,13 @@ def _build_state_payload(
     twin_mgr: _DigitalTwinManager,
     skill_proxy: _SkillServerProxy,
     ft_enabled: bool = True,
+    alert_path: Path = DEFAULT_RUNTIME_ALERT_PATH,
 ) -> dict[str, Any]:
     teleop = hub.snapshot()
     workflow = app.workflow.snapshot()
     skill_state = skill_proxy.status()
     twin_state = twin_mgr.evaluate(hub, skill_proxy)
+    alert = _read_runtime_alert(alert_path)
     try:
         cam_health = camera_health_fn()
     except Exception as exc:
@@ -763,6 +790,7 @@ def _build_state_payload(
         "camera_health": cam_health,
         "twin": twin_state,
         "skill_server": skill_state,
+        "alert": alert,
         "workflow": workflow,
         "diagnostics": diagnostics,
     }
@@ -916,6 +944,9 @@ def create_workspace_server(
                         result = app.workflow.stop()
                     except PermissionError:
                         result = app.workflow.snapshot()
+                elif path == "/api/alert/dismiss":
+                    _clear_runtime_alert()
+                    result = {"ok": True}
                 elif path == "/api/ik/solve":
                     result = twin_mgr.solve_ik(hub, skill_proxy, payload)
                 elif path == "/api/fk/check":
