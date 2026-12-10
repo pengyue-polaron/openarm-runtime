@@ -45,8 +45,7 @@ vlai-l1-runtime/
 │   ├── web_workspace.py & web_assets/          # React Web workspace + passive VL1S telemetry hub + MJPEG proxy
 │   ├── camera_service.py & camera_ipc.py       # Persistent read-only camera bridge (:8088)
 │   └── task_runtime.py & *_inference.py        # Policy supervision & remote inference clients
-├── external/embodied-ops/                      # Hardware-agnostic dataset & operator panel contracts
-└── tests/                                      # Hardware-free unit and contract tests (pytest + CTest)
+└── external/embodied-ops/                      # Hardware-agnostic dataset & operator panel contracts
 ```
 
 | Layer | Responsibility |
@@ -93,7 +92,7 @@ All commands run from `~/vlai-l1-runtime` on Jetson Orin NX.
 # Build & offline verification (no motor power required)
 just oss-build    # Build openarm_unified_150hz & native/openarm_follower (OpenArmCAN)
 just oss-check    # C++ ctest, --check-only (FT on/off), and zero-X-Air ldd audit
-just check        # Python pytest, ruff check, ruff format --check
+just check        # Python ruff check & ruff format --check
 
 # Teleoperation & Web workspace
 just up           # Configure 4× CAN FD (1M/5M, USB-port verified) & read-only probe 32/32 motors

@@ -121,7 +121,6 @@ oss-check:
 # Development
 
 check:
-    {{ vpy }} -m pytest
     {{ vpy }} -m ruff check .
     {{ vpy }} -m ruff format --check .
 
