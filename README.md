@@ -22,7 +22,7 @@ Runtime composition root for the **VLAI L1** bimanual OpenArm station: hardware 
 - **Synchronized Data Collection**: Records joint states, actions, multi-view cameras, and **optional** 6-axis FT wrench / electronic scale into atomic LeRobot v3.0 datasets, with one-command v2.1 export.
 - **Web Operator Workspace**: Lightweight browser console (`just panel` on `:8766`) with live camera streams, 4-arm telemetry, episode controls, real-time joint/gripper plots, and workflow execution.
 - **VLA Policy Deployment**: Guarded right-arm task inference (`native/openarm_follower`) and 150 Hz bimanual policy execution (`OAP1` Unix socket).
-- **7-DOF IK, Motion Planning & GraspGen**: Pure-NumPy damped-LS 7-DOF IK, desk/self/obstacle collision checker, Cartesian & RRT-Connect planner, batch GraspGen candidate ranking, and hand-eye calibration (`configs/calibration/hand_eye.json`).
+- **7-DOF IK, Motion Planning & GraspGen**: MuJoCo Lie-group SE(3) QP-IK (`mink` + `daqp`, with hard joint/velocity/desk/self-collision barriers and coupled 14-DOF bimanual IK, plus pure-NumPy fallback), desk/self/obstacle collision checker, Cartesian & RRT-Connect planner, batch GraspGen candidate ranking, and hand-eye calibration (`configs/calibration/hand_eye.json`).
 - **Sim2Real / Real2Sim Twin & Agent Skills**: 1:1 MuJoCo station twin (`configs/sim/openarm_station.xml`) speaking the exact `OAP1`/`VL1S` protocols, plus a guarded HTTP Skill Server (`:8780`) and zero-dep MCP tool bridge for LLM/VLM Agents.
 
 ---
@@ -148,7 +148,7 @@ just skill-server sim                   # Physics simulation backend (default)
 just skill-server real                  # Live 150 Hz OAP1 + VL1S (start `just policy-bimanual` first)
 just skill-server real --real-mirror    # Real hardware + live MuJoCo Real2Sim mirror
 
-# Zero-dependency MCP stdio tool bridge for LLM/VLM Agents (12 guarded tools)
+# Zero-dependency MCP stdio tool bridge for LLM/VLM Agents (13 guarded tools, including coupled bimanual EEF)
 just skill-mcp                          # In-process MuJoCo sim
 just skill-mcp --skill-url http://127.0.0.1:8780
 ```

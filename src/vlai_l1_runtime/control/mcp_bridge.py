@@ -98,6 +98,21 @@ MCP_TOOLS: list[dict[str, Any]] = [
         },
     },
     {
+        "name": "robot_move_bimanual_eef",
+        "description": "Simultaneously move both OpenArm end-effectors via coupled 14-DOF mink QP-IK with live desk and inter-arm self-collision avoidance.",
+        "inputSchema": {
+            "type": "object",
+            "required": ["left", "right"],
+            "properties": {
+                "left": {"type": "object", "required": ["position"]},
+                "right": {"type": "object", "required": ["position"]},
+                "position_only": {"type": "boolean", "default": False},
+                "speed_scale": {"type": "number", "default": 0.80},
+                "frame": {"type": "string", "default": "base"},
+            },
+        },
+    },
+    {
         "name": "robot_plan_grasp",
         "description": "Rank and collision-verify one or more GraspGen 6-DoF grasp candidates without moving the robot.",
         "inputSchema": {
@@ -241,6 +256,8 @@ class _HttpSkillProxy:
             return self._call("POST", "/api/plan/move_eef", args)
         if tool_name == "robot_move_eef":
             return self._call("POST", "/api/skill/move_eef", args)
+        if tool_name == "robot_move_bimanual_eef":
+            return self._call("POST", "/api/skill/move_bimanual_eef", args)
         if tool_name == "robot_plan_grasp":
             return self._call("POST", "/api/plan/grasp", args)
         if tool_name == "robot_execute_grasp":
@@ -282,6 +299,8 @@ def dispatch_local_tool(
         return res
     if tool_name == "robot_move_eef":
         return service.move_eef(args)
+    if tool_name == "robot_move_bimanual_eef":
+        return service.move_bimanual_eef(args)
     if tool_name == "robot_plan_grasp":
         _, res = service.plan_grasp(args)
         return res

@@ -12,6 +12,7 @@ from .calibration import CameraExtrinsics, CameraIntrinsics, HandEyeCalibration,
 from .collision import CollisionReport, Obstacle, SceneCollisionChecker, StationGeometry
 from .grasp import ActionPhase, GraspCandidate, MultiStagePlan, plan_grasp_candidates, plan_place
 from .mcp_bridge import MCP_TOOLS, dispatch_local_tool, handle_mcp_request, serve_mcp_stdio
+from .mink_ik import BimanualIKResult, MinkOpenArmIK
 from .openarm_model import IKResult, OpenArmKinematics, PoseSE3, Side
 from .planner import OpenArmMotionPlanner, PlannedTrajectory, TrajectorySample
 from .sim_twin import MuJoCoSimTwin, OpenArmSimDaemon, SimContact
@@ -29,6 +30,7 @@ __all__ = [
     "DEFAULT_SKILL_PORT",
     "MCP_TOOLS",
     "ActionPhase",
+    "BimanualIKResult",
     "CameraExtrinsics",
     "CameraIntrinsics",
     "CollisionReport",
@@ -37,6 +39,7 @@ __all__ = [
     "GraspCandidate",
     "HandEyeCalibration",
     "IKResult",
+    "MinkOpenArmIK",
     "MuJoCoSimBackend",
     "MuJoCoSimTwin",
     "MultiStagePlan",

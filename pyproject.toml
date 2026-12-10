@@ -32,6 +32,8 @@ dataset = [
     "torchvision==0.26.0+cpu; python_version >= '3.12'",
 ]
 sim = [
+    "daqp>=0.7",
+    "mink>=1.0",
     "mujoco>=3.2",
     "numpy>=2.2,<3",
 ]

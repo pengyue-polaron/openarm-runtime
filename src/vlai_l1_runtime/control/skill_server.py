@@ -71,6 +71,7 @@ class OpenArmSkillService:
         return {
             "ok": True,
             "backend": st.backend,
+            "ik_backend": self.kinematics.ik_backend,
             "live": st.live,
             "busy": self._busy,
             "timestamp_s": round(st.timestamp_s, 3),
@@ -280,6 +281,59 @@ class OpenArmSkillService:
             }
 
         return self._run_exclusive("move_eef", _do)
+
+    def move_bimanual_eef(self, params: dict[str, Any]) -> dict[str, Any]:
+        def _do(name: str) -> dict[str, Any]:
+            st = self.backend.get_state()
+            left_spec = params["left"]
+            right_spec = params["right"]
+            frame = str(params.get("frame", "base"))
+            left_pose = self._build_target_pose(
+                "left",
+                left_spec["position"],
+                quat_wxyz=left_spec.get("quat_wxyz"),
+                yaw_rad=float(left_spec.get("yaw_rad", 0.0)),
+                pitch_tilt_rad=float(left_spec.get("pitch_tilt_rad", 0.25)),
+                frame=str(left_spec.get("frame", frame)),
+                q_left=st.q_left,
+                q_right=st.q_right,
+            )
+            right_pose = self._build_target_pose(
+                "right",
+                right_spec["position"],
+                quat_wxyz=right_spec.get("quat_wxyz"),
+                yaw_rad=float(right_spec.get("yaw_rad", 0.0)),
+                pitch_tilt_rad=float(right_spec.get("pitch_tilt_rad", 0.25)),
+                frame=str(right_spec.get("frame", frame)),
+                q_left=st.q_left,
+                q_right=st.q_right,
+            )
+            plan = self.planner.plan_bimanual_move_eef(
+                st.q_left,
+                st.q_right,
+                left_pose,
+                right_pose,
+                gripper_left=st.gripper_left,
+                gripper_right=st.gripper_right,
+                position_only=bool(params.get("position_only", False)),
+                speed_scale=float(params.get("speed_scale", 0.80)),
+            )
+            if not plan.success:
+                return {
+                    "ok": False,
+                    "executed": False,
+                    "reason": plan.reason,
+                    "plan": plan.to_summary_dict(),
+                }
+            exec_res = self._execute_phases_locked(name, [("move_bimanual_eef", plan, None)])
+            return {
+                **exec_res,
+                "left_pose_base": left_pose.to_dict(),
+                "right_pose_base": right_pose.to_dict(),
+                "plan": plan.to_summary_dict(),
+            }
+
+        return self._run_exclusive("move_bimanual_eef", _do)
 
     def move_joints(self, params: dict[str, Any]) -> dict[str, Any]:
         side = self._parse_side(str(params["side"]))
@@ -622,6 +676,8 @@ def create_skill_http_server(
                     _, res = service.plan_move_eef(body)
                 elif path == "/api/skill/move_eef":
                     res = service.move_eef(body)
+                elif path == "/api/skill/move_bimanual_eef":
+                    res = service.move_bimanual_eef(body)
                 elif path == "/api/skill/move_joints":
                     res = service.move_joints(body)
                 elif path == "/api/plan/grasp":

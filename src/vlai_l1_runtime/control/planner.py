@@ -323,7 +323,7 @@ class OpenArmMotionPlanner:
                 q_near,
                 q_new,
                 q_other,
-                step_rad=0.07,
+                step_rad=0.04,
                 margin_m=margin_m,
                 allow_tcp_near_desk_m=allow_tcp_near_desk_m,
                 ignore_obstacles=ignore_obstacles,
@@ -401,7 +401,7 @@ class OpenArmMotionPlanner:
                 path[i],
                 path[j],
                 q_other,
-                step_rad=0.06,
+                step_rad=0.04,
                 margin_m=margin_m,
                 allow_tcp_near_desk_m=allow_tcp_near_desk_m,
                 ignore_obstacles=ignore_obstacles,
@@ -564,14 +564,13 @@ class OpenArmMotionPlanner:
                 target_q_rad=q_goal,
             )
 
-        # 2. Fall back to bidirectional RRT-Connect + shortcutting (with +4 mm buffer for dense sampling)
-        base_margin = self.checker.station.safety_margin_m if margin_m is None else float(margin_m)
+        # 2. Fall back to bidirectional RRT-Connect + shortcutting
         rrt_path = self._rrt_connect(
             side,
             q_start,
             q_goal,
             q_other,
-            margin_m=base_margin + 0.004,
+            margin_m=margin_m,
             allow_tcp_near_desk_m=allow_tcp_near_desk_m,
             ignore_obstacles=ignore_obstacles,
         )
@@ -639,10 +638,12 @@ class OpenArmMotionPlanner:
                     side,
                     PoseSE3(pos_i, rot_i),
                     q_init=q_cur,
+                    q_other=q_other,
                     q_nominal=q_cur,
                     position_only=position_only,
+                    avoid_collisions=(allow_tcp_near_desk_m <= 0.0),
                     restarts=0,
-                    max_iters=80,
+                    max_iters=60,
                     nullspace_gain=0.05,
                 )
                 if not ik.success:
@@ -693,13 +694,15 @@ class OpenArmMotionPlanner:
                 detail=fail_detail,
             )
 
-        # Non-linear: solve IK (trying alternative nominal postures if first IK collides)
+        # Non-linear: solve IK with live stationary-arm collision awareness
         ik = self.kinematics.solve_ik(
             side,
             target_pose,
             q_init=q_start,
+            q_other=q_other,
             q_nominal=self.kinematics.ready_rad[side],
             position_only=position_only,
+            avoid_collisions=(allow_tcp_near_desk_m <= 0.0),
             restarts=5,
         )
         if not ik.success:
@@ -733,8 +736,10 @@ class OpenArmMotionPlanner:
                 side,
                 target_pose,
                 q_init=alt_nom,
+                q_other=q_other,
                 q_nominal=alt_nom,
                 position_only=position_only,
+                avoid_collisions=(allow_tcp_near_desk_m <= 0.0),
                 restarts=3,
             )
             if ik_alt.success:
@@ -760,6 +765,83 @@ class OpenArmMotionPlanner:
             margin_m=margin_m,
             allow_tcp_near_desk_m=allow_tcp_near_desk_m,
             ignore_obstacles=ignore_obstacles,
+        )
+
+    def plan_bimanual_move_eef(
+        self,
+        q_start_left: Sequence[float],
+        q_start_right: Sequence[float],
+        left_target: PoseSE3,
+        right_target: PoseSE3,
+        *,
+        gripper_left: float = 0.5,
+        gripper_right: float = 0.5,
+        position_only: bool = False,
+        speed_scale: float = 0.85,
+        margin_m: float | None = None,
+    ) -> PlannedTrajectory:
+        """Coupled 14-DOF bimanual EEF planning using `mink` simultaneous QP-IK."""
+        ql0 = self.kinematics.clamp_joints("left", q_start_left)
+        qr0 = self.kinematics.clamp_joints("right", q_start_right)
+        bres = self.kinematics.solve_bimanual_ik(
+            left_target,
+            right_target,
+            q_init_left=ql0,
+            q_init_right=qr0,
+            position_only=position_only,
+            avoid_collisions=True,
+        )
+        if not bres.success:
+            return PlannedTrajectory(
+                success=False,
+                reason="IK_UNREACHABLE",
+                planner_used=bres.solver,
+                detail=(
+                    f"Bimanual IK failed (L={bres.left_pos_error_m * 1000:.1f}mm, "
+                    f"R={bres.right_pos_error_m * 1000:.1f}mm)"
+                ),
+            )
+        scale = max(0.1, min(1.5, float(speed_scale)))
+        samples, dur = parameterize_bimanual_waypoints(
+            [ql0, bres.q_left_rad],
+            [qr0, bres.q_right_rad],
+            [gripper_left, gripper_left],
+            [gripper_right, gripper_right],
+            rate_hz=self.rate_hz,
+            max_joint_vel_rad_s=1.2 * scale,
+            max_joint_acc_rad_s2=3.0 * scale,
+        )
+        stride = max(1, len(samples) // 30)
+        min_desk = math.inf
+        min_self = math.inf
+        min_obs = math.inf
+        for s in samples[::stride] + ([samples[-1]] if samples else []):
+            rep = self.checker.check_state(s.q_left, s.q_right, margin_m=margin_m)
+            if rep.collision:
+                return PlannedTrajectory(
+                    success=False,
+                    reason=rep.reason,
+                    planner_used="bimanual_mink",
+                    min_desk_clearance_m=rep.min_desk_clearance_m,
+                    min_self_clearance_m=rep.min_self_clearance_m,
+                    min_obstacle_clearance_m=rep.min_obstacle_clearance_m,
+                    detail=f"Bimanual sweep collision: {rep.detail}",
+                )
+            min_desk = min(min_desk, rep.min_desk_clearance_m)
+            min_self = min(min_self, rep.min_self_clearance_m)
+            min_obs = min(min_obs, rep.min_obstacle_clearance_m)
+        return PlannedTrajectory(
+            success=True,
+            reason="OK",
+            planner_used="bimanual_mink",
+            samples=samples,
+            waypoints_q=[ql0, bres.q_left_rad],
+            duration_s=dur,
+            min_desk_clearance_m=min_desk if math.isfinite(min_desk) else 1.0,
+            min_self_clearance_m=min_self if math.isfinite(min_self) else 1.0,
+            min_obstacle_clearance_m=min_obs if math.isfinite(min_obs) else 1.0,
+            detail=f"Coupled 14-DOF bimanual plan ({bres.solver}, {dur:.2f}s)",
+            target_q_rad=bres.q_left_rad.copy(),
         )
 
     def plan_calibrated_homing(

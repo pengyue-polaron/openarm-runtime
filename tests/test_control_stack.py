@@ -78,8 +78,8 @@ def test_fk_jacobian_finite_difference_and_ik() -> None:
                 jac_fd[3:, j] = rotation_error_world(pp.rotation, pm.rotation) / (2.0 * eps)
             assert np.max(np.abs(jac - jac_fd)) < 1e-5
 
-            # Recover target pose via 7-DOF IK
-            res = kin.solve_ik(side, pose, q_init=kin.ready_rad[side])
+            # Recover target pose via 7-DOF IK (disable collision barrier for unconstrained random joint tests)
+            res = kin.solve_ik(side, pose, q_init=kin.ready_rad[side], avoid_collisions=False)
             assert res.success, res
             assert res.pos_error_m < 1.5e-3
             assert res.rot_error_rad < 1.5e-2
@@ -93,9 +93,9 @@ def test_collision_desk_self_and_obstacles() -> None:
     assert not checker.check_state(kin.ready_rad["left"], kin.ready_rad["right"]).collision
     assert not checker.check_state(kin.park_rad["left"], kin.park_rad["right"]).collision
 
-    # Pose driven straight into the desk must trigger DESK_COLLISION
+    # Pose driven straight into the desk must trigger DESK_COLLISION (disable QP barrier to test checker)
     low_pose = kin.make_topdown_pose("right", [0.35, -0.15, 0.21], yaw_rad=0.0, pitch_tilt_rad=0.25)
-    ik_low = kin.solve_ik("right", low_pose)
+    ik_low = kin.solve_ik("right", low_pose, avoid_collisions=False)
     if ik_low.success:
         rep = checker.check_state(kin.ready_rad["left"], ik_low.q_rad)
         assert rep.collision
@@ -320,7 +320,7 @@ def test_skill_http_and_mcp_bridge_dryrun() -> None:
             {"jsonrpc": "2.0", "id": 2, "method": "tools/list"}, proxy.dispatch
         )
         assert tlist is not None
-        assert len(tlist["result"]["tools"]) == 12
+        assert len(tlist["result"]["tools"]) == 13
 
         # Add obstacle via MCP, plan & execute grasp
         r_obs = handle_mcp_request(
@@ -439,9 +439,21 @@ def test_mujoco_sim_twin_multithread_render_oap1_and_skill_execution(tmp_path: P
         th.join(timeout=2.0)
         rx.close()
 
-    # End-to-end SkillService with MuJoCoSimBackend (grasp + park + double-park safe!)
+    # End-to-end SkillService with MuJoCoSimBackend (bimanual mink IK + grasp + park + double-park)
     svc = build_skill_service("sim", realtime_sim=False)
     try:
+        st0 = svc.get_state()
+        assert st0["ik_backend"] == "mink_qp"
+
+        bi = svc.move_bimanual_eef(
+            {
+                "left": {"position": [0.35, 0.12, 0.35], "yaw_rad": 0.1},
+                "right": {"position": [0.35, -0.12, 0.35], "yaw_rad": -0.1},
+            }
+        )
+        assert bi["ok"] is True
+        assert bi["state"]["clearance"]["collision"] is False
+
         res = svc.execute_grasp({"side": "right", "position": [0.35, -0.15, 0.31]})
         assert res["ok"] is True
         park1 = svc.go_park()

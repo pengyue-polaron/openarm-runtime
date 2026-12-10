@@ -287,6 +287,7 @@ class IKResult:
     rot_error_rad: float
     iterations: int
     seed_index: int
+    solver: str = "numpy_dls"
     message: str = ""
 
     def to_dict(self) -> dict[str, object]:
@@ -298,6 +299,7 @@ class IKResult:
             "rot_error_rad": round(float(self.rot_error_rad), 6),
             "iterations": self.iterations,
             "seed_index": self.seed_index,
+            "solver": self.solver,
             "message": self.message,
         }
 
@@ -337,9 +339,15 @@ def _compile_chain(
 
 
 class OpenArmKinematics:
-    """Fast pure-NumPy bimanual FK, analytical 6x7 Jacobian, and damped-LS 7-DOF IK."""
+    """Bimanual OpenArm kinematics with `mink` QP-IK primary solver & pure-NumPy DLS fallback."""
 
-    def __init__(self, params_path: Path | None = None) -> None:
+    def __init__(
+        self,
+        params_path: Path | None = None,
+        *,
+        mjcf_path: Path | None = None,
+        prefer_mink: bool = True,
+    ) -> None:
         self._chains: dict[Side, tuple[_LinkDef, ...]] = {
             "left": _compile_chain(_LEFT_CHAIN),
             "right": _compile_chain(_RIGHT_CHAIN),
@@ -377,6 +385,20 @@ class OpenArmKinematics:
         resolved = params_path if params_path is not None else DEFAULT_OPENARM_PARAMS_PATH
         if resolved is not None and resolved.is_file():
             self._load_calibrated_params(resolved)
+
+        self._mink_ik: object | None = None
+        if prefer_mink:
+            try:
+                from .mink_ik import MinkOpenArmIK
+
+                self._mink_ik = MinkOpenArmIK(mjcf_path=mjcf_path)
+            except Exception:
+                self._mink_ik = None
+
+    @property
+    def ik_backend(self) -> str:
+        """Active IK backend name (`mink_qp` or `numpy_dls`)."""
+        return "mink_qp" if self._mink_ik is not None else "numpy_dls"
 
     def _load_calibrated_params(self, path: Path) -> None:
         data = json.loads(path.read_text(encoding="utf-8"))
@@ -499,6 +521,113 @@ class OpenArmKinematics:
         target: PoseSE3,
         *,
         q_init: Sequence[float] | None = None,
+        q_other: Sequence[float] | None = None,
+        q_nominal: Sequence[float] | None = None,
+        position_only: bool = False,
+        avoid_collisions: bool = True,
+        pos_tol_m: float = 1.5e-3,
+        rot_tol_rad: float = 1.5e-2,
+        max_iters: int = 80,
+        damping: float = 1e-2,
+        nullspace_gain: float = 0.12,
+        restarts: int = 4,
+    ) -> IKResult:
+        """Solve 7-DOF IK (uses `mink` QP-IK with collision/joint limits when available)."""
+        if self._mink_ik is not None:
+            from .mink_ik import MinkOpenArmIK
+
+            assert isinstance(self._mink_ik, MinkOpenArmIK)
+            return self._mink_ik.solve_ik(
+                side,
+                target,
+                q_init=q_init,
+                q_other=q_other,
+                q_nominal=q_nominal,
+                position_only=position_only,
+                avoid_collisions=avoid_collisions,
+                pos_tol_m=pos_tol_m,
+                rot_tol_rad=rot_tol_rad,
+                max_iters=min(max_iters, 65),
+                restarts=restarts,
+            )
+        return self.solve_ik_dls(
+            side,
+            target,
+            q_init=q_init,
+            q_nominal=q_nominal,
+            position_only=position_only,
+            pos_tol_m=pos_tol_m,
+            rot_tol_rad=rot_tol_rad,
+            max_iters=max_iters,
+            damping=damping,
+            nullspace_gain=nullspace_gain,
+            restarts=restarts,
+        )
+
+    def solve_bimanual_ik(
+        self,
+        left_target: PoseSE3,
+        right_target: PoseSE3,
+        *,
+        q_init_left: Sequence[float] | None = None,
+        q_init_right: Sequence[float] | None = None,
+        position_only: bool = False,
+        avoid_collisions: bool = True,
+        pos_tol_m: float = 2.0e-3,
+        rot_tol_rad: float = 2.0e-2,
+    ):
+        """Coupled 14-DOF bimanual QP-IK (simultaneous left/right + self-collision avoidance)."""
+        if self._mink_ik is not None:
+            from .mink_ik import MinkOpenArmIK
+
+            assert isinstance(self._mink_ik, MinkOpenArmIK)
+            return self._mink_ik.solve_bimanual_ik(
+                left_target,
+                right_target,
+                q_init_left=q_init_left,
+                q_init_right=q_init_right,
+                position_only=position_only,
+                avoid_collisions=avoid_collisions,
+                pos_tol_m=pos_tol_m,
+                rot_tol_rad=rot_tol_rad,
+            )
+        from .mink_ik import BimanualIKResult
+
+        rl = self.solve_ik_dls(
+            "left",
+            left_target,
+            q_init=q_init_left,
+            position_only=position_only,
+            pos_tol_m=pos_tol_m,
+            rot_tol_rad=rot_tol_rad,
+        )
+        rr = self.solve_ik_dls(
+            "right",
+            right_target,
+            q_init=q_init_right,
+            position_only=position_only,
+            pos_tol_m=pos_tol_m,
+            rot_tol_rad=rot_tol_rad,
+        )
+        return BimanualIKResult(
+            success=rl.success and rr.success,
+            q_left_rad=rl.q_rad,
+            q_right_rad=rr.q_rad,
+            left_pos_error_m=rl.pos_error_m,
+            left_rot_error_rad=rl.rot_error_rad,
+            right_pos_error_m=rr.pos_error_m,
+            right_rot_error_rad=rr.rot_error_rad,
+            iterations=rl.iterations + rr.iterations,
+            solver="numpy_dls",
+            message="converged" if (rl.success and rr.success) else "failed",
+        )
+
+    def solve_ik_dls(
+        self,
+        side: Side,
+        target: PoseSE3,
+        *,
+        q_init: Sequence[float] | None = None,
         q_nominal: Sequence[float] | None = None,
         position_only: bool = False,
         pos_tol_m: float = 1.5e-3,
@@ -508,7 +637,7 @@ class OpenArmKinematics:
         nullspace_gain: float = 0.12,
         restarts: int = 4,
     ) -> IKResult:
-        """Solve 7-DOF IK via damped least squares + nullspace posture regularization."""
+        """Pure-NumPy damped-least-squares 7-DOF IK fallback (zero external dependencies)."""
         lo, hi = self._limits[side]
         nominal = (
             self.ready_rad[side].copy() if q_nominal is None else self.clamp_joints(side, q_nominal)

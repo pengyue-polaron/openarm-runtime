@@ -181,7 +181,9 @@ def plan_grasp_candidates(
         )
 
         # 1. Pre-grasp IK + collision check (must be completely clear of obstacles & desk)
-        ik_pre = kin.solve_ik(side, pregrasp_pose, q_init=q_start_active, restarts=3)
+        ik_pre = kin.solve_ik(
+            side, pregrasp_pose, q_init=q_start_active, q_other=q_other, restarts=3
+        )
         if not ik_pre.success:
             rejections["PREGRASP_IK_UNREACHABLE"] = rejections.get("PREGRASP_IK_UNREACHABLE", 0) + 1
             continue
@@ -192,9 +194,15 @@ def plan_grasp_candidates(
             )
             continue
 
-        # 2. Grasp IK (warm-started from pre-grasp; allow TCP near desk & ignore target object)
+        # 2. Grasp IK (warm-started from pre-grasp; allow fingertips close to desk/target)
         ik_grasp = kin.solve_ik(
-            side, grasp_pose, q_init=ik_pre.q_rad, q_nominal=ik_pre.q_rad, restarts=1
+            side,
+            grasp_pose,
+            q_init=ik_pre.q_rad,
+            q_other=q_other,
+            q_nominal=ik_pre.q_rad,
+            avoid_collisions=False,
+            restarts=1,
         )
         if not ik_grasp.success:
             rejections["GRASP_IK_UNREACHABLE"] = rejections.get("GRASP_IK_UNREACHABLE", 0) + 1
@@ -214,7 +222,12 @@ def plan_grasp_candidates(
 
         # 3. Lift IK (warm-started from grasp)
         ik_lift = kin.solve_ik(
-            side, lift_pose, q_init=ik_grasp.q_rad, q_nominal=ik_pre.q_rad, restarts=1
+            side,
+            lift_pose,
+            q_init=ik_grasp.q_rad,
+            q_other=q_other,
+            q_nominal=ik_pre.q_rad,
+            restarts=1,
         )
         if not ik_lift.success:
             rejections["LIFT_IK_UNREACHABLE"] = rejections.get("LIFT_IK_UNREACHABLE", 0) + 1
@@ -407,7 +420,15 @@ def plan_place(
     q_pre = p_approach.target_q_rad
     ql_pre, qr_pre = (q_pre, qr0) if side == "left" else (ql0, q_pre)
 
-    ik_place = kin.solve_ik(side, place_pose, q_init=q_pre, q_nominal=q_pre, restarts=2)
+    ik_place = kin.solve_ik(
+        side,
+        place_pose,
+        q_init=q_pre,
+        q_other=(qr0 if side == "left" else ql0),
+        q_nominal=q_pre,
+        avoid_collisions=False,
+        restarts=2,
+    )
     if not ik_place.success:
         return MultiStagePlan(
             success=False,
