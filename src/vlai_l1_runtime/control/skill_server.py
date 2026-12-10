@@ -14,6 +14,7 @@ import json
 import math
 import signal
 import threading
+from dataclasses import replace
 from http import HTTPStatus
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
@@ -97,6 +98,7 @@ class OpenArmSkillService:
             "ft_wrench_n": None
             if st.ft_wrench_n is None
             else [round(v, 3) for v in st.ft_wrench_n],
+            "station": self.checker.station.to_dict(),
             "obstacle_count": len(self.checker.obstacles),
             "last_action": self._last_action,
         }
@@ -139,6 +141,41 @@ class OpenArmSkillService:
     def clear_obstacles(self) -> dict[str, Any]:
         self.checker.clear_obstacles()
         return {"ok": True, "obstacles": []}
+
+    def get_station(self) -> dict[str, Any]:
+        return {"ok": True, "station": self.checker.station.to_dict()}
+
+    def update_station(self, spec: dict[str, Any]) -> dict[str, Any]:
+        """Atomically update physical station bounds (e.g., measured tabletop/tray `desk_top_z`)."""
+        updates: dict[str, float] = {}
+        if "desk_top_z" in spec and spec["desk_top_z"] is not None:
+            z_val = float(spec["desk_top_z"])
+            if not (math.isfinite(z_val) and 0.0 <= z_val <= 0.45):
+                raise ValueError(f"desk_top_z out of safe range [0.0, 0.45]: {z_val}")
+            updates["desk_top_z"] = z_val
+        if "safety_margin_m" in spec and spec["safety_margin_m"] is not None:
+            m_val = float(spec["safety_margin_m"])
+            if not (math.isfinite(m_val) and 0.005 <= m_val <= 0.08):
+                raise ValueError(f"safety_margin_m out of safe range [0.005, 0.08]: {m_val}")
+            updates["safety_margin_m"] = m_val
+        for key in ("desk_x_min", "desk_x_max", "desk_y_min", "desk_y_max", "desk_thickness"):
+            if key in spec and spec[key] is not None:
+                val = float(spec[key])
+                if not math.isfinite(val):
+                    raise ValueError(f"{key} must be finite, got {val}")
+                updates[key] = val
+        if updates:
+            candidate = replace(self.checker.station, **updates)
+            if (
+                candidate.desk_x_min >= candidate.desk_x_max
+                or candidate.desk_y_min >= candidate.desk_y_max
+            ):
+                raise ValueError("Invalid desk bounds: min must be strictly less than max")
+            if candidate.desk_thickness <= 0.0:
+                raise ValueError(f"desk_thickness must be positive, got {candidate.desk_thickness}")
+            with self._exec_lock:
+                self.checker.station = candidate
+        return {"ok": True, "station": self.checker.station.to_dict()}
 
     def _parse_side(self, side: str) -> Side:
         if side not in ("left", "right"):
@@ -448,19 +485,120 @@ class OpenArmSkillService:
 
         return self._run_exclusive("execute_grasp", _do)
 
+    def _prepare_openarm_grasp_candidates(
+        self,
+        raw_candidates: list[dict[str, Any]],
+        *,
+        q_left: np.ndarray,
+        q_right: np.ndarray,
+        tip_backoff_m: float = 0.020,
+        min_approach_neg_z: float = 0.35,
+        target_center_base: np.ndarray | None = None,
+    ) -> list[dict[str, Any]]:
+        """Convert camera-frame GraspGen-X proposals into OpenArm-ranked base-frame candidates.
+
+        Applies physical fingertip-to-hand_tcp backoff, OpenArm forward-down approach-cone
+        scoring, and 180-degree parallel-jaw Z-symmetry expansion for higher Mink IK feasibility.
+        """
+        from .openarm_model import matrix_to_quat_wxyz
+
+        if not (math.isfinite(tip_backoff_m) and 0.0 <= tip_backoff_m <= 0.06):
+            raise ValueError(f"tip_backoff_m out of safe range [0.0, 0.06]: {tip_backoff_m}")
+
+        ideal_az = np.array([0.35, 0.0, -0.937], dtype=np.float64)
+        ideal_az /= float(np.linalg.norm(ideal_az))
+        z_flip = np.diag([-1.0, -1.0, 1.0])
+
+        scored: list[tuple[bool, float, dict[str, Any]]] = []
+        for idx, item in enumerate(raw_candidates):
+            cand = GraspCandidate.from_dict(item, index=idx)
+            pose_b = (
+                self.calibration.camera_pose_to_base(
+                    cand.frame,
+                    cand.to_pose(),
+                    kinematics=self.kinematics,
+                    q_left=q_left,
+                    q_right=q_right,
+                )
+                if cand.frame != "base"
+                else cand.to_pose()
+            )
+            pos_pinch = pose_b.position
+            rot = pose_b.rotation
+            az = rot[:, 2]
+            pos_tcp = pos_pinch - float(tip_backoff_m) * az
+            align = float(np.dot(az, ideal_az))
+            d_xy = (
+                float(np.linalg.norm(pos_pinch[:2] - target_center_base[:2]))
+                if target_center_base is not None
+                else 0.0
+            )
+            passes_gate = bool(
+                az[2] <= -min_approach_neg_z and (target_center_base is None or d_xy <= 0.09)
+            )
+            base_score = float(cand.score) + 0.55 * align - 4.0 * max(0.0, d_xy - 0.015)
+
+            for flip in (0, 1):
+                rf = rot if flip == 0 else rot @ z_flip
+                entry = {
+                    "candidate_id": f"{cand.candidate_id}_f{flip}",
+                    "frame": "base",
+                    "position": pos_tcp.tolist(),
+                    "quat_wxyz": matrix_to_quat_wxyz(rf).tolist(),
+                    "width_m": float(cand.width_m),
+                    "score": base_score,
+                }
+                scored.append((passes_gate, base_score, entry))
+
+        scored.sort(key=lambda t: (t[0], t[1]), reverse=True)
+        return [entry for _, _, entry in scored]
+
+    def _estimate_bbox_center_base(
+        self,
+        frame: Any,
+        depth_bbox: list[int],
+        *,
+        q_left: np.ndarray,
+        q_right: np.ndarray,
+    ) -> np.ndarray | None:
+        """Estimate 3D median target centroid in base frame from a cropped depth bbox."""
+        x1, y1, x2, y2 = depth_bbox
+        patch = frame.depth_mm[y1:y2, x1:x2].astype(np.float64) * 1e-3
+        ys, xs = np.nonzero((patch > 0.25) & (patch < 1.25))
+        if len(xs) < 20:
+            return None
+        z = patch[ys, xs]
+        x = (xs + x1 - float(frame.cx)) * z / float(frame.fx)
+        y = (ys + y1 - float(frame.cy)) * z / float(frame.fy)
+        pt_cam = np.array(
+            [float(np.median(x)), float(np.median(y)), float(np.median(z))], dtype=np.float64
+        )
+        return self.calibration.camera_points_to_base(
+            "agent", pt_cam, kinematics=self.kinematics, q_left=q_left, q_right=q_right
+        )
+
     def perceive_and_grasp(self, params: dict[str, Any]) -> dict[str, Any]:
         """Capture agent-only D455 RGB-D -> 4090 GraspGen-X -> IK/collision plan (and optional execute)."""
-        from .agent_rgbd import capture_agent_rgbd
+        from .agent_rgbd import (
+            DEFAULT_RGB_TO_DEPTH_SHIFT_UV,
+            capture_agent_rgbd,
+            rgb_bbox_to_depth_bbox,
+        )
         from .graspgen_client import GraspGenClient
 
         serial = str(params.get("serial", "251643060089"))
         graspgen_url = str(params.get("graspgen_url", "http://127.0.0.1:8816"))
         bbox_xyxy = params.get("bbox_xyxy")
-        num_grasps = int(params.get("num_grasps", 128))
-        topk = int(params.get("topk", 20))
+        bbox_in_depth = bool(params.get("bbox_in_depth_frame", False))
+        num_grasps = int(params.get("num_grasps", 200))
+        topk = int(params.get("topk", 60))
+        tip_backoff_m = float(params.get("tip_backoff_m", 0.020))
+        desk_top_z = params.get("desk_top_z")
         execute = bool(params.get("execute", False))
         side_req = str(params.get("side", "auto")).lower()
         debug_img = params.get("debug_image_path")
+        default_col_filter = bbox_xyxy is None
+        collision_filter = bool(params.get("collision_filter", default_col_filter))
 
         intr_dict = None
         if "agent" in self.calibration.cameras and self.calibration.cameras["agent"].intrinsics is not None:
@@ -468,20 +606,28 @@ class OpenArmSkillService:
             intr_dict = {"fx": ci.fx, "fy": ci.fy, "cx": ci.cx, "cy": ci.cy}
 
         frame = capture_agent_rgbd(serial=serial, with_rgb=bool(debug_img), intrinsics=intr_dict)
+        h, w = frame.depth_mm.shape
+        if bbox_xyxy is None:
+            depth_bbox = None
+        elif bbox_in_depth:
+            depth_bbox = rgb_bbox_to_depth_bbox(bbox_xyxy, w, h, shift_uv=(0, 0))
+        else:
+            depth_bbox = rgb_bbox_to_depth_bbox(bbox_xyxy, w, h, DEFAULT_RGB_TO_DEPTH_SHIFT_UV)
+
         client = GraspGenClient(base_url=graspgen_url)
         infer = client.infer_from_rgbd(
             frame,
-            bbox_xyxy=bbox_xyxy,
+            bbox_xyxy=depth_bbox,
             num_grasps=num_grasps,
             topk=topk,
-            collision_filter=bool(params.get("collision_filter", True)),
+            collision_filter=collision_filter,
             camera_role="agent",
         )
-        candidates = infer.get("candidates") or []
-        if debug_img and frame.rgb is not None and candidates:
-            self._save_grasp_debug_overlay(frame, candidates[:5], Path(str(debug_img)))
+        raw_candidates = infer.get("candidates") or []
+        if debug_img and frame.rgb is not None and raw_candidates:
+            self._save_grasp_debug_overlay(frame, raw_candidates[:5], Path(str(debug_img)))
 
-        if not candidates:
+        if not raw_candidates:
             return {
                 "ok": False,
                 "executed": False,
@@ -489,64 +635,123 @@ class OpenArmSkillService:
                 "inference": infer,
             }
 
-        sides_to_try: list[Side] = ["right", "left"] if side_req == "auto" else [self._parse_side(side_req)]
-        best_side: Side | None = None
-        best_plan: MultiStagePlan | None = None
-        best_summary: dict[str, Any] | None = None
-        last_summary: dict[str, Any] | None = None
+        sides_to_try: list[Side] = (
+            ["right", "left"] if side_req == "auto" else [self._parse_side(side_req)]
+        )
+        infer_meta = {k: v for k, v in infer.items() if k != "candidates"}
 
-        for s_try in sides_to_try:
-            plan_params = dict(params)
-            plan_params["side"] = s_try
-            plan_params["candidates"] = candidates
-            gplan, summary = self.plan_grasp(plan_params)
-            last_summary = summary
-            if gplan.success and (best_plan is None or gplan.selected_score > best_plan.selected_score):
-                best_side = s_try
-                best_plan = gplan
-                best_summary = summary
-
-        if best_plan is None or best_summary is None or best_side is None:
-            return {
-                "ok": False,
-                "executed": False,
-                "reason": (last_summary or {}).get("plan", {}).get("reason", "NO_FEASIBLE_GRASP"),
-                "inference": {k: v for k, v in infer.items() if k != "candidates"},
-                "candidate_count": len(candidates),
-                "top_candidate_cam": candidates[0],
-                "plan": (last_summary or {}).get("plan"),
-            }
+        def _plan_best(
+            st_cur: Any,
+        ) -> tuple[Side | None, MultiStagePlan | None, dict[str, Any] | None, dict[str, Any] | None, int]:
+            target_center = (
+                self._estimate_bbox_center_base(
+                    frame, depth_bbox, q_left=st_cur.q_left, q_right=st_cur.q_right
+                )
+                if depth_bbox is not None
+                else None
+            )
+            cands = self._prepare_openarm_grasp_candidates(
+                raw_candidates,
+                q_left=st_cur.q_left,
+                q_right=st_cur.q_right,
+                tip_backoff_m=tip_backoff_m,
+                target_center_base=target_center,
+            )
+            best_s: Side | None = None
+            best_p: MultiStagePlan | None = None
+            best_sum: dict[str, Any] | None = None
+            last_sum: dict[str, Any] | None = None
+            for s_try in sides_to_try:
+                plan_params = dict(params)
+                plan_params["side"] = s_try
+                plan_params["candidates"] = cands[:48]
+                gplan, summary = self.plan_grasp(plan_params)
+                last_sum = summary
+                if gplan.success and (best_p is None or gplan.selected_score > best_p.selected_score):
+                    best_s, best_p, best_sum = s_try, gplan, summary
+            return best_s, best_p, best_sum, last_sum, len(cands)
 
         if not execute:
+            prev_station = self.checker.station
+            try:
+                if desk_top_z is not None:
+                    self.update_station({"desk_top_z": desk_top_z})
+                best_side, best_plan, best_summary, last_summary, cand_n = _plan_best(
+                    self.backend.get_state()
+                )
+            finally:
+                if desk_top_z is not None:
+                    with self._exec_lock:
+                        self.checker.station = prev_station
+            if best_plan is None or best_summary is None or best_side is None:
+                return {
+                    "ok": False,
+                    "executed": False,
+                    "reason": (last_summary or {}).get("plan", {}).get("reason", "NO_FEASIBLE_GRASP"),
+                    "inference": infer_meta,
+                    "candidate_count": cand_n,
+                    "top_candidate_cam": raw_candidates[0],
+                    "plan": (last_summary or {}).get("plan"),
+                }
             return {
                 "ok": True,
                 "executed": False,
                 "selected_side": best_side,
-                "inference": {k: v for k, v in infer.items() if k != "candidates"},
-                "candidate_count": len(candidates),
+                "inference": infer_meta,
+                "candidate_count": cand_n,
                 "plan": best_summary["plan"],
             }
 
-        exec_params = dict(params)
-        exec_params["side"] = best_side
-        exec_params["candidates"] = candidates
-        exec_res = self.execute_grasp(exec_params)
-        exec_res["selected_side"] = best_side
-        exec_res["inference"] = {k: v for k, v in infer.items() if k != "candidates"}
-        return exec_res
+        if desk_top_z is not None:
+            self.update_station({"desk_top_z": desk_top_z})
+
+        def _do(name: str) -> dict[str, Any]:
+            best_side, best_plan, best_summary, last_summary, cand_n = _plan_best(
+                self.backend.get_state()
+            )
+            if best_plan is None or best_summary is None or best_side is None:
+                return {
+                    "ok": False,
+                    "executed": False,
+                    "reason": (last_summary or {}).get("plan", {}).get("reason", "NO_FEASIBLE_GRASP"),
+                    "inference": infer_meta,
+                    "candidate_count": cand_n,
+                    "top_candidate_cam": raw_candidates[0],
+                    "plan": (last_summary or {}).get("plan"),
+                }
+            exec_res = self._execute_phases_locked(
+                name, [(p.name, p.trajectory, p.stop_on_contact_n) for p in best_plan.phases]
+            )
+            st_after = self.backend.get_state()
+            grip_frac = st_after.gripper_left if best_side == "left" else st_after.gripper_right
+            grip_w_m = self.kinematics.open_frac_to_width_m(grip_frac)
+            exec_res["selected_side"] = best_side
+            exec_res["gripper_width_m"] = round(float(grip_w_m), 4)
+            exec_res["grasp_held"] = bool(exec_res.get("ok") and grip_w_m > 0.004)
+            exec_res["plan"] = best_summary["plan"]
+            exec_res["inference"] = infer_meta
+            return exec_res
+
+        return self._run_exclusive("perceive_grasp", _do)
 
     @staticmethod
     def _save_grasp_debug_overlay(frame: Any, candidates: list[dict[str, Any]], out_path: Path) -> None:
         import cv2
+
+        from .agent_rgbd import DEFAULT_RGB_TO_DEPTH_SHIFT_UV
         from .openarm_model import quat_wxyz_to_matrix
 
         img = cv2.cvtColor(frame.rgb, cv2.COLOR_RGB2BGR)
         fx, fy, cx, cy = frame.fx, frame.fy, frame.cx, frame.cy
+        du, dv = DEFAULT_RGB_TO_DEPTH_SHIFT_UV
 
         def proj(pt: np.ndarray) -> tuple[int, int] | None:
             if pt[2] <= 0.05:
                 return None
-            return (int(round(pt[0] * fx / pt[2] + cx)), int(round(pt[1] * fy / pt[2] + cy)))
+            return (
+                round(float(pt[0] * fx / pt[2] + cx)) - du,
+                round(float(pt[1] * fy / pt[2] + cy)) - dv,
+            )
 
         for rank, c in enumerate(candidates):
             p = np.asarray(c["position"], dtype=np.float64)
@@ -783,6 +988,8 @@ def create_skill_http_server(
                     self._send_json(
                         HTTPStatus.OK, {"ok": True, "cameras": service.calibration.to_dict()}
                     )
+                elif path == "/api/station":
+                    self._send_json(HTTPStatus.OK, service.get_station())
                 elif path.startswith("/api/camera/") and path.endswith(".jpg"):
                     role = path[len("/api/camera/") : -len(".jpg")]
                     jpg = service.backend.capture_camera_jpeg(role)
@@ -835,6 +1042,8 @@ def create_skill_http_server(
                     res = service.add_obstacle(body)
                 elif path == "/api/obstacles/clear":
                     res = service.clear_obstacles()
+                elif path == "/api/station":
+                    res = service.update_station(body)
                 else:
                     self._send_json(
                         HTTPStatus.NOT_FOUND, {"ok": False, "error": f"Unknown path {path}"}

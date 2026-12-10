@@ -884,6 +884,10 @@ class OpenArmMotionPlanner:
                 wps = [q0]
                 if low_over_desk:
                     w_lift = q0.copy()
+                    if side == "left":
+                        w_lift[1] = min(float(q0[1]), math.radians(-14.0))
+                    else:
+                        w_lift[1] = max(float(q0[1]), math.radians(14.0))
                     w_lift[3] = max(float(q0[3]), math.radians(92.0))
                     w_lift[5] = 0.0
                     w_lift[6] = 0.0
@@ -911,6 +915,10 @@ class OpenArmMotionPlanner:
             wps = [q0]
             if low_over_desk:
                 w_lift = q0.copy()
+                if side == "left":
+                    w_lift[1] = min(float(q0[1]), math.radians(-14.0))
+                else:
+                    w_lift[1] = max(float(q0[1]), math.radians(14.0))
                 w_lift[3] = max(float(q0[3]), math.radians(92.0))
                 w_lift[5] = 0.0
                 w_lift[6] = 0.0
@@ -956,15 +964,26 @@ class OpenArmMotionPlanner:
         if low_r:
             lifting_sides.add("right")
 
+        # Allow smooth outward escape if q_start drifted slightly into soft safety margin (>=6 mm clear)
+        start_rep = self.checker.check_state(ql0, qr0)
+        start_clear = min(start_rep.min_desk_clearance_m, start_rep.min_self_clearance_m)
+        escape_margin = (
+            max(0.005, start_clear - 0.001)
+            if (start_rep.collision and start_clear >= 0.006)
+            else None
+        )
+
         stride = max(1, int(self.rate_hz // 50))
         min_desk = math.inf
         min_self = math.inf
         min_obs = math.inf
         for s in samples[::stride] + ([samples[-1]] if samples else []):
             in_lift = bool(lifting_sides) and s.t_s <= seg0_dur + 1e-6
+            in_escape = escape_margin is not None and s.t_s <= 0.6 and s is not samples[-1]
             rep = self.checker.check_state(
                 s.q_left,
                 s.q_right,
+                margin_m=escape_margin if in_escape else None,
                 allow_tcp_near_desk_m=0.030 if in_lift else 0.0,
                 allow_tcp_near_desk_sides=lifting_sides if in_lift else None,
             )

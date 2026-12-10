@@ -3,7 +3,6 @@
 from __future__ import annotations
 
 import argparse
-from .remote_inference import INFERENCE_PROFILES
 import json
 import sys
 from collections.abc import Sequence
@@ -23,6 +22,7 @@ from .collection.v21 import export_v21_dataset
 from .configuration import ConfigError, load_system_config
 from .contracts import RobotDescription, robot_description
 from .hardware_check import inspect_hardware, print_hardware_report
+from .remote_inference import INFERENCE_PROFILES
 
 DEFAULT_COLLECTION_CONFIG = Path("configs/collection/default.toml")
 RIGHT_ONLY_COLLECTION_CONFIG = Path("configs/collection/right_only.toml")

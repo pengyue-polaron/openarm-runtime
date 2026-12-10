@@ -133,16 +133,22 @@ MCP_TOOLS: list[dict[str, Any]] = [
     {
         "name": "robot_perceive_grasp",
         "description": (
-            "Capture live agent-view D455 RGB-D, run remote RTX 4090 GraspGen-X for 6-DoF grasp proposals, "
-            "and filter/plan (or execute) a collision-free multi-stage grasp."
+            "Capture live agent-view D455 RGB-D, run remote RTX 4090 GraspGen-X for 6-DoF grasp proposals "
+            "with OpenArm approach-cone ranking and fingertip offset, and plan (or execute) a collision-free grasp."
         ),
         "inputSchema": {
             "type": "object",
             "properties": {
                 "side": {"type": "string", "enum": ["auto", "left", "right"], "default": "auto"},
-                "bbox_xyxy": {"type": "array", "items": {"type": "integer"}, "minItems": 4, "maxItems": 4},
+                "bbox_xyxy": {"type": "array", "items": {"type": "integer"}, "minItems": 4, "maxItems": 4, "description": "Target [x1, y1, x2, y2] in raw agent RGB pixels (matching robot_observe_scene)."},
+                "bbox_in_depth_frame": {"type": "boolean", "default": False},
+                "debug_image_path": {"type": "string"},
+                "desk_top_z": {"type": "number", "description": "Optional measured support surface height in base frame (m)."},
+                "tip_backoff_m": {"type": "number", "default": 0.020},
+                "close_open_frac": {"type": "number", "default": 0.0},
+                "collision_filter": {"type": "boolean"},
                 "execute": {"type": "boolean", "default": False},
-                "speed_scale": {"type": "number", "default": 0.75},
+                "speed_scale": {"type": "number", "default": 0.70},
             },
         },
     },
@@ -231,6 +237,17 @@ MCP_TOOLS: list[dict[str, Any]] = [
         },
     },
     {
+        "name": "robot_set_station",
+        "description": "Read or update physical station bounds (such as measured tabletop/tray desk_top_z in meters).",
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "desk_top_z": {"type": "number"},
+                "safety_margin_m": {"type": "number"},
+            },
+        },
+    },
+    {
         "name": "robot_stop",
         "description": "Immediately abort any in-flight robot motion.",
         "inputSchema": {"type": "object", "properties": {}},
@@ -288,6 +305,8 @@ class _HttpSkillProxy:
             return self._call("POST", "/api/skill/ready", args)
         if tool_name == "robot_go_park":
             return self._call("POST", "/api/skill/park", args)
+        if tool_name == "robot_set_station":
+            return self._call("POST", "/api/station", args) if args else self._call("GET", "/api/station")
         if tool_name == "robot_stop":
             return self._call("POST", "/api/skill/stop", {})
         if tool_name == "robot_manage_obstacles":
@@ -334,6 +353,8 @@ def dispatch_local_tool(
         return service.go_ready(speed_scale=float(args.get("speed_scale", 0.8)))
     if tool_name == "robot_go_park":
         return service.go_park(speed_scale=float(args.get("speed_scale", 0.8)))
+    if tool_name == "robot_set_station":
+        return service.update_station(args) if args else service.get_station()
     if tool_name == "robot_stop":
         return service.stop()
     if tool_name == "robot_manage_obstacles":

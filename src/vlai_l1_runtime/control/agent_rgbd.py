@@ -7,6 +7,7 @@ stdlib V4L2 Z16 ioctl/mmap for 16-bit millimeter depth plus OpenCV V4L2 YUYV RGB
 from __future__ import annotations
 
 import base64
+import contextlib
 import fcntl
 import mmap
 import os
@@ -15,7 +16,6 @@ import struct
 import subprocess
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Any
 
 import numpy as np
 
@@ -30,6 +30,9 @@ VIDIOC_STREAMOFF = 0x40045613
 
 # RealSense D455 640x480 nominal factory intrinsics (refined when hand-eye calibration has intrinsics)
 DEFAULT_D455_INTRINSICS = {"fx": 385.0, "fy": 385.0, "cx": 320.0, "cy": 240.0}
+# Empirically calibrated D455 V4L2 Z16 depth <-> YUYV RGB pixel offset:
+# warp RGB by (+du, +dv) to align RGB onto depth pixels; shift depth-projected (u, v) by (-du, -dv) for RGB overlay.
+DEFAULT_RGB_TO_DEPTH_SHIFT_UV: tuple[int, int] = (40, -8)
 
 
 @dataclass
@@ -46,6 +49,51 @@ class AgentRgbdFrame:
 
     def depth_b64(self) -> str:
         return base64.b64encode(np.ascontiguousarray(self.depth_mm, dtype=np.uint16).tobytes()).decode("ascii")
+
+    def aligned_rgb(
+        self, shift_uv: tuple[int, int] = DEFAULT_RGB_TO_DEPTH_SHIFT_UV
+    ) -> np.ndarray | None:
+        """Return RGB warped into the Z16 depth pixel grid."""
+        if self.rgb is None:
+            return None
+        return align_rgb_to_depth(self.rgb, shift_uv=shift_uv)
+
+
+def align_rgb_to_depth(
+    rgb: np.ndarray,
+    shift_uv: tuple[int, int] = DEFAULT_RGB_TO_DEPTH_SHIFT_UV,
+) -> np.ndarray:
+    """Warp V4L2 RGB frame onto the D455 Z16 depth pixel coordinate grid."""
+    import cv2
+
+    du, dv = shift_uv
+    h, w = rgb.shape[:2]
+    mat = np.float32([[1.0, 0.0, float(du)], [0.0, 1.0, float(dv)]])
+    return cv2.warpAffine(rgb, mat, (w, h))
+
+
+def rgb_bbox_to_depth_bbox(
+    bbox_xyxy: list[int] | tuple[int, int, int, int],
+    width: int,
+    height: int,
+    shift_uv: tuple[int, int] = DEFAULT_RGB_TO_DEPTH_SHIFT_UV,
+) -> list[int]:
+    """Convert an RGB-pixel [x1, y1, x2, y2] bbox into the D455 depth pixel grid."""
+    if len(bbox_xyxy) != 4:
+        raise ValueError(f"bbox_xyxy must have 4 elements, got {len(bbox_xyxy)}")
+    du, dv = shift_uv
+    x1, y1, x2, y2 = (int(v) for v in bbox_xyxy)
+    if x2 <= x1 or y2 <= y1:
+        raise ValueError(f"Invalid empty/inverted bbox_xyxy: {bbox_xyxy}")
+    dx1 = max(0, x1 + du)
+    dy1 = max(0, y1 + dv)
+    dx2 = min(width, x2 + du)
+    dy2 = min(height, y2 + dv)
+    if dx2 <= dx1 or dy2 <= dy1:
+        raise ValueError(
+            f"bbox_xyxy {bbox_xyxy} falls outside {width}x{height} depth FOV after shift {shift_uv}"
+        )
+    return [dx1, dy1, dx2, dy2]
 
 
 def _enum_fourccs(dev_path: str) -> list[str]:
@@ -145,10 +193,8 @@ def capture_v4l2_z16(dev_path: str, width: int = 640, height: int = 480, warmup:
         return frame
     finally:
         if streaming:
-            try:
+            with contextlib.suppress(OSError):
                 fcntl.ioctl(fd, VIDIOC_STREAMOFF, struct.pack("I", 1))
-            except OSError:
-                pass
         for _, mm in bufs:
             mm.close()
         os.close(fd)

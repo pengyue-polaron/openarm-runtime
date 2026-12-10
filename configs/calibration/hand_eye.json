@@ -5,9 +5,19 @@
     "agent": {
       "role": "agent",
       "parent_frame": "base",
-      "position": [0.942, 0.0, 0.616],
-      "quat_wxyz": [0.393463, -0.587526, -0.587526, 0.393463],
-      "calibrated": false,
+      "position": [
+        0.565007,
+        -0.238156,
+        0.740202
+      ],
+      "quat_wxyz": [
+        0.144598,
+        -0.736033,
+        -0.649123,
+        0.126437
+      ],
+      "calibrated": true,
+      "note": "Plane+URDF-landmark calibrated (yaw=-7.2deg, z_desk=0.008m)",
       "intrinsics": {
         "width": 640,
         "height": 480,
@@ -15,15 +25,24 @@
         "fy": 385.0,
         "cx": 320.0,
         "cy": 240.0
-      },
-      "note": "Nominal desk-far-edge D455 pose from station CAD; refine with ChArUco solve_eye_to_hand()."
+      }
     },
     "wrist_left": {
       "role": "wrist_left",
       "parent_frame": "xarm_left_hand",
-      "position": [0.045, 0.0, 0.035],
-      "quat_wxyz": [0.707107, 0.0, 0.0, 0.707107],
+      "position": [
+        0.045,
+        0.0,
+        0.035
+      ],
+      "quat_wxyz": [
+        0.707107,
+        0.0,
+        0.0,
+        0.707107
+      ],
       "calibrated": false,
+      "note": "Nominal left wrist D405 mount relative to xarm_left_hand.",
       "intrinsics": {
         "width": 640,
         "height": 480,
@@ -31,15 +50,24 @@
         "fy": 425.0,
         "cx": 320.0,
         "cy": 240.0
-      },
-      "note": "Nominal left wrist D405 mount relative to xarm_left_hand."
+      }
     },
     "wrist_right": {
       "role": "wrist_right",
       "parent_frame": "xarm_right_hand",
-      "position": [0.045, 0.0, 0.035],
-      "quat_wxyz": [0.707107, 0.0, 0.0, 0.707107],
+      "position": [
+        0.045,
+        0.0,
+        0.035
+      ],
+      "quat_wxyz": [
+        0.707107,
+        0.0,
+        0.0,
+        0.707107
+      ],
       "calibrated": false,
+      "note": "Nominal right wrist D405 mount relative to xarm_right_hand.",
       "intrinsics": {
         "width": 640,
         "height": 480,
@@ -47,8 +75,7 @@
         "fy": 425.0,
         "cx": 320.0,
         "cy": 240.0
-      },
-      "note": "Nominal right wrist D405 mount relative to xarm_right_hand."
+      }
     }
   }
 }
