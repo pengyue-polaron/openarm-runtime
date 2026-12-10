@@ -154,6 +154,35 @@ class L1OperatorPanelAdapter:
     def build_launch(self, workflow: str, values: dict[str, Any]) -> WorkflowLaunch:
         if not isinstance(values, dict):
             raise ValueError("workflow values must be an object")
+        if workflow == "teleop":
+            side = str(values.get("side", "both")).strip().lower()
+            if side not in {"both", "left", "right"}:
+                raise ValueError("teleop side must be both, left, or right")
+            from .configuration import load_system_config
+            from .teleoperation.openarm_oss import (
+                DEFAULT_OPENARM_BIN,
+                DEFAULT_OPENARM_BRINGUP,
+                DEFAULT_OPENARM_CONFIG,
+            )
+
+            sys_cfg = load_system_config(self.collection_config.system.path)
+            ft_flag = "" if sys_cfg.ft_sensor.enabled else " --no-right-ft"
+            cmd_line = (
+                "sudo install -d -m 0777 /run/vlai-l1 && "
+                f"{DEFAULT_OPENARM_BRINGUP} && "
+                f"exec sudo {DEFAULT_OPENARM_BIN} "
+                f"--config {DEFAULT_OPENARM_CONFIG} "
+                f"--side {side} --mode teleop "
+                f"--home-first --park-on-exit{ft_flag} "
+                f"--vl1s-socket {sys_cfg.teleoperation.state_socket_path} "
+                f"--control-socket /run/vlai-l1/openarm-control.sock "
+                f"--rt-priority {sys_cfg.teleoperation.rt_priority}"
+            )
+            return WorkflowLaunch(
+                "teleop",
+                f"teleop:{side}",
+                ("bash", "-euo", "pipefail", "-c", cmd_line),
+            )
         if workflow == "camera":
             if set(values) != {"action"} or values["action"] not in {"start", "stop"}:
                 raise ValueError("camera workflow requires action start or stop")

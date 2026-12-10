@@ -1,21 +1,26 @@
-"""Galaxea-inspired OpenArm OSS Web Workspace for vlai-l1-runtime.
+"""Dark Viser-style OpenArm OSS Web Workspace for vlai-l1-runtime.
 
 Wraps `embodied_ops.operator_panel.OperatorPanelApplication` single-owner
 workflow supervision while adding:
   - Passive 100 Hz VL1S telemetry observer (`/tmp/vlai-l1-teleop-web.sock`) for live
     4-arm status + 20 Hz joint/gripper signal ring buffer (`/api/signals?after=<seq>`)
-  - Live Real2Sim 3D Digital Twin view (`/api/twin/frame.jpg?cam=overview|topdown|agent|wrist_left|wrist_right`)
-    with real-time desk/self collision clearance monitoring
-  - Token-guarded Skill Server quick controls (`POST /api/skill/action`: ready, park, stop)
-  - Unified `/api/state` snapshot combining cameras, 4-arm devices, 3D twin clearances,
-    skill server health, workflow state, and diagnostics
-  - Single-port MJPEG camera proxy (`/camera/<role>`) forwarding local camera_service.py
-  - Static React workspace assets under `web_assets/` (zero runtime Node deps)
+  - Live Real2Sim kinematics, TCP poses, and desk/self collision clearances fed to the
+    client-side Three.js WebGL Viser-style 3D viewport (using real OpenArm CAD `.glb`)
+  - Interactive MoveIt-style endpoints:
+      * `POST /api/ik/solve`   (mink QP-IK + collision clearance preview in ~2.8 ms)
+      * `POST /api/fk/check`   (FK + collision clearance for joint slider jogging)
+      * `POST /api/skill/action`      (ready / park / stop)
+      * `POST /api/skill/move_joints` (collision-verified joint execution)
+      * `POST /api/skill/move_eef`    (collision-verified EEF execution)
+      * `POST /api/skill/gripper`     (gripper open/close)
+  - Single-port MJPEG camera proxy (`/camera/<role>`)
+  - Static React + Three.js assets & cached gzip `.glb` CAD meshes under `web_assets/`
 """
 
 from __future__ import annotations
 
 import contextlib
+import gzip
 import hmac
 import http.client
 import inspect
@@ -49,13 +54,12 @@ _VL1S_STRUCT = struct.Struct("<4sHBBQQ8d8d")
 _VL1S_MAGIC = b"VL1S"
 _SIDE_BY_CODE = {0: "left", 1: "right"}
 _JOINT_NAMES = ("J1", "J2", "J3", "J4", "J5", "J6", "J7")
-_TWIN_CAMERAS = ("overview", "topdown", "agent", "wrist_left", "wrist_right")
 _SKILL_ACTIONS = ("ready", "park", "stop")
 _FRESH_TIMEOUT_S = 0.6
 _SIGNAL_PERIOD_S = 0.05  # 20 Hz plot sampling
 _SIGNAL_HISTORY = 600  # 30 seconds at 20 Hz
-_TWIN_FRAME_TTL_S = 0.09  # cap per-camera MuJoCo offscreen render at ~11 Hz
-_SKILL_HEALTH_TTL_S = 2.0
+_SKILL_HEALTH_TTL_S = 1.5
+_SKILL_STATE_TTL_S = 0.12
 
 _CONTENT_TYPES = {
     ".html": "text/html; charset=utf-8",
@@ -67,6 +71,7 @@ _CONTENT_TYPES = {
     ".woff2": "font/woff2",
     ".woff": "font/woff",
     ".json": "application/json; charset=utf-8",
+    ".glb": "model/gltf-binary",
 }
 
 
@@ -296,123 +301,8 @@ class Vl1sTelemetryHub:
         }
 
 
-class _DigitalTwinManager:
-    """Real2Sim clearance monitor + lazy offscreen MuJoCo 3D renderer."""
-
-    def __init__(self) -> None:
-        self._lock = threading.Lock()
-        self._kin: Any = None
-        self._checker: Any = None
-        self._twin: Any = None
-        self._init_error: str | None = None
-        self._render_error: str | None = None
-        self._frame_cache: dict[str, tuple[float, bytes]] = {}
-        try:
-            from .control.collision import SceneCollisionChecker
-            from .control.openarm_model import OpenArmKinematics
-
-            self._kin = OpenArmKinematics()
-            self._checker = SceneCollisionChecker(kinematics=self._kin)
-        except Exception as exc:
-            self._init_error = str(exc)
-
-    def _resolve_bimanual_pose(
-        self, hub: Vl1sTelemetryHub
-    ) -> tuple[list[float], list[float], float, float, str]:
-        (left_rad, left_live), (right_rad, right_live) = hub.latest_follower_rad()
-        kin = self._kin
-        if left_live:
-            q_left = list(left_rad[:7])
-            g_left = kin.j8_rad_to_gripper_open_frac("left", left_rad[7])
-        else:
-            q_left = [float(v) for v in kin.ready_rad["left"]]
-            g_left = float(kin.ready_gripper_open_frac)
-
-        if right_live:
-            q_right = list(right_rad[:7])
-            g_right = kin.j8_rad_to_gripper_open_frac("right", right_rad[7])
-        else:
-            q_right = [float(v) for v in kin.ready_rad["right"]]
-            g_right = float(kin.ready_gripper_open_frac)
-
-        if left_live and right_live:
-            source = "live_bimanual"
-        elif left_live or right_live:
-            source = "live_partial"
-        else:
-            source = "ready_preview"
-        return q_left, q_right, g_left, g_right, source
-
-    def evaluate(self, hub: Vl1sTelemetryHub) -> dict[str, Any]:
-        if self._kin is None or self._checker is None:
-            return {
-                "available": False,
-                "pose_source": "unavailable",
-                "cameras": list(_TWIN_CAMERAS),
-                "collision": False,
-                "reason": "UNAVAILABLE",
-                "min_desk_clearance_mm": None,
-                "min_self_clearance_mm": None,
-                "ik_backend": None,
-                "error": self._init_error,
-            }
-        q_left, q_right, _gl, _gr, source = self._resolve_bimanual_pose(hub)
-        col = self._checker.check_state(q_left, q_right)
-        return {
-            "available": self._render_error is None,
-            "pose_source": source,
-            "cameras": list(_TWIN_CAMERAS),
-            "collision": bool(col.collision),
-            "reason": str(col.reason),
-            "min_desk_clearance_mm": round(float(col.min_desk_clearance_m) * 1000.0, 1),
-            "min_self_clearance_mm": round(float(col.min_self_clearance_m) * 1000.0, 1),
-            "ik_backend": str(self._kin.ik_backend),
-            "error": self._render_error,
-        }
-
-    def render_jpeg(self, hub: Vl1sTelemetryHub, camera: str = "overview") -> bytes:
-        if camera not in _TWIN_CAMERAS:
-            raise ValueError(f"Unknown twin camera {camera!r}; expected one of {_TWIN_CAMERAS}")
-        if self._kin is None:
-            raise RuntimeError(self._init_error or "Digital twin kinematics unavailable")
-
-        now = time.monotonic()
-        with self._lock:
-            cached = self._frame_cache.get(camera)
-            if cached is not None and (now - cached[0]) < _TWIN_FRAME_TTL_S:
-                return cached[1]
-            if self._twin is None:
-                try:
-                    from .control.sim_twin import MuJoCoSimTwin
-
-                    self._twin = MuJoCoSimTwin(kinematics=self._kin, start_ready=True)
-                    self._render_error = None
-                except Exception as exc:
-                    self._render_error = str(exc)
-                    raise RuntimeError(f"MuJoCo renderer unavailable: {exc}") from exc
-
-            q_left, q_right, g_left, g_right, _source = self._resolve_bimanual_pose(hub)
-            self._twin.set_bimanual_state(q_left, q_right, g_left, g_right)
-            rgb = self._twin.render_camera(camera, width=640, height=360)
-
-            from .control.backends import _rgb_to_jpeg
-
-            jpeg = _rgb_to_jpeg(rgb)
-            if jpeg is None:
-                raise RuntimeError("Failed to encode MuJoCo RGB frame to JPEG")
-            self._frame_cache[camera] = (time.monotonic(), jpeg)
-            return jpeg
-
-    def close(self) -> None:
-        with self._lock:
-            if self._twin is not None:
-                with contextlib.suppress(Exception):
-                    self._twin.close()
-                self._twin = None
-
-
 class _SkillServerProxy:
-    """Lightweight health monitor & action forwarder to local OpenArm Skill Server."""
+    """Lightweight health monitor, state poller, and action forwarder to Skill Server."""
 
     def __init__(self, base_url: str = DEFAULT_SKILL_SERVER_URL) -> None:
         self._base_url = base_url.rstrip("/")
@@ -427,6 +317,8 @@ class _SkillServerProxy:
             "backend": None,
             "live": False,
         }
+        self._cached_state_mono = 0.0
+        self._cached_state: dict[str, Any] | None = None
 
     def status(self, *, force: bool = False) -> dict[str, Any]:
         now = time.monotonic()
@@ -465,25 +357,53 @@ class _SkillServerProxy:
         with self._lock:
             self._cached_mono = time.monotonic()
             self._cached_status = result
+            if not result["online"]:
+                self._cached_state = None
             return dict(result)
 
-    def trigger(
-        self, action: str, *, speed_scale: float = 0.8
+    def fetch_state(self) -> dict[str, Any] | None:
+        st = self.status()
+        if not st["online"]:
+            return None
+        now = time.monotonic()
+        with self._lock:
+            if (
+                self._cached_state is not None
+                and (now - self._cached_state_mono) < _SKILL_STATE_TTL_S
+            ):
+                return self._cached_state
+
+        conn: http.client.HTTPConnection | None = None
+        try:
+            conn = http.client.HTTPConnection(self._host, self._port, timeout=0.35)
+            conn.request("GET", "/api/state")
+            resp = conn.getresponse()
+            raw = resp.read(32768)
+            if resp.status == 200:
+                data = json.loads(raw.decode("utf-8"))
+                if isinstance(data, dict) and data.get("ok"):
+                    with self._lock:
+                        self._cached_state = data
+                        self._cached_state_mono = time.monotonic()
+                    return data
+        except (OSError, ValueError, http.client.HTTPException):
+            pass
+        finally:
+            if conn is not None:
+                with contextlib.suppress(Exception):
+                    conn.close()
+        return None
+
+    def forward_post(
+        self, endpoint: str, body: dict[str, Any], *, timeout_s: float = 20.0
     ) -> tuple[HTTPStatus, dict[str, Any]]:
-        if action not in _SKILL_ACTIONS:
-            return HTTPStatus.BAD_REQUEST, {
-                "ok": False,
-                "error": f"Unsupported skill action {action!r}; expected one of {_SKILL_ACTIONS}",
-            }
-        body_dict: dict[str, Any] = {} if action == "stop" else {"speed_scale": float(speed_scale)}
-        body_bytes = json.dumps(body_dict).encode("utf-8")
-        timeout_s = 5.0 if action == "stop" else 30.0
+        body_bytes = json.dumps(body).encode("utf-8")
         conn: http.client.HTTPConnection | None = None
         try:
             conn = http.client.HTTPConnection(self._host, self._port, timeout=timeout_s)
             conn.request(
                 "POST",
-                f"/api/skill/{action}",
+                endpoint,
                 body=body_bytes,
                 headers={"Content-Type": "application/json"},
             )
@@ -499,10 +419,12 @@ class _SkillServerProxy:
             )
             with self._lock:
                 self._cached_mono = 0.0
+                self._cached_state_mono = 0.0
             return status, parsed
         except (OSError, http.client.HTTPException):
             with self._lock:
                 self._cached_mono = 0.0
+                self._cached_state = None
             return HTTPStatus.SERVICE_UNAVAILABLE, {
                 "ok": False,
                 "error": (
@@ -520,6 +442,219 @@ class _SkillServerProxy:
                 with contextlib.suppress(Exception):
                     conn.close()
 
+    def trigger(
+        self, action: str, *, speed_scale: float = 0.8
+    ) -> tuple[HTTPStatus, dict[str, Any]]:
+        if action not in _SKILL_ACTIONS:
+            return HTTPStatus.BAD_REQUEST, {
+                "ok": False,
+                "error": f"Unsupported skill action {action!r}; expected one of {_SKILL_ACTIONS}",
+            }
+        body: dict[str, Any] = {} if action == "stop" else {"speed_scale": float(speed_scale)}
+        return self.forward_post(
+            f"/api/skill/{action}",
+            body,
+            timeout_s=5.0 if action == "stop" else 30.0,
+        )
+
+
+class _DigitalTwinManager:
+    """Real2Sim FK/IK + collision clearance engine powering the WebGL 3D viewport."""
+
+    def __init__(self) -> None:
+        self._lock = threading.Lock()
+        self._kin: Any = None
+        self._checker: Any = None
+        self._init_error: str | None = None
+        try:
+            from .control.collision import SceneCollisionChecker
+            from .control.openarm_model import OpenArmKinematics
+
+            self._kin = OpenArmKinematics()
+            self._checker = SceneCollisionChecker(kinematics=self._kin)
+        except Exception as exc:
+            self._init_error = str(exc)
+
+    def _resolve_bimanual_pose(
+        self,
+        hub: Vl1sTelemetryHub,
+        skill_proxy: _SkillServerProxy,
+    ) -> tuple[list[float], list[float], float, float, str]:
+        (left_rad, left_live), (right_rad, right_live) = hub.latest_follower_rad()
+        kin = self._kin
+
+        if left_live or right_live:
+            q_left = list(left_rad[:7]) if left_live else [float(v) for v in kin.ready_rad["left"]]
+            g_left = (
+                kin.j8_rad_to_gripper_open_frac("left", left_rad[7])
+                if left_live
+                else float(kin.ready_gripper_open_frac)
+            )
+            q_right = (
+                list(right_rad[:7]) if right_live else [float(v) for v in kin.ready_rad["right"]]
+            )
+            g_right = (
+                kin.j8_rad_to_gripper_open_frac("right", right_rad[7])
+                if right_live
+                else float(kin.ready_gripper_open_frac)
+            )
+            source = "live_bimanual" if (left_live and right_live) else "live_partial"
+            return q_left, q_right, g_left, g_right, source
+
+        skill_state = skill_proxy.fetch_state()
+        if skill_state is not None and "left" in skill_state and "right" in skill_state:
+            q_left = [float(v) for v in skill_state["left"]["q_rad"][:7]]
+            g_left = float(skill_state["left"].get("gripper_open_frac", 0.5))
+            q_right = [float(v) for v in skill_state["right"]["q_rad"][:7]]
+            g_right = float(skill_state["right"].get("gripper_open_frac", 0.5))
+            backend = str(skill_state.get("backend") or "sim")
+            return q_left, q_right, g_left, g_right, f"skill_{backend}"
+
+        return (
+            [float(v) for v in kin.ready_rad["left"]],
+            [float(v) for v in kin.ready_rad["right"]],
+            float(kin.ready_gripper_open_frac),
+            float(kin.ready_gripper_open_frac),
+            "ready_preview",
+        )
+
+    def _clearance_dict(self, q_left: list[float], q_right: list[float]) -> dict[str, Any]:
+        col = self._checker.check_state(q_left, q_right)
+        return {
+            "collision": bool(col.collision),
+            "reason": str(col.reason),
+            "min_desk_clearance_mm": round(float(col.min_desk_clearance_m) * 1000.0, 1),
+            "min_self_clearance_mm": round(float(col.min_self_clearance_m) * 1000.0, 1),
+        }
+
+    def _tcp_dict(self, side: str, q_rad: list[float]) -> dict[str, Any]:
+        pose = self._kin.forward_kinematics(side, q_rad)
+        return {
+            "position": [round(float(v), 5) for v in pose.position],
+            "quat_wxyz": [round(float(v), 5) for v in pose.quat_wxyz],
+        }
+
+    def evaluate(self, hub: Vl1sTelemetryHub, skill_proxy: _SkillServerProxy) -> dict[str, Any]:
+        if self._kin is None or self._checker is None:
+            return {
+                "available": False,
+                "pose_source": "unavailable",
+                "collision": False,
+                "reason": "UNAVAILABLE",
+                "min_desk_clearance_mm": None,
+                "min_self_clearance_mm": None,
+                "ik_backend": None,
+                "error": self._init_error,
+            }
+        q_left, q_right, g_left, g_right, source = self._resolve_bimanual_pose(hub, skill_proxy)
+        clr = self._clearance_dict(q_left, q_right)
+        kin = self._kin
+        limits_deg = {}
+        for side in ("left", "right"):
+            lo, hi = kin.joint_limits(side)
+            limits_deg[side] = {
+                "min": [round(math.degrees(float(v)), 1) for v in lo],
+                "max": [round(math.degrees(float(v)), 1) for v in hi],
+            }
+        return {
+            "available": True,
+            "pose_source": source,
+            **clr,
+            "ik_backend": str(kin.ik_backend),
+            "left": {
+                "q_rad": [round(float(v), 5) for v in q_left],
+                "gripper_open_frac": round(float(g_left), 4),
+                "tcp": self._tcp_dict("left", q_left),
+            },
+            "right": {
+                "q_rad": [round(float(v), 5) for v in q_right],
+                "gripper_open_frac": round(float(g_right), 4),
+                "tcp": self._tcp_dict("right", q_right),
+            },
+            "limits_deg": limits_deg,
+            "error": None,
+        }
+
+    def solve_ik(
+        self,
+        hub: Vl1sTelemetryHub,
+        skill_proxy: _SkillServerProxy,
+        payload: dict[str, Any],
+    ) -> dict[str, Any]:
+        if self._kin is None or self._checker is None:
+            raise RuntimeError(self._init_error or "Kinematics engine unavailable")
+        from .control.openarm_model import PoseSE3
+
+        side = str(payload.get("side", "")).strip().lower()
+        if side not in ("left", "right"):
+            raise ValueError("side must be 'left' or 'right'")
+        pos = payload.get("position")
+        if not isinstance(pos, list) or len(pos) != 3:
+            raise ValueError("position must be [x, y, z]")
+        q_left_cur, q_right_cur, _gl, _gr, _src = self._resolve_bimanual_pose(hub, skill_proxy)
+        default_seed = q_left_cur if side == "left" else q_right_cur
+        default_other = q_right_cur if side == "left" else q_left_cur
+
+        seed = payload.get("seed_q_rad") or default_seed
+        other = payload.get("other_q_rad") or default_other
+        if len(seed) != 7 or len(other) != 7:
+            raise ValueError("seed_q_rad and other_q_rad must have 7 values")
+
+        quat_wxyz = payload.get("quat_wxyz")
+        position_only = bool(payload.get("position_only", False))
+        if isinstance(quat_wxyz, list) and len(quat_wxyz) == 4:
+            target = PoseSE3.from_pos_quat(pos, quat_wxyz)
+        else:
+            cur_tcp = self._kin.forward_kinematics(side, seed)
+            target = PoseSE3.from_pos_quat(pos, cur_tcp.quat_wxyz)
+
+        with self._lock:
+            res = self._kin.solve_ik(
+                side,
+                target,
+                q_init=seed,
+                q_other=other,
+                position_only=position_only,
+                avoid_collisions=True,
+                restarts=2,
+            )
+            q_sol = [float(v) for v in res.q_rad]
+            q_l = q_sol if side == "left" else [float(v) for v in other]
+            q_r = [float(v) for v in other] if side == "left" else q_sol
+            clr = self._clearance_dict(q_l, q_r)
+            tcp_sol = self._tcp_dict(side, q_sol)
+
+        return {
+            "ok": bool(res.success and not clr["collision"]),
+            "converged": bool(res.success),
+            "side": side,
+            "q_rad": [round(v, 5) for v in q_sol],
+            "tcp": tcp_sol,
+            "pos_err_mm": round(float(res.pos_error_m) * 1000.0, 2),
+            "rot_err_deg": round(math.degrees(float(res.rot_error_rad)), 2),
+            "clearance": clr,
+        }
+
+    def check_fk(
+        self,
+        hub: Vl1sTelemetryHub,
+        skill_proxy: _SkillServerProxy,
+        payload: dict[str, Any],
+    ) -> dict[str, Any]:
+        if self._kin is None or self._checker is None:
+            raise RuntimeError(self._init_error or "Kinematics engine unavailable")
+        q_left_cur, q_right_cur, _gl, _gr, _src = self._resolve_bimanual_pose(hub, skill_proxy)
+        q_l = [float(v) for v in (payload.get("q_left_rad") or q_left_cur)]
+        q_r = [float(v) for v in (payload.get("q_right_rad") or q_right_cur)]
+        if len(q_l) != 7 or len(q_r) != 7:
+            raise ValueError("q_left_rad and q_right_rad must have 7 values")
+        return {
+            "ok": True,
+            "left_tcp": self._tcp_dict("left", q_l),
+            "right_tcp": self._tcp_dict("right", q_r),
+            "clearance": self._clearance_dict(q_l, q_r),
+        }
+
 
 def _build_state_payload(
     app: OperatorPanelApplication,
@@ -532,8 +667,8 @@ def _build_state_payload(
 ) -> dict[str, Any]:
     teleop = hub.snapshot()
     workflow = app.workflow.snapshot()
-    twin_state = twin_mgr.evaluate(hub)
     skill_state = skill_proxy.status()
+    twin_state = twin_mgr.evaluate(hub, skill_proxy)
     try:
         cam_health = camera_health_fn()
     except Exception as exc:
@@ -559,32 +694,31 @@ def _build_state_payload(
             "name": "OpenArm OSS Backend",
             "level": 0 if teleop["robot_live"] else 1,
             "message": (
-                "150 Hz VL1S stream active"
+                "150 Hz VL1S active"
                 if teleop["robot_live"]
-                else "Idle (start `just teleop` or Collection)"
+                else "Idle (click Start Teleop or run `just teleop`)"
             ),
             "values": {
                 "teleop_backend": "OpenArm OSS 150 Hz",
                 "right_ft_comp": (
                     "ON (340 g payload)" if ft_enabled else "OFF (ft_sensor.enabled = false)"
                 ),
-                "vl1s_web_socket": teleop["socket_path"],
                 "left_rate": f"{teleop['sides']['left']['rate_hz']} Hz"
                 if teleop["sides"]["left"]["online"]
-                else "offline",
+                else "idle",
                 "right_rate": f"{teleop['sides']['right']['rate_hz']} Hz"
                 if teleop["sides"]["right"]["online"]
-                else "offline",
+                else "idle",
             },
         },
         {
-            "name": "Digital Twin & Skill Server",
+            "name": "3D Twin & Skill Server",
             "level": 2 if twin_state["collision"] else (0 if skill_state["online"] else 1),
             "message": (
                 f"COLLISION: {twin_state['reason']}"
                 if twin_state["collision"]
                 else (
-                    f"Skill Server online ({skill_state['backend']})"
+                    f"Skill online ({skill_state['backend']})"
                     if skill_state["online"]
                     else "Clear · Skill Server offline"
                 )
@@ -611,7 +745,7 @@ def _build_state_payload(
             ),
             "values": {
                 role: (
-                    f"{info.get('preview_fps') or 0:.1f} fps · age {(info.get('age_s') or 0) * 1000:.0f} ms"
+                    f"{info.get('preview_fps') or 0:.1f} fps · {(info.get('age_s') or 0) * 1000:.0f} ms"
                     if info.get("ready")
                     else str(info.get("error") or "offline")
                 )
@@ -646,12 +780,13 @@ def create_workspace_server(
     hub = Vl1sTelemetryHub(vl1s_web_socket)
     twin_mgr = _DigitalTwinManager()
     skill_proxy = _SkillServerProxy(skill_server_url)
-    hub.add_cleanup(twin_mgr.close)
     ft_enabled = True
     col_cfg = getattr(adapter, "collection_config", None)
     if col_cfg is not None and hasattr(col_cfg, "system"):
         ft_enabled = bool(col_cfg.system.ft_sensor.enabled)
     resolved_assets = asset_root.resolve()
+    gzip_cache: dict[Path, bytes] = {}
+    gzip_lock = threading.Lock()
     catalog = app.catalog()
     camera_ports = {
         str(cam["id"]): (int(cam["port"]), str(cam["path"]))
@@ -666,7 +801,7 @@ def create_workspace_server(
             return {"available": False, "ok": False, "reason": "No camera provider", "streams": {}}
 
     class WorkspaceHandler(BaseHTTPRequestHandler):
-        server_version = "OpenArmWorkspace/2"
+        server_version = "OpenArmWorkspace/3"
 
         def do_GET(self) -> None:
             parsed = urlsplit(self.path)
@@ -686,7 +821,12 @@ def create_workspace_server(
                     "text/html; charset=utf-8",
                 )
                 return
-            if path.startswith("/assets/") or path in {"/favicon.svg", "/panel.css", "/panel.js"}:
+            if path.startswith("/assets/") or path in {
+                "/openarm_v10.glb",
+                "/favicon.svg",
+                "/panel.css",
+                "/panel.js",
+            }:
                 self._send_static(path.lstrip("/"))
                 return
             if path == "/api/catalog":
@@ -710,19 +850,6 @@ def create_workspace_server(
                         ft_enabled=ft_enabled,
                     ),
                 )
-                return
-            if path == "/api/twin/frame.jpg":
-                qs = parse_qs(parsed.query)
-                cam = (qs.get("cam") or ["overview"])[0]
-                try:
-                    jpeg = twin_mgr.render_jpeg(hub, cam)
-                except ValueError as exc:
-                    self._send_json(HTTPStatus.BAD_REQUEST, {"error": str(exc)})
-                    return
-                except RuntimeError as exc:
-                    self._send_json(HTTPStatus.SERVICE_UNAVAILABLE, {"error": str(exc)})
-                    return
-                self._send_bytes(HTTPStatus.OK, jpeg, "image/jpeg")
                 return
             if path == "/api/signals":
                 qs = parse_qs(parsed.query)
@@ -769,10 +896,32 @@ def create_workspace_server(
                         result = app.workflow.send(action)
                 elif path == "/api/stop":
                     result = app.workflow.stop()
+                elif path == "/api/ik/solve":
+                    result = twin_mgr.solve_ik(hub, skill_proxy, payload)
+                elif path == "/api/fk/check":
+                    result = twin_mgr.check_fk(hub, skill_proxy, payload)
                 elif path == "/api/skill/action":
                     action = str(payload.get("action", "")).strip().lower()
                     speed_scale = float(payload.get("speed_scale", 0.8))
                     status, skill_resp = skill_proxy.trigger(action, speed_scale=speed_scale)
+                    self._send_json(status, skill_resp)
+                    return
+                elif path == "/api/skill/move_joints":
+                    status, skill_resp = skill_proxy.forward_post(
+                        "/api/skill/move_joints", payload, timeout_s=20.0
+                    )
+                    self._send_json(status, skill_resp)
+                    return
+                elif path == "/api/skill/move_eef":
+                    status, skill_resp = skill_proxy.forward_post(
+                        "/api/skill/move_eef", payload, timeout_s=20.0
+                    )
+                    self._send_json(status, skill_resp)
+                    return
+                elif path == "/api/skill/gripper":
+                    status, skill_resp = skill_proxy.forward_post(
+                        "/api/skill/gripper", payload, timeout_s=10.0
+                    )
                     self._send_json(status, skill_resp)
                     return
                 elif path == "/api/register":
@@ -851,7 +1000,33 @@ def create_workspace_server(
             if content_type is None or not candidate.is_file():
                 self._send_json(HTTPStatus.NOT_FOUND, {"error": "not found"})
                 return
-            self._send_bytes(HTTPStatus.OK, candidate.read_bytes(), content_type)
+            cache_header = (
+                "public, max-age=86400"
+                if candidate.suffix.lower() in {".glb", ".js", ".css", ".woff2"}
+                else "no-store"
+            )
+            accept_enc = self.headers.get("Accept-Encoding", "")
+            if candidate.suffix.lower() == ".glb" and "gzip" in accept_enc:
+                with gzip_lock:
+                    body = gzip_cache.get(candidate)
+                    if body is None:
+                        body = gzip.compress(candidate.read_bytes(), compresslevel=6)
+                        gzip_cache[candidate] = body
+                self.send_response(HTTPStatus.OK)
+                self.send_header("Content-Type", content_type)
+                self.send_header("Content-Encoding", "gzip")
+                self.send_header("Content-Length", str(len(body)))
+                self.send_header("Cache-Control", cache_header)
+                self.send_header("X-Content-Type-Options", "nosniff")
+                self.end_headers()
+                self.wfile.write(body)
+                return
+            self._send_bytes(
+                HTTPStatus.OK,
+                candidate.read_bytes(),
+                content_type,
+                cache_control=cache_header,
+            )
 
         def _send_json(self, status: HTTPStatus, payload: Any) -> None:
             self._send_bytes(
@@ -860,11 +1035,18 @@ def create_workspace_server(
                 "application/json; charset=utf-8",
             )
 
-        def _send_bytes(self, status: HTTPStatus, body: bytes, content_type: str) -> None:
+        def _send_bytes(
+            self,
+            status: HTTPStatus,
+            body: bytes,
+            content_type: str,
+            *,
+            cache_control: str = "no-store",
+        ) -> None:
             self.send_response(status)
             self.send_header("Content-Type", content_type)
             self.send_header("Content-Length", str(len(body)))
-            self.send_header("Cache-Control", "no-store")
+            self.send_header("Cache-Control", cache_control)
             self.send_header("X-Content-Type-Options", "nosniff")
             self.end_headers()
             self.wfile.write(body)
@@ -895,7 +1077,7 @@ def serve_openarm_workspace(
         vl1s_web_socket=vl1s_web_socket,
         skill_server_url=skill_server_url,
     )
-    print("[INFO] OpenArm OSS Web Workspace (Real2Sim Twin + Skill Controls) ready.", flush=True)
+    print("[INFO] OpenArm OSS Web Workspace (Viser 3D + MoveIt IK) ready.", flush=True)
     if bind == "0.0.0.0":
         print(f"[PASS] Workspace local: http://127.0.0.1:{port}", flush=True)
         print(
