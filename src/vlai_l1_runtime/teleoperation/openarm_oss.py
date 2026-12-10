@@ -24,29 +24,26 @@ if TYPE_CHECKING:
     from ..collection.configuration import CollectionConfig
     from . import TeleopStateReceiver
 
-_REPO_OPENARM_CONFIG = (
-    Path(__file__).resolve().parents[3] / "configs/openarm/calibrated_openarm_params.json"
-)
-_FALLBACK_OPENARM_CONFIG = Path(
-    "/home/nvidia/openarm-oss/teleop-tuning-20261209/calibrated_openarm_params.json"
-)
+_REPO_ROOT = Path(__file__).resolve().parents[3]
+_OPENARM_ROOT = Path(os.environ.get("OPENARM_OSS_ROOT", str(Path.home() / "openarm-oss")))
+_REPO_OPENARM_CONFIG = _REPO_ROOT / "configs/openarm/calibrated_openarm_params.json"
 
 DEFAULT_OPENARM_BIN = Path(
     os.environ.get(
         "VLAI_OPENARM_BIN",
-        "/home/nvidia/openarm-oss/install/bin/openarm_unified_150hz",
+        str(_OPENARM_ROOT / "install/bin/openarm_unified_150hz"),
     )
 )
 DEFAULT_OPENARM_BRINGUP = Path(
     os.environ.get(
         "VLAI_OPENARM_BRINGUP",
-        "/home/nvidia/openarm-oss/install/bin/bringup_can_150hz.sh",
+        str(_OPENARM_ROOT / "install/bin/bringup_can_150hz.sh"),
     )
 )
 DEFAULT_OPENARM_CONFIG = Path(
     os.environ.get(
         "VLAI_OPENARM_CONFIG",
-        str(_REPO_OPENARM_CONFIG if _REPO_OPENARM_CONFIG.is_file() else _FALLBACK_OPENARM_CONFIG),
+        str(_REPO_OPENARM_CONFIG),
     )
 )
 CONTROL_SOCKET_PATH = Path("/run/vlai-l1/openarm-control.sock")
@@ -172,6 +169,7 @@ class ManagedOpenArmRuntime:
         console.step(f"Starting OpenArm OSS 150 Hz unified teleop · side={_side_flag(self._sides)}")
         self._process = subprocess.Popen(
             self._build_command(),
+            cwd=str(_REPO_ROOT),
             stdin=subprocess.DEVNULL,
             stdout=subprocess.PIPE,
             stderr=subprocess.STDOUT,

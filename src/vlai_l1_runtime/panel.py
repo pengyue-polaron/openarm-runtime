@@ -167,7 +167,9 @@ class L1OperatorPanelAdapter:
 
             sys_cfg = load_system_config(self.collection_config.system.path)
             ft_flag = "" if sys_cfg.ft_sensor.enabled else " --no-right-ft"
+            repo_root = Path(__file__).resolve().parents[2]
             cmd_line = (
+                f"cd {shlex.quote(str(repo_root))} && "
                 "sudo install -d -m 0777 /run/vlai-l1 && "
                 f"{DEFAULT_OPENARM_BRINGUP} && "
                 f"exec sudo stdbuf -oL -eL {DEFAULT_OPENARM_BIN} "
@@ -207,8 +209,10 @@ class L1OperatorPanelAdapter:
 
             sys_cfg = load_system_config(self.collection_config.system.path)
             ft_flag = "" if sys_cfg.ft_sensor.enabled else " --no-right-ft"
+            repo_root = Path(__file__).resolve().parents[2]
             cmd_line = f"""
 set -euo pipefail
+cd {shlex.quote(str(repo_root))}
 sudo install -d -m 0777 /run/vlai-l1
 {DEFAULT_OPENARM_BRINGUP}
 sudo stdbuf -oL -eL {DEFAULT_OPENARM_BIN} \

@@ -13,6 +13,7 @@ from __future__ import annotations
 
 import json
 import math
+import os
 import shlex
 import signal
 import socket
@@ -24,7 +25,7 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
 
-DEFAULT_SSH_HOST = "work-pc"
+DEFAULT_SSH_HOST = os.environ.get("VLAI_INFER_SSH_HOST", "work-pc")
 DEFAULT_MEMORY_MAX = "30G"
 _REPO_ROOT = Path(__file__).resolve().parents[2]
 
@@ -116,12 +117,12 @@ INFERENCE_PROFILES: dict[str, InferenceProfile] = {
         port=8816,
         unit="vlai-graspgen-live",
         tunnel_session="vlai-graspgen-tunnel",
-        remote_dir="/home/asus/graspgen-service",
+        remote_dir=os.environ.get("VLAI_GRASPGEN_REMOTE_DIR", "~/graspgen-service"),
         serve_cmd=(
-            "export GRASPGENX_CHECKPOINT_DIR=/home/asus/graspgen-service/weights/GraspGenXModel; "
-            "export GRASPGENX_GRIPPER_CFG_DIR=/home/asus/graspgen-service/weights/gripper_descriptions; "
-            "exec /home/asus/graspgen-service/GraspGenX/.venv/bin/python "
-            "/home/asus/graspgen-service/serve_graspgenx.py --host 127.0.0.1 --port 8816"
+            'export GRASPGENX_CHECKPOINT_DIR="$PWD/weights/GraspGenXModel"; '
+            'export GRASPGENX_GRIPPER_CFG_DIR="$PWD/weights/gripper_descriptions"; '
+            'exec "$PWD/GraspGenX/.venv/bin/python" '
+            '"$PWD/serve_graspgenx.py" --host 127.0.0.1 --port 8816'
         ),
         warmup_task=None,
         protocol="http",
@@ -138,6 +139,21 @@ def get_profile(name: str) -> InferenceProfile:
 
 def _ssh_cmd(host: str) -> list[str]:
     return ["ssh", "-o", "BatchMode=yes", "-o", "ConnectTimeout=8", host]
+
+
+def _resolve_remote_dir(ssh: list[str], remote_dir: str) -> str:
+    """Expand leading `~` on the remote host so paths work with scp and systemd-run."""
+    if remote_dir != "~" and not remote_dir.startswith("~/"):
+        return remote_dir
+    out = subprocess.run(
+        [*ssh, 'printf %s "$HOME"'],
+        capture_output=True,
+        text=True,
+        check=True,
+    ).stdout.strip()
+    if not out:
+        raise RuntimeError("Failed to resolve remote $HOME directory over SSH")
+    return out if remote_dir == "~" else f"{out}/{remote_dir[2:]}" 
 
 
 def _tcp_port_open(port: int, host: str = "127.0.0.1", timeout_s: float = 0.4) -> bool:
@@ -252,19 +268,20 @@ def start_profile(
     started_here = False
     try:
         if not already_active:
+            remote_dir = _resolve_remote_dir(ssh, profile.remote_dir)
             if profile.sync_files:
                 subprocess.run(
                     [
                         *ssh,
-                        f"mkdir -p {shlex.quote(profile.remote_dir)}/bin "
-                        f"{shlex.quote(profile.remote_dir)}/tmp "
-                        f"{shlex.quote(profile.remote_dir)}/cache",
+                        f"mkdir -p {shlex.quote(remote_dir)}/bin "
+                        f"{shlex.quote(remote_dir)}/tmp "
+                        f"{shlex.quote(remote_dir)}/cache",
                     ],
                     check=True,
                 )
                 for rel_src, rel_dst in profile.sync_files:
                     src = repo_root / rel_src
-                    dst = f"{profile.ssh_host}:{profile.remote_dir}/{rel_dst}"
+                    dst = f"{profile.ssh_host}:{remote_dir}/{rel_dst}"
                     subprocess.run(
                         ["scp", "-o", "BatchMode=yes", "-o", "ConnectTimeout=8", str(src), dst],
                         check=True,
@@ -279,7 +296,7 @@ def start_profile(
                 f"--unit={profile.unit}",
                 f"--property=MemoryMax={profile.memory_max}",
                 "--property=MemorySwapMax=0",
-                f"--working-directory={profile.remote_dir}",
+                f"--working-directory={remote_dir}",
                 "/bin/bash",
                 "-lc",
                 profile.serve_cmd,

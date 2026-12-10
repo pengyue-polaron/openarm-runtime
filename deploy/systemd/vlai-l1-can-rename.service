@@ -5,7 +5,7 @@ Wants=systemd-udev-settle.service
 
 [Service]
 Type=oneshot
-ExecStart=/usr/local/sbin/vlai-l1-can-rename /home/nvidia/vlai-l1-runtime/configs/system/vlai_l1.toml
+ExecStart=/usr/local/sbin/vlai-l1-can-rename @REPO_DIR@/configs/system/vlai_l1.toml
 RemainAfterExit=yes
 
 [Install]
