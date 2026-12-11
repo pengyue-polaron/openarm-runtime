@@ -553,7 +553,11 @@ wheels = [
 [[package]]
 name = "embodied-ops"
 version = "0.14.0"
-source = { editable = "external/embodied-ops" }
+source = { registry = "https://pypi.org/simple" }
+sdist = { url = "https://files.pythonhosted.org/packages/f9/4e/893ecad4d5d3868f5e88bb90e640a4bb113961f9cc3f48f9da4f0235a729/embodied_ops-0.14.0.tar.gz", hash = "sha256:42d51433827d2466dce34cbd4aa6a93b58986dad349b65e973eaa1ef5816dcb4", size = 447413, upload-time = "2026-12-11T14:52:16.009Z" }
+wheels = [
+    { url = "https://files.pythonhosted.org/packages/04/b5/cd9216fe402666be93ad72b39fde3f4867d1b968ad1f67f2170cd69e08eb/embodied_ops-0.14.0-py3-none-any.whl", hash = "sha256:2b6e59a3412a5436ab5a2d7399e5663e65ae1ad7c0cf50e30fe48c5e682a4789", size = 444681, upload-time = "2026-12-11T14:52:14.41Z" },
+]
 
 [package.optional-dependencies]
 lerobot-dataset = [
@@ -563,28 +567,6 @@ lerobot-dataset = [
 ]
 web = [
     { name = "aiohttp" },
-]
-
-[package.metadata]
-requires-dist = [
-    { name = "aiohttp", marker = "extra == 'web'", specifier = ">=3.9" },
-    { name = "foxglove-sdk", marker = "extra == 'teleop-foxglove'", specifier = ">=0.27,<0.28" },
-    { name = "huggingface-hub", marker = "extra == 'huggingface'", specifier = ">=1.0.0,<2.0.0" },
-    { name = "numpy", marker = "extra == 'lerobot-dataset'", specifier = ">=1.24" },
-    { name = "pandas", marker = "extra == 'lerobot-dataset'", specifier = ">=2.0" },
-    { name = "pyarrow", marker = "extra == 'lerobot-dataset'", specifier = ">=14.0" },
-    { name = "pyzmq", marker = "extra == 'teleop-foxglove'", specifier = ">=26" },
-    { name = "pyzmq", marker = "extra == 'teleop-zmq'", specifier = ">=26" },
-    { name = "websockets", marker = "extra == 'teleop-foxglove'", specifier = ">=15,<18" },
-]
-provides-extras = ["huggingface", "web", "teleop-zmq", "teleop-foxglove", "lerobot-dataset"]
-
-[package.metadata.requires-dev]
-dev = [
-    { name = "aiohttp", specifier = ">=3.9" },
-    { name = "build", specifier = ">=1.2" },
-    { name = "pytest", specifier = ">=8.3" },
-    { name = "ruff", specifier = ">=0.11" },
 ]
 
 [[package]]
@@ -1650,7 +1632,7 @@ dev = [
 [package.metadata]
 requires-dist = [
     { name = "daqp", marker = "extra == 'sim'", specifier = ">=0.7" },
-    { name = "embodied-ops", extras = ["lerobot-dataset", "web"], editable = "external/embodied-ops" },
+    { name = "embodied-ops", extras = ["lerobot-dataset", "web"], specifier = ">=0.14,<0.15" },
     { name = "lerobot", extras = ["dataset"], marker = "python_full_version >= '3.12' and extra == 'dataset'", specifier = ">=0.6,<0.7" },
     { name = "mink", marker = "extra == 'sim'", specifier = ">=1.0" },
     { name = "mujoco", marker = "extra == 'sim'", specifier = ">=3.2" },

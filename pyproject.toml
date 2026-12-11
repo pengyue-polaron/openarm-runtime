@@ -53,7 +53,6 @@ where = ["src"]
 openarm_runtime = ["py.typed"]
 
 [tool.uv.sources]
-embodied-ops = { path = "external/embodied-ops", editable = true }
 torch = { index = "pytorch-cpu" }
 torchvision = { index = "pytorch-cpu" }
 
