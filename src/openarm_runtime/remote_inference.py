@@ -199,9 +199,13 @@ def _remote_unit_state(profile: InferenceProfile) -> str:
 
 
 def _tmux_session_alive(session: str) -> bool:
-    return (
-        subprocess.run(["tmux", "has-session", "-t", session], capture_output=True).returncode == 0
-    )
+    try:
+        return (
+            subprocess.run(["tmux", "has-session", "-t", session], capture_output=True).returncode
+            == 0
+        )
+    except FileNotFoundError:
+        return False
 
 
 def _query_remote_gpu(host: str = DEFAULT_SSH_HOST) -> str:
@@ -627,7 +631,7 @@ def status_all() -> dict[str, Any]:
             "port": prof.port,
             "unit": prof.unit_service,
             "remote_state": _remote_unit_state(prof),
-            "tunnel_alive": _tmux_session_alive(prof.tunnel_session),
+            "tunnel_alive": False if prof.is_local else _tmux_session_alive(prof.tunnel_session),
             "local_port_open": _tcp_port_open(prof.port),
         }
     return {"gpu": gpu, "host": DEFAULT_SSH_HOST, "profiles": profiles_out}
