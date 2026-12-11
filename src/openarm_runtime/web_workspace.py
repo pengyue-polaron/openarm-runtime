@@ -21,8 +21,9 @@ import threading
 import time
 from collections import deque
 from dataclasses import dataclass, field
+from datetime import datetime
 from pathlib import Path
-from typing import Any
+from typing import Any, TextIO
 from urllib.parse import urlsplit
 
 from aiohttp import web
@@ -53,6 +54,12 @@ DEFAULT_LAST_POSE_PATH = Path(
 DEFAULT_SKILL_SERVER_URL = os.environ.get("OPENARM_SKILL_SERVER_URL", "http://127.0.0.1:8780")
 DEFAULT_WEB_AUTH_DIR = os.environ.get("OPENARM_WEB_AUTH_DIR", "")
 DEFAULT_EXTRA_STATIC_DIR = Path(__file__).with_name("web_assets")
+DEFAULT_TELEOP_LOG_DIR = Path(
+    os.environ.get(
+        "OPENARM_TELEOP_LOG_DIR",
+        str(Path(__file__).resolve().parents[2] / "logs" / "teleop"),
+    )
+)
 
 _VL1S_STRUCT = struct.Struct("<4sHBBQQ8d8d")
 _VL1S_MAGIC = b"VL1S"
@@ -60,7 +67,10 @@ _SIDE_BY_CODE = {0: "left", 1: "right"}
 _JOINT_NAMES = ("J1", "J2", "J3", "J4", "J5", "J6", "J7")
 _FRESH_TIMEOUT_S = 0.6
 _SIGNAL_PERIOD_S = 0.05  # 20 Hz plot sampling
-_SIGNAL_HISTORY = 600  # 30 seconds at 20 Hz
+_SIGNAL_HISTORY = 2400  # 2 minutes at 20 Hz
+_FLIGHT_PERIOD_S = 0.02  # 50 Hz persistent disk flight recorder
+_FLIGHT_IDLE_SPLIT_S = 3.0  # start new session file after >3s idle
+_FLIGHT_MAX_SESSIONS = 30
 
 
 def _parse_url_host_port(url: str) -> tuple[str, int]:
@@ -84,8 +94,14 @@ class _SideTelemetry:
 class Vl1sTelemetryHub:
     """Passive, read-only Unix DGRAM observer for OpenArm OSS 100 Hz VL1S frames."""
 
-    def __init__(self, socket_path: Path = DEFAULT_WEB_VL1S_SOCKET) -> None:
+    def __init__(
+        self,
+        socket_path: Path = DEFAULT_WEB_VL1S_SOCKET,
+        *,
+        log_dir: Path | None = DEFAULT_TELEOP_LOG_DIR,
+    ) -> None:
         self._path = Path(socket_path)
+        self._log_dir = Path(log_dir) if log_dir is not None else None
         self._lock = threading.Lock()
         self._stop = threading.Event()
         self._thread: threading.Thread | None = None
@@ -99,6 +115,11 @@ class Vl1sTelemetryHub:
         self._signals: deque[dict[str, Any]] = deque(maxlen=_SIGNAL_HISTORY)
         self._signal_seq = 0
         self._last_signal_mono = 0.0
+        self._flight_fp: TextIO | None = None
+        self._flight_path: Path | None = None
+        self._flight_started_mono = 0.0
+        self._last_flight_mono = 0.0
+        self._flight_lines = 0
 
     @property
     def socket_path(self) -> Path:
@@ -141,6 +162,66 @@ class Vl1sTelemetryHub:
         with contextlib.suppress(OSError):
             if self._path.exists():
                 self._path.unlink()
+        with self._lock:
+            self._close_flight_log_locked()
+
+    def _open_flight_log_locked(self, now: float) -> None:
+        if self._log_dir is None or self._flight_fp is not None:
+            return
+        try:
+            self._log_dir.mkdir(parents=True, exist_ok=True)
+            stamp = datetime.now().strftime("%Y%m%d-%H%M%S")
+            path = self._log_dir / f"teleop-{stamp}.jsonl"
+            fp = path.open("a", encoding="utf-8")
+            self._flight_fp = fp
+            self._flight_path = path
+            self._flight_started_mono = now
+            self._flight_lines = 0
+            latest = self._log_dir / "latest.jsonl"
+            tmp_link = self._log_dir / f".latest-{os.getpid()}.tmp"
+            with contextlib.suppress(OSError):
+                tmp_link.unlink()
+            with contextlib.suppress(OSError):
+                tmp_link.symlink_to(path.name)
+                tmp_link.replace(latest)
+            existing = sorted(self._log_dir.glob("teleop-*.jsonl"))
+            for old in existing[:-_FLIGHT_MAX_SESSIONS]:
+                with contextlib.suppress(OSError):
+                    old.unlink()
+        except OSError:
+            self._flight_fp = None
+            self._flight_path = None
+
+    def _close_flight_log_locked(self) -> None:
+        fp = self._flight_fp
+        self._flight_fp = None
+        if fp is not None:
+            with contextlib.suppress(OSError):
+                fp.flush()
+                fp.close()
+
+    def _record_flight_locked(self, now: float, sample: dict[str, Any]) -> None:
+        if self._log_dir is None:
+            return
+        if self._flight_fp is not None and (now - self._last_flight_mono) > _FLIGHT_IDLE_SPLIT_S:
+            self._close_flight_log_locked()
+        if self._flight_fp is None:
+            self._open_flight_log_locked(now)
+        fp = self._flight_fp
+        if fp is None:
+            return
+        try:
+            row = {
+                "t": round(now - self._flight_started_mono, 4),
+                "wall": round(time.time(), 3),
+                **sample,
+            }
+            fp.write(json.dumps(row, separators=(",", ":")) + "\n")
+            self._flight_lines += 1
+            if self._flight_lines % 50 == 0:
+                fp.flush()
+        except OSError:
+            self._close_flight_log_locked()
 
     def ingest_packet(self, data: bytes, *, now_mono: float | None = None) -> bool:
         if len(data) != _VL1S_STRUCT.size:
@@ -167,17 +248,34 @@ class Vl1sTelemetryHub:
             st.follower_deg = follower_deg
             st.follower_rad = [float(v) for v in follower_rad]
             st.rx_times.append(now)
+            left_st = self._sides["left"]
+            right_st = self._sides["right"]
+            left_live = (
+                left_st.packet_count > 0 and (now - left_st.last_rx_mono) <= _FRESH_TIMEOUT_S
+            )
+            right_live = (
+                right_st.packet_count > 0 and (now - right_st.last_rx_mono) <= _FRESH_TIMEOUT_S
+            )
+            if now - self._last_flight_mono >= _FLIGHT_PERIOD_S:
+                self._record_flight_locked(
+                    now,
+                    {
+                        "left_leader": list(left_st.leader_deg[:7]) if left_live else None,
+                        "left_follower": list(left_st.follower_deg[:7]) if left_live else None,
+                        "right_leader": list(right_st.leader_deg[:7]) if right_live else None,
+                        "right_follower": list(right_st.follower_deg[:7]) if right_live else None,
+                        "left_gripper": [left_st.leader_deg[7], left_st.follower_deg[7]]
+                        if left_live
+                        else None,
+                        "right_gripper": [right_st.leader_deg[7], right_st.follower_deg[7]]
+                        if right_live
+                        else None,
+                    },
+                )
+                self._last_flight_mono = now
             if now - self._last_signal_mono >= _SIGNAL_PERIOD_S:
                 self._last_signal_mono = now
                 self._signal_seq += 1
-                left_st = self._sides["left"]
-                right_st = self._sides["right"]
-                left_live = (
-                    left_st.packet_count > 0 and (now - left_st.last_rx_mono) <= _FRESH_TIMEOUT_S
-                )
-                right_live = (
-                    right_st.packet_count > 0 and (now - right_st.last_rx_mono) <= _FRESH_TIMEOUT_S
-                )
                 self._signals.append(
                     {
                         "seq": self._signal_seq,
@@ -219,6 +317,13 @@ class Vl1sTelemetryHub:
         while not self._stop.is_set():
             ready, _, _ = select.select([sock], [], [], 0.2)
             if not ready:
+                now = time.monotonic()
+                with self._lock:
+                    if (
+                        self._flight_fp is not None
+                        and (now - self._last_flight_mono) > _FLIGHT_IDLE_SPLIT_S
+                    ):
+                        self._close_flight_log_locked()
                 continue
             for _ in range(64):
                 try:

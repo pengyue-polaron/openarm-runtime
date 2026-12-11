@@ -50,7 +50,7 @@ teleop side="both" *args:
         run_prefix=(sudo)
     fi
     # shellcheck disable=SC2086
-    "${run_prefix[@]}" {{ openarm_bin }} --config {{ openarm_config }} --side "{{ side }}" --mode teleop \
+    "${run_prefix[@]}" stdbuf -oL -eL {{ openarm_bin }} --config {{ openarm_config }} --side "{{ side }}" --mode teleop \
         --home-first --park-on-exit ${ft_flag} \
         --vl1s-socket {{ vl1s_sock }} --control-socket {{ openarm_ctrl_sock }} \
         --rt-priority 20 {{ args }}

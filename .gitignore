@@ -8,6 +8,7 @@ build/
 dist/
 outputs/
 data/
+logs/
 
 backups/
 cpp/build/
