@@ -32,6 +32,7 @@ from .collection.configuration import load_collection_config
 from .collection.interaction import L1_COLLECTION_INTERACTION
 from .collection.schema import normalize_task
 from .configuration import ConfigError
+from .remote_inference import INFERENCE_PROFILES
 
 
 class L1OperatorPanelAdapter:
@@ -107,7 +108,11 @@ class L1OperatorPanelAdapter:
             ),
         )
         workflows = order_workflow_forms(
-            [*workflows, _validate_workflow(collection_options, config_reference)]
+            [
+                *workflows,
+                _inference_workflow(prompt_catalogs),
+                _validate_workflow(collection_options, config_reference),
+            ]
         )
         return {
             "schema_version": PANEL_CATALOG_SCHEMA_VERSION,
@@ -253,6 +258,30 @@ cleanup
                 "control-real",
                 "3d-control:real",
                 ("bash", "-c", cmd_line),
+            )
+        if workflow == "inference":
+            allowed_keys = {"weights", "task", "mode"}
+            unknown = set(values) - allowed_keys
+            if unknown:
+                raise ValueError(f"unknown inference fields: {', '.join(sorted(unknown))}")
+            profile = str(values.get("weights", "")).strip()
+            if profile not in INFERENCE_PROFILES:
+                raise ValueError(
+                    f"inference profile must be one of: {', '.join(sorted(INFERENCE_PROFILES))}"
+                )
+            mode = str(values.get("mode", "run")).strip().lower()
+            if mode not in {"run", "dry-run"}:
+                raise ValueError("inference mode must be run or dry-run")
+            if mode == "dry-run":
+                return WorkflowLaunch(
+                    "inference",
+                    f"inference:dry-run:{profile}",
+                    (sys.executable, "-u", "-m", "openarm_runtime.cli", "infer", "status"),
+                )
+            return WorkflowLaunch(
+                "inference",
+                f"inference:{profile}",
+                (sys.executable, "-u", "-m", "openarm_runtime.cli", "infer", "start", profile),
             )
         if workflow == "camera":
             if set(values) != {"action"} or values["action"] not in {"start", "stop"}:
@@ -417,6 +446,40 @@ cleanup
         if config.repo_root != self.repo_root:
             raise ValueError("panel repo_root does not own the collection config")
         return config
+
+
+def _inference_workflow(prompt_catalogs: tuple[TaskCatalog, ...]) -> dict[str, Any]:
+    profile_options = [
+        option(name, f"{name} (:{profile.port} · {profile.protocol})")
+        for name, profile in INFERENCE_PROFILES.items()
+    ]
+    task_options = [
+        option(task.prompt, f"{task.task_id} · {task.distribution.upper()}")
+        for catalog in prompt_catalogs
+        for task in catalog.tasks
+    ]
+    return {
+        "id": "inference",
+        "label": "Inference",
+        "eyebrow": "POLICY",
+        "title": "Run policy inference",
+        "description": "Start a configured remote 4090 inference profile or run a readiness check.",
+        "submit_label": "Start inference",
+        "fields": [
+            select_field(
+                "weights",
+                "Policy profile",
+                profile_options,
+                default=profile_options[0]["value"] if profile_options else "",
+            ),
+            select_field(
+                "task",
+                "Task",
+                task_options,
+                required=False,
+            ),
+        ],
+    }
 
 
 def _validate_workflow(
