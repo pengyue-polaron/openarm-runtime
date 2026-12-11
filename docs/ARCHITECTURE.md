@@ -3,7 +3,7 @@
 `openarm-runtime` is the composition root for the 4-arm OpenArm v1.0 / v1.1
 bimanual station. It pairs a **150 Hz C++17 SocketCAN FD real-time core** with
 thin Python adapters built on the shared zero-dependency
-[`embodied-ops`](../external/embodied-ops/docs/ARCHITECTURE.md) (`>=0.12`) core.
+[`embodied-ops`](../external/embodied-ops/docs/ARCHITECTURE.md) (`>=0.13`) core.
 
 ## Layered Overview
 
@@ -11,7 +11,7 @@ thin Python adapters built on the shared zero-dependency
 flowchart TD
     Agent["LLM / VLM Agent · GraspGen · Policy Runner"]
     MCP["openarm_runtime/control/mcp_bridge.py<br/>(thin wrapper over embodied_ops.skills.SkillMcpBridge)"]
-    HTTP["openarm_runtime/control/skill_server.py &amp; skills_registry.py<br/>(SkillExecutionGate + SkillRegistry + SkillHttpServer + run_skill_http_server)"]
+    HTTP["openarm_runtime/control/skill_server.py · skills_registry.py · grasp_pipeline.py<br/>(SkillExecutionGate + SkillRegistry + SkillHttpServer + run_skill_http_server)"]
     Inf["openarm_runtime/remote_inference.py &amp; control/graspgen_client.py<br/>(ManagedInferenceLease + GraspGenHttpClient)"]
     Backends["Swappable Backends (StateReader + CameraReader)<br/>DryRunBackend · MuJoCoSimBackend · RealOap1Backend"]
     CamOwner["camera_service.py &amp; camera_bridge.py<br/>Single V4L2/RealSense Camera Owner"]
@@ -31,12 +31,12 @@ flowchart TD
 
 ## Ownership vs. `embodied-ops`
 
-| Concern | Owned by `embodied-ops` (`>=0.12`) | Owned by `openarm-runtime` |
+| Concern | Owned by `embodied-ops` (`>=0.13`) | Owned by `openarm-runtime` |
 | --- | --- | --- |
 | Multi-arm state & freshness | `ArmSpec`, `ArmSample`, `RobotSnapshot` (`validate_against_specs`, skew/freshness) | `openarm_arm_specs()` (left/right 7-DOF + gripper), `VL1S` UDS decoding, unit conversion |
 | Camera observation & preview | `CameraFrame`, `CameraReader`, `FreshCameraReader`, `CameraPreviewHttpServer`, strict `HttpCameraReader` | `V4L2CameraSet` (`CameraDeviceReader`), raw UDS `camera-bridge.sock`, OpenCV JPEG encoding, MuJoCo twin camera rendering |
-| Guarded skills & MCP | `SkillExecutionGate` (`CancellationToken`, `stop_generation`, `run_exclusive`), `SkillRegistry`, `SkillHttpServer`, `run_skill_http_server`, `SkillMcpBridge` | `skills_registry.py`, `mink` QP-IK, `SceneCollisionChecker` (pedestal/desk/obstacles), bimanual quintic planner, GraspGen candidate selection, hand-eye transforms |
-| Remote inference & GraspGen | `ManagedInferenceLease`, `GraspGenHttpClient`, `JointActionContract` | SSH/systemd GPU worker profiles, local SSH tunnels, 150 Hz `OAP1` policy runner |
+| Guarded skills & MCP | `SkillExecutionGate` (`CancellationToken`, `stop_generation`, `run_exclusive`), `SkillRegistry`, `SkillHttpServer`, `run_skill_http_server`, `SkillMcpBridge` | `skills_registry.py`, `grasp_pipeline.py`, `mink` QP-IK, `SceneCollisionChecker` (pedestal/desk/obstacles), bimanual quintic planner, hand-eye transforms |
+| Remote inference & GraspGen | `InferenceEndpoint`, `ManagedInferenceLease`, `GraspGenHttpClient` | SSH/systemd GPU worker profiles, local SSH tunnels, 150 Hz `OAP1` policy runner |
 | Datasets & artifacts | `OutputDirectoryTransaction`, LeRobot v3 validation & v3-to-v2.1 format engine | 16-DOF bimanual / 8-DOF right-only schema, HKVL FT & scale fusion, collection policies |
 | Real-time control & Web 3D twin | Nothing | `cpp/openarm_unified_150hz`, MIT gains/KDL calibration, `:8766` Web Workspace & Real2Sim MuJoCo viewer |
 

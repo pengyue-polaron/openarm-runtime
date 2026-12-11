@@ -109,7 +109,7 @@ just skill-server real             # Add `--real-mirror` (requires `--extra sim`
 
 | Path | Contents |
 |---|---|
-| [`docs/ARCHITECTURE.md`](docs/ARCHITECTURE.md) | Layered architecture, `embodied-ops` v0.12 ownership map, camera IPC vs. preview split, and skill/MCP parity |
+| [`docs/ARCHITECTURE.md`](docs/ARCHITECTURE.md) | Layered architecture, `embodied-ops` v0.13 ownership map, camera IPC vs. preview split, and skill/MCP parity |
 | [`hardware/openarm_ft_sensor/`](hardware/openarm_ft_sensor/README.md) | Hangkai HKVL-75B mounting guide, BOM, and CNC adapter STLs |
 | [`hardware/openarm_wrist_camera/`](hardware/openarm_wrist_camera/README.md) | Official OpenArm v1.1 RealSense D405 wrist camera mount (STL & STEP) |
 | [`docs/DYNAMICS_AND_CALIBRATION.md`](docs/DYNAMICS_AND_CALIBRATION.md) | 150 Hz SocketCAN FD, MIT gains, KDL gravity/RNE/friction & 340 g FT payload model |
