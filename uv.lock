@@ -35,6 +35,7 @@ source = { registry = "https://pypi.org/simple" }
 dependencies = [
     { name = "aiohappyeyeballs" },
     { name = "aiosignal" },
+    { name = "async-timeout", marker = "python_full_version < '3.11'" },
     { name = "attrs" },
     { name = "frozenlist" },
     { name = "multidict" },
@@ -188,6 +189,15 @@ dependencies = [
 sdist = { url = "https://files.pythonhosted.org/packages/61/cc/a381afa6efea9f496eff839d4a6a1aed3bfafc7b3ab4b0d1b243a12573dd/anyio-4.14.2.tar.gz", hash = "sha256:cfa139f3ed1a23ee8f88a145ddb5ac7605b8bbfd8592baacd7ce3d8bb4313c7f", size = 260176, upload-time = "2026-07-12T20:29:07.082Z" }
 wheels = [
     { url = "https://files.pythonhosted.org/packages/da/35/f2287558c17e29fafc8ef3daf819bb9834061cfa43bff8014f7df7f63bdc/anyio-4.14.2-py3-none-any.whl", hash = "sha256:9f505dda5ac9f0c8309b5e8bd445a8c2bf7246f3ce950121e45ea15bc41d1494", size = 125813, upload-time = "2026-07-12T20:29:05.763Z" },
+]
+
+[[package]]
+name = "async-timeout"
+version = "5.0.1"
+source = { registry = "https://pypi.org/simple" }
+sdist = { url = "https://files.pythonhosted.org/packages/a5/ae/136395dfbfe00dfc94da3f3e136d0b13f394cba8f4841120e34226265780/async_timeout-5.0.1.tar.gz", hash = "sha256:d9321a7a3d5a6a5e187e824d2fa0793ce379a202935782d555d6e9d2735677d3", size = 9274, upload-time = "2024-11-06T16:41:39.6Z" }
+wheels = [
+    { url = "https://files.pythonhosted.org/packages/fe/ba/e2081de779ca30d473f21f5b30e0e737c438205440784c7dfc81efc2b029/async_timeout-5.0.1-py3-none-any.whl", hash = "sha256:39e3809566ff85354557ec2398b55e096c8364bacac9405a7a1fa429e77fe76c", size = 6233, upload-time = "2024-11-06T16:41:37.9Z" },
 ]
 
 [[package]]
@@ -542,7 +552,7 @@ wheels = [
 
 [[package]]
 name = "embodied-ops"
-version = "0.13.0"
+version = "0.14.0"
 source = { editable = "external/embodied-ops" }
 
 [package.optional-dependencies]
@@ -551,9 +561,13 @@ lerobot-dataset = [
     { name = "pandas" },
     { name = "pyarrow" },
 ]
+web = [
+    { name = "aiohttp" },
+]
 
 [package.metadata]
 requires-dist = [
+    { name = "aiohttp", marker = "extra == 'web'", specifier = ">=3.9" },
     { name = "foxglove-sdk", marker = "extra == 'teleop-foxglove'", specifier = ">=0.27,<0.28" },
     { name = "huggingface-hub", marker = "extra == 'huggingface'", specifier = ">=1.0.0,<2.0.0" },
     { name = "numpy", marker = "extra == 'lerobot-dataset'", specifier = ">=1.24" },
@@ -563,10 +577,11 @@ requires-dist = [
     { name = "pyzmq", marker = "extra == 'teleop-zmq'", specifier = ">=26" },
     { name = "websockets", marker = "extra == 'teleop-foxglove'", specifier = ">=15,<18" },
 ]
-provides-extras = ["huggingface", "teleop-zmq", "teleop-foxglove", "lerobot-dataset"]
+provides-extras = ["huggingface", "web", "teleop-zmq", "teleop-foxglove", "lerobot-dataset"]
 
 [package.metadata.requires-dev]
 dev = [
+    { name = "aiohttp", specifier = ">=3.9" },
     { name = "build", specifier = ">=1.2" },
     { name = "pytest", specifier = ">=8.3" },
     { name = "ruff", specifier = ">=0.11" },
@@ -1356,6 +1371,9 @@ wheels = [
 name = "multidict"
 version = "6.7.1"
 source = { registry = "https://pypi.org/simple" }
+dependencies = [
+    { name = "typing-extensions", marker = "python_full_version < '3.11'" },
+]
 sdist = { url = "https://files.pythonhosted.org/packages/1a/c2/c2d94cbe6ac1753f3fc980da97b3d930efe1da3af3c9f5125354436c073d/multidict-6.7.1.tar.gz", hash = "sha256:ec6652a1bee61c53a3e5776b6049172c53b6aaba34f18c9ad04f82712bac623d", size = 102010, upload-time = "2026-01-26T02:46:45.979Z" }
 wheels = [
     { url = "https://files.pythonhosted.org/packages/84/0b/19348d4c98980c4851d2f943f8ebafdece2ae7ef737adcfa5994ce8e5f10/multidict-6.7.1-cp310-cp310-macosx_10_9_universal2.whl", hash = "sha256:c93c3db7ea657dd4637d57e74ab73de31bccefe144d3d4ce370052035bc85fb5", size = 77176, upload-time = "2026-01-26T02:42:59.784Z" },
@@ -1595,7 +1613,7 @@ name = "openarm-runtime"
 version = "0.1.0"
 source = { editable = "." }
 dependencies = [
-    { name = "embodied-ops", extra = ["lerobot-dataset"] },
+    { name = "embodied-ops", extra = ["lerobot-dataset", "web"] },
     { name = "tomli", marker = "python_full_version < '3.11'" },
 ]
 
@@ -1631,7 +1649,7 @@ dev = [
 [package.metadata]
 requires-dist = [
     { name = "daqp", marker = "extra == 'sim'", specifier = ">=0.7" },
-    { name = "embodied-ops", extras = ["lerobot-dataset"], editable = "external/embodied-ops" },
+    { name = "embodied-ops", extras = ["lerobot-dataset", "web"], editable = "external/embodied-ops" },
     { name = "lerobot", extras = ["dataset"], marker = "python_full_version >= '3.12' and extra == 'dataset'", specifier = ">=0.6,<0.7" },
     { name = "mink", marker = "extra == 'sim'", specifier = ">=1.0" },
     { name = "mujoco", marker = "extra == 'sim'", specifier = ">=3.2" },

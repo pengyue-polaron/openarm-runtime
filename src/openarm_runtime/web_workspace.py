@@ -1,29 +1,15 @@
-"""Dark Viser-style OpenArm OSS Web Workspace for openarm-runtime.
+"""OpenArm OSS Web Workspace powered by ``embodied_ops.workspace``.
 
-Wraps `embodied_ops.operator_panel.OperatorPanelApplication` single-owner
-workflow supervision while adding:
-  - Passive 100 Hz VL1S telemetry observer (`/tmp/openarm-teleop-web.sock`) for live
-    4-arm status + 20 Hz joint/gripper signal ring buffer (`/api/signals?after=<seq>`)
-  - Live Real2Sim kinematics, TCP poses, and desk/self collision clearances fed to the
-    client-side Three.js WebGL Viser-style 3D viewport (using real OpenArm CAD `.glb`)
-  - Interactive MoveIt-style endpoints:
-      * `POST /api/ik/solve`   (mink QP-IK + collision clearance preview in ~2.8 ms)
-      * `POST /api/fk/check`   (FK + collision clearance for joint slider jogging)
-      * `POST /api/skill/action`      (ready / park / stop)
-      * `POST /api/skill/move_joints` (collision-verified joint execution)
-      * `POST /api/skill/move_eef`    (collision-verified EEF execution)
-      * `POST /api/skill/gripper`     (gripper open/close)
-  - Single-port MJPEG camera proxy (`/camera/<role>`)
-  - Static React + Three.js assets & cached gzip `.glb` CAD meshes under `web_assets/`
+Exposes OpenArm's 150 Hz VL1S telemetry, Real2Sim 3D digital twin + mink QP-IK
+collision checker, camera preview MJPEG proxy, and Skill Server proxy through
+the unified ``embodied_ops.workspace`` aiohttp shell and packaged React 19 UI.
 """
 
 from __future__ import annotations
 
+import asyncio
 import contextlib
-import gzip
-import hmac
 import http.client
-import inspect
 import json
 import math
 import os
@@ -35,49 +21,49 @@ import threading
 import time
 from collections import deque
 from dataclasses import dataclass, field
-from http import HTTPStatus
-from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from typing import Any
-from urllib.parse import parse_qs, urlsplit
+from urllib.parse import urlsplit
 
-from embodied_ops.operator_panel import OperatorPanelApplication
+from aiohttp import web
+from embodied_ops.operator_panel import CapabilityUnavailable, OperatorPanelApplication
 from embodied_ops.operator_panel.contracts import PanelAdapter
-from embodied_ops.operator_panel.server import MAX_REQUEST_BYTES, _CapabilityUnavailable
+from embodied_ops.workspace import (
+    CameraDescriptor,
+    LocalWorkflowProvider,
+    WorkspaceCapabilities,
+    WorkspaceConfig,
+    create_workspace_app,
+)
+from embodied_ops.workspace.auth import AuthPolicy, NoAuth, PasswordCookieAuth, require_same_origin
 
 DEFAULT_WEB_VL1S_SOCKET = Path(
-    os.environ.get("VLAI_WEB_VL1S_SOCKET", "/tmp/openarm-teleop-web.sock")
+    os.environ.get("OPENARM_WEB_VL1S_SOCKET", "/tmp/openarm-teleop-web.sock")
 )
 DEFAULT_RUNTIME_ALERT_PATH = Path(
-    os.environ.get("VLAI_RUNTIME_ALERT_PATH", "/run/openarm/runtime_alert.json")
+    os.environ.get("OPENARM_RUNTIME_ALERT_PATH", "/run/openarm/runtime_alert.json")
 )
-DEFAULT_LAST_POSE_PATH = Path(os.environ.get("VLAI_LAST_POSE_PATH", "/run/openarm/last_pose.json"))
-DEFAULT_SKILL_SERVER_URL = os.environ.get("VLAI_SKILL_SERVER_URL", "http://127.0.0.1:8780")
-DEFAULT_ASSET_ROOT = Path(__file__).with_name("web_assets")
+DEFAULT_LAST_POSE_PATH = Path(
+    os.environ.get("OPENARM_LAST_POSE_PATH", "/run/openarm/last_pose.json")
+)
+DEFAULT_SKILL_SERVER_URL = os.environ.get("OPENARM_SKILL_SERVER_URL", "http://127.0.0.1:8780")
+DEFAULT_WEB_AUTH_DIR = os.environ.get("OPENARM_WEB_AUTH_DIR", "")
+DEFAULT_EXTRA_STATIC_DIR = Path(__file__).with_name("web_assets")
 
 _VL1S_STRUCT = struct.Struct("<4sHBBQQ8d8d")
 _VL1S_MAGIC = b"VL1S"
 _SIDE_BY_CODE = {0: "left", 1: "right"}
 _JOINT_NAMES = ("J1", "J2", "J3", "J4", "J5", "J6", "J7")
-_SKILL_ACTIONS = ("ready", "park", "stop")
 _FRESH_TIMEOUT_S = 0.6
 _SIGNAL_PERIOD_S = 0.05  # 20 Hz plot sampling
 _SIGNAL_HISTORY = 600  # 30 seconds at 20 Hz
-_SKILL_HEALTH_TTL_S = 1.5
-_SKILL_STATE_TTL_S = 0.12
 
-_CONTENT_TYPES = {
-    ".html": "text/html; charset=utf-8",
-    ".js": "text/javascript; charset=utf-8",
-    ".css": "text/css; charset=utf-8",
-    ".svg": "image/svg+xml",
-    ".png": "image/png",
-    ".ico": "image/x-icon",
-    ".woff2": "font/woff2",
-    ".woff": "font/woff",
-    ".json": "application/json; charset=utf-8",
-    ".glb": "model/gltf-binary",
-}
+
+def _parse_url_host_port(url: str) -> tuple[str, int]:
+    parsed = urlsplit(url)
+    host = parsed.hostname or "127.0.0.1"
+    port = parsed.port or (443 if parsed.scheme == "https" else 80)
+    return host, int(port)
 
 
 @dataclass
@@ -88,35 +74,36 @@ class _SideTelemetry:
     leader_deg: list[float] = field(default_factory=lambda: [0.0] * 8)
     follower_deg: list[float] = field(default_factory=lambda: [0.0] * 8)
     follower_rad: list[float] = field(default_factory=lambda: [0.0] * 8)
-    rx_times: deque[float] = field(default_factory=lambda: deque(maxlen=120))
+    rx_times: deque[float] = field(default_factory=lambda: deque(maxlen=150))
 
 
 class Vl1sTelemetryHub:
-    """Passive, non-owning Unix DGRAM observer for OpenArm 150 Hz VL1S packets."""
+    """Passive, read-only Unix DGRAM observer for OpenArm OSS 100 Hz VL1S frames."""
 
     def __init__(self, socket_path: Path = DEFAULT_WEB_VL1S_SOCKET) -> None:
         self._path = Path(socket_path)
         self._lock = threading.Lock()
         self._stop = threading.Event()
-        self._socket: socket.socket | None = None
         self._thread: threading.Thread | None = None
+        self._socket: socket.socket | None = None
+        self._bind_error: str | None = None
         self._started_mono = time.monotonic()
         self._sides: dict[str, _SideTelemetry] = {
             "left": _SideTelemetry(),
             "right": _SideTelemetry(),
         }
+        self._signals: deque[dict[str, Any]] = deque(maxlen=_SIGNAL_HISTORY)
         self._signal_seq = 0
         self._last_signal_mono = 0.0
-        self._signals: deque[dict[str, Any]] = deque(maxlen=_SIGNAL_HISTORY)
-        self._bind_error: str | None = None
-        self._cleanup_hooks: list[Any] = []
 
-    def add_cleanup(self, fn: Any) -> None:
-        self._cleanup_hooks.append(fn)
+    @property
+    def socket_path(self) -> Path:
+        return self._path
 
     def start(self) -> None:
-        if self._thread is not None:
+        if self._thread is not None and self._thread.is_alive():
             return
+        self._stop.clear()
         try:
             self._path.parent.mkdir(parents=True, exist_ok=True)
             if self._path.exists():
@@ -129,10 +116,11 @@ class Vl1sTelemetryHub:
             self._bind_error = None
         except OSError as exc:
             self._bind_error = str(exc)
+            self._socket = None
             return
         self._thread = threading.Thread(
             target=self._serve_loop,
-            name="vlai-web-vl1s-hub",
+            name="openarm-web-vl1s-observer",
             daemon=True,
         )
         self._thread.start()
@@ -140,31 +128,24 @@ class Vl1sTelemetryHub:
     def close(self) -> None:
         self._stop.set()
         if self._thread is not None:
-            self._thread.join(timeout=1.0)
+            self._thread.join(timeout=1.5)
             self._thread = None
         if self._socket is not None:
-            try:
+            with contextlib.suppress(OSError):
                 self._socket.close()
-            finally:
-                self._socket = None
-        try:
+            self._socket = None
+        with contextlib.suppress(OSError):
             if self._path.exists():
                 self._path.unlink()
-        except OSError:
-            pass
-        for fn in self._cleanup_hooks:
-            with contextlib.suppress(Exception):
-                fn()
-        self._cleanup_hooks.clear()
 
-    def ingest_packet(self, payload: bytes, *, now_mono: float | None = None) -> bool:
-        """Decode one 152-byte VL1S packet into live arm state & plot ring buffer."""
-        if len(payload) != _VL1S_STRUCT.size:
+    def ingest_packet(self, data: bytes, *, now_mono: float | None = None) -> bool:
+        if len(data) != _VL1S_STRUCT.size:
             return False
-        unpacked = _VL1S_STRUCT.unpack(payload)
-        magic, version, side_code, _reserved, seq, _mono_ns = unpacked[:6]
+        unpacked = _VL1S_STRUCT.unpack(data)
+        magic, version, side_code = unpacked[0], unpacked[1], unpacked[2]
         if magic != _VL1S_MAGIC or version != 1 or side_code not in _SIDE_BY_CODE:
             return False
+        seq = int(unpacked[4])
         leader_rad = unpacked[6:14]
         follower_rad = unpacked[14:22]
         if not all(math.isfinite(v) for v in (*leader_rad, *follower_rad)):
@@ -212,7 +193,6 @@ class Vl1sTelemetryHub:
         return True
 
     def latest_follower_rad(self) -> tuple[tuple[list[float], bool], tuple[list[float], bool]]:
-        """Return `((left_rad_8, left_online), (right_rad_8, right_online))`."""
         now = time.monotonic()
         with self._lock:
             left_st = self._sides["left"]
@@ -263,10 +243,7 @@ class Vl1sTelemetryHub:
                     else None
                 )
                 arm_rms = (
-                    round(
-                        math.sqrt(sum(e * e for e in errors[:7]) / 7.0),
-                        2,
-                    )
+                    round(math.sqrt(sum(e * e for e in errors[:7]) / 7.0), 2)
                     if errors is not None
                     else None
                 )
@@ -309,62 +286,84 @@ class Vl1sTelemetryHub:
 class _SkillServerProxy:
     """Lightweight health monitor, state poller, and action forwarder to Skill Server."""
 
-    def __init__(self, base_url: str = DEFAULT_SKILL_SERVER_URL) -> None:
-        self._base_url = base_url.rstrip("/")
-        parsed = urlsplit(self._base_url)
-        self._host = parsed.hostname or "127.0.0.1"
-        self._port = parsed.port or (443 if parsed.scheme == "https" else 80)
+    def __init__(self, url: str = DEFAULT_SKILL_SERVER_URL) -> None:
+        self.url = url.rstrip("/")
+        self._host, self._port = _parse_url_host_port(self.url)
         self._lock = threading.Lock()
-        self._cached_mono = 0.0
+        self._last_check_mono = 0.0
         self._cached_status: dict[str, Any] = {
             "online": False,
-            "url": self._base_url,
+            "url": self.url,
             "backend": None,
             "live": False,
+            "busy": False,
+            "error": "not probed yet",
         }
-        self._cached_state_mono = 0.0
+        self._last_state_mono = 0.0
         self._cached_state: dict[str, Any] | None = None
+
+    def _get_json(self, path: str, *, timeout_s: float = 0.35) -> tuple[int, dict[str, Any]]:
+        conn = http.client.HTTPConnection(self._host, self._port, timeout=timeout_s)
+        try:
+            conn.request("GET", path, headers={"Cache-Control": "no-store"})
+            resp = conn.getresponse()
+            raw = resp.read(256 * 1024)
+            data = json.loads(raw.decode("utf-8")) if raw else {}
+            return resp.status, data if isinstance(data, dict) else {}
+        finally:
+            conn.close()
+
+    def _post_json(
+        self, path: str, payload: dict[str, Any], *, timeout_s: float = 15.0
+    ) -> tuple[int, dict[str, Any]]:
+        body = json.dumps(payload).encode("utf-8")
+        conn = http.client.HTTPConnection(self._host, self._port, timeout=timeout_s)
+        try:
+            conn.request(
+                "POST",
+                path,
+                body=body,
+                headers={"Content-Type": "application/json", "Content-Length": str(len(body))},
+            )
+            resp = conn.getresponse()
+            raw = resp.read(512 * 1024)
+            data = json.loads(raw.decode("utf-8")) if raw else {}
+            return resp.status, data if isinstance(data, dict) else {}
+        finally:
+            conn.close()
 
     def status(self, *, force: bool = False) -> dict[str, Any]:
         now = time.monotonic()
         with self._lock:
-            if not force and (now - self._cached_mono) < _SKILL_HEALTH_TTL_S:
+            if not force and (now - self._last_check_mono) < 1.0:
                 return dict(self._cached_status)
-
-        result = {
-            "online": False,
-            "url": self._base_url,
-            "backend": None,
-            "live": False,
-        }
-        conn: http.client.HTTPConnection | None = None
         try:
-            conn = http.client.HTTPConnection(self._host, self._port, timeout=0.25)
-            conn.request("GET", "/health")
-            resp = conn.getresponse()
-            raw = resp.read(8192)
-            if resp.status == 200:
-                data = json.loads(raw.decode("utf-8"))
-                if isinstance(data, dict) and data.get("ok"):
-                    result = {
-                        "online": True,
-                        "url": self._base_url,
-                        "backend": str(data.get("backend") or "unknown"),
-                        "live": bool(data.get("live")),
-                    }
-        except (OSError, ValueError, http.client.HTTPException):
-            pass
-        finally:
-            if conn is not None:
-                with contextlib.suppress(Exception):
-                    conn.close()
-
+            code, data = self._get_json("/health", timeout_s=0.35)
+            online = code == 200 and bool(data.get("ok"))
+            gate = data.get("gate") if isinstance(data.get("gate"), dict) else {}
+            result = {
+                "online": online,
+                "url": self.url,
+                "backend": data.get("backend"),
+                "live": bool(data.get("live", False)),
+                "busy": bool(gate.get("busy", data.get("busy", False))),
+                "error": None if online else f"HTTP {code}",
+            }
+        except Exception as exc:
+            result = {
+                "online": False,
+                "url": self.url,
+                "backend": None,
+                "live": False,
+                "busy": False,
+                "error": str(exc),
+            }
         with self._lock:
-            self._cached_mono = time.monotonic()
+            self._last_check_mono = now
             self._cached_status = result
             if not result["online"]:
                 self._cached_state = None
-            return dict(result)
+        return dict(result)
 
     def fetch_state(self) -> dict[str, Any] | None:
         st = self.status()
@@ -372,95 +371,18 @@ class _SkillServerProxy:
             return None
         now = time.monotonic()
         with self._lock:
-            if (
-                self._cached_state is not None
-                and (now - self._cached_state_mono) < _SKILL_STATE_TTL_S
-            ):
-                return self._cached_state
-
-        conn: http.client.HTTPConnection | None = None
+            if self._cached_state is not None and (now - self._last_state_mono) < 0.2:
+                return dict(self._cached_state)
         try:
-            conn = http.client.HTTPConnection(self._host, self._port, timeout=0.35)
-            conn.request("GET", "/api/state")
-            resp = conn.getresponse()
-            raw = resp.read(32768)
-            if resp.status == 200:
-                data = json.loads(raw.decode("utf-8"))
-                if isinstance(data, dict) and data.get("ok"):
-                    with self._lock:
-                        self._cached_state = data
-                        self._cached_state_mono = time.monotonic()
-                    return data
-        except (OSError, ValueError, http.client.HTTPException):
+            code, data = self._get_json("/api/state", timeout_s=0.45)
+            if code == 200 and data.get("ok"):
+                with self._lock:
+                    self._last_state_mono = now
+                    self._cached_state = data
+                return dict(data)
+        except Exception:
             pass
-        finally:
-            if conn is not None:
-                with contextlib.suppress(Exception):
-                    conn.close()
         return None
-
-    def forward_post(
-        self, endpoint: str, body: dict[str, Any], *, timeout_s: float = 20.0
-    ) -> tuple[HTTPStatus, dict[str, Any]]:
-        body_bytes = json.dumps(body).encode("utf-8")
-        conn: http.client.HTTPConnection | None = None
-        try:
-            conn = http.client.HTTPConnection(self._host, self._port, timeout=timeout_s)
-            conn.request(
-                "POST",
-                endpoint,
-                body=body_bytes,
-                headers={"Content-Type": "application/json"},
-            )
-            resp = conn.getresponse()
-            raw = resp.read(65536)
-            parsed = json.loads(raw.decode("utf-8")) if raw else {"ok": resp.status == 200}
-            if not isinstance(parsed, dict):
-                parsed = {"ok": resp.status == 200, "result": parsed}
-            status = (
-                HTTPStatus(resp.status)
-                if resp.status in HTTPStatus._value2member_map_
-                else HTTPStatus.OK
-            )
-            with self._lock:
-                self._cached_mono = 0.0
-                self._cached_state_mono = 0.0
-            return status, parsed
-        except (OSError, http.client.HTTPException):
-            with self._lock:
-                self._cached_mono = 0.0
-                self._cached_state = None
-            return HTTPStatus.SERVICE_UNAVAILABLE, {
-                "ok": False,
-                "error": (
-                    f"Skill Server offline at {self._base_url} "
-                    "(start with `just skill-server sim` or `just skill-server real`)."
-                ),
-            }
-        except ValueError as exc:
-            return HTTPStatus.BAD_GATEWAY, {
-                "ok": False,
-                "error": f"Invalid Skill Server JSON: {exc}",
-            }
-        finally:
-            if conn is not None:
-                with contextlib.suppress(Exception):
-                    conn.close()
-
-    def trigger(
-        self, action: str, *, speed_scale: float = 0.8
-    ) -> tuple[HTTPStatus, dict[str, Any]]:
-        if action not in _SKILL_ACTIONS:
-            return HTTPStatus.BAD_REQUEST, {
-                "ok": False,
-                "error": f"Unsupported skill action {action!r}; expected one of {_SKILL_ACTIONS}",
-            }
-        body: dict[str, Any] = {} if action == "stop" else {"speed_scale": float(speed_scale)}
-        return self.forward_post(
-            f"/api/skill/{action}",
-            body,
-            timeout_s=5.0 if action == "stop" else 30.0,
-        )
 
 
 class _DigitalTwinManager:
@@ -588,6 +510,48 @@ class _DigitalTwinManager:
             "quat_wxyz": [round(float(v), 5) for v in pose.quat_wxyz],
         }
 
+    def _link_poses_dict(
+        self,
+        q_left: list[float],
+        q_right: list[float],
+        g_left: float,
+        g_right: float,
+    ) -> dict[str, list[float]]:
+        """World-frame [x, y, z, qw, qx, qy, qz] for every GLB link node."""
+        out: dict[str, list[float]] = {"xarm_body_link0": [0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0]}
+        for side, q_rad, g_open in (("left", q_left, g_left), ("right", q_right, g_right)):
+            poses = self._kin.forward_kinematics_all(side, q_rad)
+            for name, pose in poses.items():
+                if name.endswith("_tcp"):
+                    continue
+                qw, qx, qy, qz = pose.quat_wxyz
+                out[name] = [
+                    round(float(pose.position[0]), 5),
+                    round(float(pose.position[1]), 5),
+                    round(float(pose.position[2]), 5),
+                    round(float(qw), 5),
+                    round(float(qx), 5),
+                    round(float(qy), 5),
+                    round(float(qz), 5),
+                ]
+            hand = poses.get(f"xarm_{side}_hand")
+            if hand is not None:
+                half_w = 0.0425 * max(0.0, min(1.0, float(g_open)))
+                qw, qx, qy, qz = hand.quat_wxyz
+                for finger, sign in (("left_finger", 1.0), ("right_finger", -1.0)):
+                    offset = hand.rotation @ [0.0, sign * half_w, 0.06]
+                    p = hand.position + offset
+                    out[f"xarm_{side}_{finger}"] = [
+                        round(float(p[0]), 5),
+                        round(float(p[1]), 5),
+                        round(float(p[2]), 5),
+                        round(float(qw), 5),
+                        round(float(qx), 5),
+                        round(float(qy), 5),
+                        round(float(qz), 5),
+                    ]
+        return out
+
     def evaluate(self, hub: Vl1sTelemetryHub, skill_proxy: _SkillServerProxy) -> dict[str, Any]:
         if self._kin is None or self._checker is None:
             return {
@@ -626,6 +590,7 @@ class _DigitalTwinManager:
                 "tcp": self._tcp_dict("right", q_right),
             },
             "limits_deg": limits_deg,
+            "link_poses": self._link_poses_dict(q_left, q_right, g_left, g_right),
             "error": None,
         }
 
@@ -645,7 +610,7 @@ class _DigitalTwinManager:
         pos = payload.get("position")
         if not isinstance(pos, list) or len(pos) != 3:
             raise ValueError("position must be [x, y, z]")
-        q_left_cur, q_right_cur, _gl, _gr, _src = self._resolve_bimanual_pose(hub, skill_proxy)
+        q_left_cur, q_right_cur, gl, gr, _src = self._resolve_bimanual_pose(hub, skill_proxy)
         default_seed = q_left_cur if side == "left" else q_right_cur
         default_other = q_right_cur if side == "left" else q_left_cur
 
@@ -677,6 +642,7 @@ class _DigitalTwinManager:
             q_r = [float(v) for v in other] if side == "left" else q_sol
             clr = self._clearance_dict(q_l, q_r)
             tcp_sol = self._tcp_dict(side, q_sol)
+            link_poses = self._link_poses_dict(q_l, q_r, gl, gr)
 
         return {
             "ok": bool(res.success and not clr["collision"]),
@@ -687,6 +653,7 @@ class _DigitalTwinManager:
             "pos_err_mm": round(float(res.pos_error_m) * 1000.0, 2),
             "rot_err_deg": round(math.degrees(float(res.rot_error_rad)), 2),
             "clearance": clr,
+            "link_poses": link_poses,
         }
 
     def check_fk(
@@ -697,7 +664,7 @@ class _DigitalTwinManager:
     ) -> dict[str, Any]:
         if self._kin is None or self._checker is None:
             raise RuntimeError(self._init_error or "Kinematics engine unavailable")
-        q_left_cur, q_right_cur, _gl, _gr, _src = self._resolve_bimanual_pose(hub, skill_proxy)
+        q_left_cur, q_right_cur, gl, gr, _src = self._resolve_bimanual_pose(hub, skill_proxy)
         q_l = [float(v) for v in (payload.get("q_left_rad") or q_left_cur)]
         q_r = [float(v) for v in (payload.get("q_right_rad") or q_right_cur)]
         if len(q_l) != 7 or len(q_r) != 7:
@@ -707,6 +674,7 @@ class _DigitalTwinManager:
             "left_tcp": self._tcp_dict("left", q_l),
             "right_tcp": self._tcp_dict("right", q_r),
             "clearance": self._clearance_dict(q_l, q_r),
+            "link_poses": self._link_poses_dict(q_l, q_r, gl, gr),
         }
 
 
@@ -774,7 +742,7 @@ def _build_state_payload(
             "message": (
                 "150 Hz VL1S active"
                 if teleop["robot_live"]
-                else "Idle (click Start Teleop or run `just teleop`)"
+                else "Idle (click Operations -> Teleop or run `just teleop`)"
             ),
             "values": {
                 "teleop_backend": "OpenArm OSS 150 Hz",
@@ -834,6 +802,7 @@ def _build_state_payload(
     return {
         "backend": "openarm_oss",
         "robot_live": teleop["robot_live"],
+        "control_enabled": True,
         "devices": teleop["devices"],
         "sides": teleop["sides"],
         "cameras": cameras_out,
@@ -846,16 +815,34 @@ def _build_state_payload(
     }
 
 
-def create_workspace_server(
+def _stop_openarm_cpp_hook(snapshot: dict[str, Any]) -> None:
+    if str(snapshot.get("workflow", "")) in {"teleop", "control-real"}:
+        subprocess.run(
+            [
+                "sudo",
+                "-n",
+                "pkill",
+                "-INT",
+                "-f",
+                "^([^[:space:]]*/)?openarm_unified_150hz([[:space:]]|$)",
+            ],
+            check=False,
+            capture_output=True,
+        )
+
+
+def create_openarm_workspace_app(
     adapter: PanelAdapter,
     *,
-    bind: str = "127.0.0.1",
+    bind: str = "0.0.0.0",
     port: int = 8766,
-    asset_root: Path = DEFAULT_ASSET_ROOT,
+    extra_static_dir: Path = DEFAULT_EXTRA_STATIC_DIR,
     vl1s_web_socket: Path = DEFAULT_WEB_VL1S_SOCKET,
     skill_server_url: str = DEFAULT_SKILL_SERVER_URL,
-) -> tuple[ThreadingHTTPServer, OperatorPanelApplication, Vl1sTelemetryHub]:
-    app = OperatorPanelApplication(adapter)
+    auth_dir: Path | None = None,
+) -> tuple[web.Application, OperatorPanelApplication, Vl1sTelemetryHub]:
+    """Assemble OpenArm's unified ``embodied_ops.workspace`` aiohttp app."""
+    panel_app = OperatorPanelApplication(adapter)
     hub = Vl1sTelemetryHub(vl1s_web_socket)
     twin_mgr = _DigitalTwinManager()
     skill_proxy = _SkillServerProxy(skill_server_url)
@@ -863,302 +850,118 @@ def create_workspace_server(
     col_cfg = getattr(adapter, "collection_config", None)
     if col_cfg is not None and hasattr(col_cfg, "system"):
         ft_enabled = bool(col_cfg.system.ft_sensor.enabled)
-    resolved_assets = asset_root.resolve()
-    gzip_cache: dict[Path, bytes] = {}
-    gzip_lock = threading.Lock()
-    catalog = app.catalog()
-    camera_ports = {
-        str(cam["id"]): (int(cam["port"]), str(cam["path"]))
+
+    catalog = panel_app.catalog()
+    camera_descriptors = tuple(
+        CameraDescriptor(id=str(cam["id"]), label=str(cam.get("label") or cam["id"]))
+        for cam in catalog.get("cameras", [])
+        if "id" in cam
+    )
+    mjpeg_proxy_urls = {
+        str(cam["id"]): f"http://127.0.0.1:{int(cam['port'])}{cam['path']}"
         for cam in catalog.get("cameras", [])
         if "id" in cam and "port" in cam and "path" in cam
     }
 
     def _safe_camera_health() -> dict[str, Any]:
         try:
-            return app.camera_health()
-        except _CapabilityUnavailable:
+            return panel_app.camera_health()
+        except CapabilityUnavailable:
             return {"available": False, "ok": False, "reason": "No camera provider", "streams": {}}
 
-    class WorkspaceHandler(BaseHTTPRequestHandler):
-        server_version = "OpenArmWorkspace/3"
+    class _OpenArmTelemetry:
+        def state(self) -> dict[str, Any]:
+            return _build_state_payload(
+                panel_app,
+                hub,
+                camera_health_fn=_safe_camera_health,
+                twin_mgr=twin_mgr,
+                skill_proxy=skill_proxy,
+                ft_enabled=ft_enabled,
+            )
 
-        def do_GET(self) -> None:
-            parsed = urlsplit(self.path)
-            path = parsed.path
-            if path == "/" or path == "/index.html":
-                index_file = resolved_assets / "index.html"
-                if not index_file.is_file():
-                    self._send_json(
-                        HTTPStatus.SERVICE_UNAVAILABLE,
-                        {"error": f"Web workspace assets missing under {resolved_assets}"},
-                    )
-                    return
-                body = index_file.read_text(encoding="utf-8").replace("__PANEL_TOKEN__", app.token)
-                self._send_bytes(
-                    HTTPStatus.OK,
-                    body.encode("utf-8"),
-                    "text/html; charset=utf-8",
-                )
-                return
-            if path.startswith("/assets/") or path in {
-                "/openarm_v10.glb",
-                "/favicon.svg",
-                "/panel.css",
-                "/panel.js",
-            }:
-                self._send_static(path.lstrip("/"))
-                return
-            if path == "/api/catalog":
-                self._send_json(HTTPStatus.OK, app.catalog())
-                return
-            if path == "/api/status":
-                self._send_json(HTTPStatus.OK, app.workflow.snapshot())
-                return
-            if path == "/api/camera-health":
-                self._send_json(HTTPStatus.OK, _safe_camera_health())
-                return
-            if path == "/api/state":
-                self._send_json(
-                    HTTPStatus.OK,
-                    _build_state_payload(
-                        app,
-                        hub,
-                        camera_health_fn=_safe_camera_health,
-                        twin_mgr=twin_mgr,
-                        skill_proxy=skill_proxy,
-                        ft_enabled=ft_enabled,
-                    ),
-                )
-                return
-            if path == "/api/signals":
-                qs = parse_qs(parsed.query)
-                try:
-                    after = int((qs.get("after") or ["0"])[0])
-                    if after < 0:
-                        raise ValueError("after must be >= 0")
-                except ValueError as exc:
-                    self._send_json(HTTPStatus.BAD_REQUEST, {"error": str(exc)})
-                    return
-                self._send_json(HTTPStatus.OK, hub.signals_after(after))
-                return
-            if path.startswith("/camera/"):
-                role = path.removeprefix("/camera/")
-                if role not in camera_ports:
-                    self._send_json(HTTPStatus.NOT_FOUND, {"error": f"unknown camera: {role}"})
-                    return
-                self._proxy_mjpeg(*camera_ports[role])
-                return
-            self._send_json(HTTPStatus.NOT_FOUND, {"error": "not found"})
+        def signals(self, after: int) -> dict[str, Any]:
+            return hub.signals_after(after)
 
-        def do_POST(self) -> None:
-            if not hmac.compare_digest(self.headers.get("X-Operator-Panel-Token", ""), app.token):
-                self._send_json(HTTPStatus.FORBIDDEN, {"error": "invalid token"})
-                return
+    resolved_auth_dir = auth_dir or (Path(DEFAULT_WEB_AUTH_DIR) if DEFAULT_WEB_AUTH_DIR else None)
+    auth: AuthPolicy = (
+        PasswordCookieAuth(
+            resolved_auth_dir,
+            cookie_name="openarm-workspace",
+            workspace_label="OpenArm workspace",
+        )
+        if resolved_auth_dir is not None
+        else NoAuth()
+    )
+
+    def _extra_routes(web_app: web.Application, active_auth: AuthPolicy) -> None:
+        async def _dismiss_alert(request: web.Request) -> web.Response:
+            require_same_origin(request, strict=active_auth.strict_origin)
+            await asyncio.to_thread(_clear_runtime_alert)
+            return web.json_response({"ok": True}, headers={"Cache-Control": "no-store"})
+
+        async def _solve_ik(request: web.Request) -> web.Response:
+            require_same_origin(request, strict=active_auth.strict_origin)
             try:
-                payload = self._read_json()
-                path = urlsplit(self.path).path
-                if path == "/api/start":
-                    result = app.start(payload)
-                elif path == "/api/input":
-                    action = str(payload.get("action", ""))
-                    sig = inspect.signature(app.workflow.send)
-                    if "run_id" in sig.parameters:
-                        snap = app.workflow.snapshot()
-                        result = app.workflow.send(
-                            action,
-                            run_id=str(payload.get("run_id") or snap.get("run_id", "")),
-                            input_revision=int(
-                                payload.get("input_revision", snap.get("input_revision", 0))
-                            ),
-                        )
-                    else:
-                        result = app.workflow.send(action)
-                elif path == "/api/stop":
-                    snap = app.workflow.snapshot()
-                    wf_kind = str(snap.get("workflow", ""))
-                    if wf_kind in {"teleop", "control-real"}:
-                        # OpenArm C++ runs under sudo (root), so signal it directly via sudo -n
-                        subprocess.run(
-                            [
-                                "sudo",
-                                "-n",
-                                "pkill",
-                                "-INT",
-                                "-f",
-                                "^([^[:space:]]*/)?openarm_unified_150hz([[:space:]]|$)",
-                            ],
-                            check=False,
-                            capture_output=True,
-                        )
-                    try:
-                        result = app.workflow.stop()
-                    except PermissionError:
-                        result = app.workflow.snapshot()
-                elif path == "/api/alert/dismiss":
-                    _clear_runtime_alert()
-                    result = {"ok": True}
-                elif path == "/api/ik/solve":
-                    result = twin_mgr.solve_ik(hub, skill_proxy, payload)
-                elif path == "/api/fk/check":
-                    result = twin_mgr.check_fk(hub, skill_proxy, payload)
-                elif path == "/api/skill/action":
-                    action = str(payload.get("action", "")).strip().lower()
-                    speed_scale = float(payload.get("speed_scale", 0.8))
-                    status, skill_resp = skill_proxy.trigger(action, speed_scale=speed_scale)
-                    self._send_json(status, skill_resp)
-                    return
-                elif path == "/api/skill/move_joints":
-                    status, skill_resp = skill_proxy.forward_post(
-                        "/api/skill/move_joints", payload, timeout_s=20.0
-                    )
-                    self._send_json(status, skill_resp)
-                    return
-                elif path == "/api/skill/move_eef":
-                    status, skill_resp = skill_proxy.forward_post(
-                        "/api/skill/move_eef", payload, timeout_s=20.0
-                    )
-                    self._send_json(status, skill_resp)
-                    return
-                elif path == "/api/skill/gripper":
-                    status, skill_resp = skill_proxy.forward_post(
-                        "/api/skill/gripper", payload, timeout_s=10.0
-                    )
-                    self._send_json(status, skill_resp)
-                    return
-                elif path == "/api/register":
-                    result = app.register(payload)
-                elif path == "/api/config/template":
-                    result = app.config_template(payload)
-                elif path == "/api/config/validate":
-                    result = app.validate_config(payload)
-                elif path == "/api/config/create":
-                    result = app.create_config(payload)
-                else:
-                    self._send_json(HTTPStatus.NOT_FOUND, {"error": "not found"})
-                    return
-            except (ValueError, FileNotFoundError, FileExistsError) as exc:
-                self._send_json(HTTPStatus.BAD_REQUEST, {"error": str(exc)})
-                return
-            except _CapabilityUnavailable:
-                self._send_json(HTTPStatus.NOT_FOUND, {"error": "not found"})
-                return
-            except RuntimeError as exc:
-                self._send_json(HTTPStatus.CONFLICT, {"error": str(exc)})
-                return
-            self._send_json(HTTPStatus.OK, result)
-
-        def _proxy_mjpeg(self, upstream_port: int, upstream_path: str) -> None:
-            conn = http.client.HTTPConnection("127.0.0.1", upstream_port, timeout=5)
-            try:
-                conn.request("GET", upstream_path)
-                resp = conn.getresponse()
-                if resp.status != 200:
-                    self._send_json(
-                        HTTPStatus.BAD_GATEWAY,
-                        {"error": f"camera stream returned {resp.status}"},
-                    )
-                    return
-                content_type = resp.getheader(
-                    "Content-Type", "multipart/x-mixed-replace; boundary=frame"
-                )
-                self.send_response(HTTPStatus.OK)
-                self.send_header("Content-Type", content_type)
-                self.send_header("Cache-Control", "no-store")
-                self.end_headers()
-                while True:
-                    chunk = resp.read(16384)
-                    if not chunk:
-                        break
-                    self.wfile.write(chunk)
-                    self.wfile.flush()
-            except (BrokenPipeError, ConnectionResetError, TimeoutError, OSError):
-                pass
-            finally:
-                conn.close()
-
-        def _read_json(self) -> dict[str, Any]:
-            try:
-                length = int(self.headers.get("Content-Length", "0"))
+                payload = await request.json()
+                result = await asyncio.to_thread(twin_mgr.solve_ik, hub, skill_proxy, payload)
+                return web.json_response(result, headers={"Cache-Control": "no-store"})
             except ValueError as exc:
-                raise ValueError("invalid content length") from exc
-            if length < 0 or length > MAX_REQUEST_BYTES:
-                raise ValueError("invalid request size")
-            if length == 0:
-                return {}
-            payload = json.loads(self.rfile.read(length))
-            if not isinstance(payload, dict):
-                raise ValueError("request body must be a JSON object")
-            return payload
+                return web.json_response({"error": str(exc)}, status=400)
+            except RuntimeError as exc:
+                return web.json_response({"error": str(exc)}, status=409)
 
-        def _send_static(self, relative: str) -> None:
-            candidate = (resolved_assets / relative).resolve()
+        async def _check_fk(request: web.Request) -> web.Response:
+            require_same_origin(request, strict=active_auth.strict_origin)
             try:
-                candidate.relative_to(resolved_assets)
-            except ValueError:
-                self._send_json(HTTPStatus.NOT_FOUND, {"error": "not found"})
-                return
-            content_type = _CONTENT_TYPES.get(candidate.suffix.lower())
-            if content_type is None or not candidate.is_file():
-                self._send_json(HTTPStatus.NOT_FOUND, {"error": "not found"})
-                return
-            cache_header = (
-                "public, max-age=86400"
-                if candidate.suffix.lower() in {".glb", ".js", ".css", ".woff2"}
-                else "no-store"
-            )
-            accept_enc = self.headers.get("Accept-Encoding", "")
-            if candidate.suffix.lower() == ".glb" and "gzip" in accept_enc:
-                with gzip_lock:
-                    body = gzip_cache.get(candidate)
-                    if body is None:
-                        body = gzip.compress(candidate.read_bytes(), compresslevel=6)
-                        gzip_cache[candidate] = body
-                self.send_response(HTTPStatus.OK)
-                self.send_header("Content-Type", content_type)
-                self.send_header("Content-Encoding", "gzip")
-                self.send_header("Content-Length", str(len(body)))
-                self.send_header("Cache-Control", cache_header)
-                self.send_header("X-Content-Type-Options", "nosniff")
-                self.end_headers()
-                self.wfile.write(body)
-                return
-            self._send_bytes(
-                HTTPStatus.OK,
-                candidate.read_bytes(),
-                content_type,
-                cache_control=cache_header,
-            )
+                payload = await request.json()
+                result = await asyncio.to_thread(twin_mgr.check_fk, hub, skill_proxy, payload)
+                return web.json_response(result, headers={"Cache-Control": "no-store"})
+            except ValueError as exc:
+                return web.json_response({"error": str(exc)}, status=400)
+            except RuntimeError as exc:
+                return web.json_response({"error": str(exc)}, status=409)
 
-        def _send_json(self, status: HTTPStatus, payload: Any) -> None:
-            self._send_bytes(
-                status,
-                json.dumps(payload, ensure_ascii=False).encode("utf-8"),
-                "application/json; charset=utf-8",
-            )
+        web_app.router.add_post("/api/alert/dismiss", _dismiss_alert)
+        web_app.router.add_post("/api/ik/solve", _solve_ik)
+        web_app.router.add_post("/api/fk/check", _check_fk)
 
-        def _send_bytes(
-            self,
-            status: HTTPStatus,
-            body: bytes,
-            content_type: str,
-            *,
-            cache_control: str = "no-store",
-        ) -> None:
-            self.send_response(status)
-            self.send_header("Content-Type", content_type)
-            self.send_header("Content-Length", str(len(body)))
-            self.send_header("Cache-Control", cache_control)
-            self.send_header("X-Content-Type-Options", "nosniff")
-            self.end_headers()
-            self.wfile.write(body)
+    cfg = WorkspaceConfig(
+        capabilities=WorkspaceCapabilities(
+            robot_id="openarm",
+            title="OpenArm",
+            subtitle="150 Hz Bimanual",
+            auth_enabled=auth.enabled,
+            control_enabled=True,
+            features=("operations", "signals", "cameras", "skills", "twin_3d"),
+            cameras=camera_descriptors,
+            viewer_3d="three_glb",
+            model_asset_url="/extra/openarm_v10.glb",
+            default_tab="overview",
+        ),
+        bind=bind,
+        port=port,
+        extra_static_dir=extra_static_dir,
+        skill_server_url=skill_server_url,
+        mjpeg_proxy_urls=mjpeg_proxy_urls,
+    )
 
-        def log_message(self, format: str, *args: Any) -> None:
-            return
+    def _cleanup() -> None:
+        hub.close()
+        if panel_app.workflow.snapshot()["active"]:
+            with contextlib.suppress(Exception):
+                panel_app.workflow.stop()
 
-    server = ThreadingHTTPServer((bind, port), WorkspaceHandler)
-    server.daemon_threads = True
+    web_app = create_workspace_app(
+        cfg,
+        auth=auth,
+        workflow=LocalWorkflowProvider(panel_app, on_before_stop=_stop_openarm_cpp_hook),
+        telemetry=_OpenArmTelemetry(),
+        extra_routes=_extra_routes,
+        on_cleanup=_cleanup,
+    )
     hub.start()
-    return server, app, hub
+    return web_app, panel_app, hub
 
 
 def serve_openarm_workspace(
@@ -1166,41 +969,53 @@ def serve_openarm_workspace(
     *,
     bind: str = "0.0.0.0",
     port: int = 8766,
-    asset_root: Path = DEFAULT_ASSET_ROOT,
+    extra_static_dir: Path = DEFAULT_EXTRA_STATIC_DIR,
     vl1s_web_socket: Path = DEFAULT_WEB_VL1S_SOCKET,
     skill_server_url: str = DEFAULT_SKILL_SERVER_URL,
+    auth_dir: Path | None = None,
 ) -> int:
-    server, app, hub = create_workspace_server(
+    """Serve the unified OpenArm Web Workspace on ``bind:port``."""
+    web_app, _panel_app, _hub = create_openarm_workspace_app(
         adapter,
         bind=bind,
         port=port,
-        asset_root=asset_root,
+        extra_static_dir=extra_static_dir,
         vl1s_web_socket=vl1s_web_socket,
         skill_server_url=skill_server_url,
+        auth_dir=auth_dir,
     )
-    print("[INFO] OpenArm OSS Web Workspace (Viser 3D + MoveIt IK) ready.", flush=True)
-    if bind == "0.0.0.0":
-        print(f"[PASS] Workspace local: http://127.0.0.1:{port}", flush=True)
-        print(
-            f"[PASS] Workspace LAN:   http://<jetson-ip>:{port} (trusted LAN / SSH tunnel)",
-            flush=True,
-        )
-    else:
-        print(f"[PASS] Workspace: http://{bind}:{port}", flush=True)
-    try:
-        while True:
-            try:
-                server.serve_forever()
-            except KeyboardInterrupt:
-                if not app.workflow.snapshot()["active"]:
-                    break
-                try:
-                    app.workflow.stop()
-                except RuntimeError as exc:
-                    print(f"[FAIL] {exc}; workspace remains available.", flush=True)
-                    continue
-                break
-    finally:
-        hub.close()
-        server.server_close()
+
+    async def _announce(_app: web.Application) -> None:
+        print("[INFO] OpenArm Web Workspace (unified embodied_ops.workspace) ready.", flush=True)
+        if bind == "0.0.0.0":
+            print(f"[PASS] Workspace local: http://127.0.0.1:{port}", flush=True)
+            print(
+                f"[PASS] Workspace LAN:   http://<jetson-ip>:{port} (trusted LAN / SSH tunnel)",
+                flush=True,
+            )
+        else:
+            print(f"[PASS] Workspace: http://{bind}:{port}", flush=True)
+
+    web_app.on_startup.append(_announce)
+    web.run_app(
+        web_app,
+        host=bind,
+        port=int(port),
+        print=None,
+        access_log=None,
+        shutdown_timeout=2.0,
+        handler_cancellation=True,
+    )
     return 0
+
+
+__all__ = [
+    "DEFAULT_EXTRA_STATIC_DIR",
+    "DEFAULT_LAST_POSE_PATH",
+    "DEFAULT_RUNTIME_ALERT_PATH",
+    "DEFAULT_SKILL_SERVER_URL",
+    "DEFAULT_WEB_VL1S_SOCKET",
+    "Vl1sTelemetryHub",
+    "create_openarm_workspace_app",
+    "serve_openarm_workspace",
+]
