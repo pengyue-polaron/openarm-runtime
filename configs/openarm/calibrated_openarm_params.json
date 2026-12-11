@@ -169,7 +169,7 @@
   "arms": {
     "left_follower": {
       "can": "can3",
-      "parentdev": "1-4.1.3:1.0",
+      "parentdev": "1-4.1.4.3:1.0",
       "side": "left",
       "role": "follower",
       "kp": [
@@ -235,7 +235,7 @@
     },
     "right_follower": {
       "can": "can2",
-      "parentdev": "1-4.1.2:1.0",
+      "parentdev": "1-4.1.4.2:1.0",
       "side": "right",
       "role": "follower",
       "kp": [
@@ -307,7 +307,7 @@
     },
     "left_leader": {
       "can": "can1",
-      "parentdev": "1-4.1.1:1.0",
+      "parentdev": "1-4.1.4.1:1.0",
       "side": "left",
       "role": "leader",
       "gravity_scale": [
@@ -366,7 +366,7 @@
     },
     "right_leader": {
       "can": "can0",
-      "parentdev": "1-4.1.4:1.0",
+      "parentdev": "1-4.1.4.4:1.0",
       "side": "right",
       "role": "leader",
       "gravity_scale": [
