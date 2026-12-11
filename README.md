@@ -111,7 +111,8 @@ just skill-server real             # Add `--real-mirror` (requires `--extra sim`
 |---|---|
 | [`docs/ARCHITECTURE.md`](docs/ARCHITECTURE.md) | Layered architecture, `embodied-ops` v0.13 ownership map, camera IPC vs. preview split, and skill/MCP parity |
 | [`hardware/openarm_ft_sensor/`](hardware/openarm_ft_sensor/README.md) | Hangkai HKVL-75B mounting guide, BOM, and CNC adapter STLs |
-| [`hardware/openarm_wrist_camera/`](hardware/openarm_wrist_camera/README.md) | Official OpenArm v1.1 RealSense D405 wrist camera mount (STL & STEP) |
+| [`hardware/openarm_wrist_camera/`](hardware/openarm_wrist_camera/README.md) | RealSense D405 wrist camera mounts (fixed 31° sandwiched STL + official OpenArm v1.1 STL/STEP) |
+| [`hardware/openarm_finray_jaws/`](hardware/openarm_finray_jaws/README.md) | Drop-in hybrid UMI Fin-Ray TPU 95A compliant gripper jaws (rigid bases + symmetric TPU fingers) |
 | [`docs/DYNAMICS_AND_CALIBRATION.md`](docs/DYNAMICS_AND_CALIBRATION.md) | 150 Hz SocketCAN FD, MIT gains, KDL gravity/RNE/friction & 340 g FT payload model |
 | [`docs/HKVL_SERIAL.md`](docs/HKVL_SERIAL.md) | HKVL-75B `1 Mbps` USB–RS-485 binary frame format & CLI capture |
 | [`docs/DATASETS.md`](docs/DATASETS.md) | LeRobot v3.0 / v2.1 dataset schema & validation |
