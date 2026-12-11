@@ -277,10 +277,10 @@
       "use_gravity_ff": true,
       "gripper_map": {
         "enabled": true,
-        "closed_deg": 6.8,
+        "closed_deg": 9.5,
         "open_deg": -64.5,
         "measured_stops_deg": [
-          5.63,
+          8.0,
           -66.0
         ]
       },
