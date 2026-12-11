@@ -202,10 +202,6 @@ class L1OperatorPanelAdapter:
             if backend not in {"sim", "real"}:
                 raise ValueError("skill-server backend must be sim or real")
             return self._build_skill_server_launch("skill-server", backend)
-        if workflow == "control-sim":
-            return self._build_skill_server_launch("control-sim", "sim")
-        if workflow == "control-real":
-            return self._build_skill_server_launch("control-real", "real")
         if workflow == "inference":
             allowed_keys = {"weights", "task", "mode"}
             unknown = set(values) - allowed_keys

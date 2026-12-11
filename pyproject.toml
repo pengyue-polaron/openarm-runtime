@@ -15,7 +15,7 @@ classifiers = [
     "Typing :: Typed",
 ]
 dependencies = [
-    "embodied-ops[lerobot-dataset,web]>=0.14.2,<0.15",
+    "embodied-ops[lerobot-dataset,web]>=0.14.3,<0.15",
     "tomli>=2.0; python_version < '3.11'",
 ]
 

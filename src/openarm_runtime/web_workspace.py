@@ -1005,7 +1005,9 @@ def _build_state_payload(
 
 
 def _stop_openarm_cpp_hook(snapshot: dict[str, Any]) -> None:
-    if str(snapshot.get("workflow", "")) in {"teleop", "control-real"}:
+    workflow = str(snapshot.get("workflow", ""))
+    name = str(snapshot.get("name", ""))
+    if workflow == "teleop" or (workflow == "skill-server" and name == "skill-server:real"):
         pattern = "^([^[:space:]]*/)?openarm_unified_150hz([[:space:]]|$)"
         res = subprocess.run(["pkill", "-INT", "-f", pattern], check=False, capture_output=True)
         if res.returncode != 0:
