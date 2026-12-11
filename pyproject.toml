@@ -3,7 +3,7 @@ name = "openarm-runtime"
 version = "0.1.0"
 description = "Hardware contracts and runtime composition for the OpenArm"
 readme = "README.md"
-requires-python = ">=3.10"
+requires-python = ">=3.12"
 license = "Apache-2.0"
 authors = [{ name = "PengYue" }]
 classifiers = [
@@ -11,26 +11,26 @@ classifiers = [
     "Intended Audience :: Developers",
     "Operating System :: POSIX :: Linux",
     "Programming Language :: Python :: 3",
-    "Programming Language :: Python :: 3.10",
+    "Programming Language :: Python :: 3.12",
+    "Programming Language :: Python :: 3.13",
     "Typing :: Typed",
 ]
 dependencies = [
     "embodied-ops[lerobot-dataset,web]>=0.14.4,<0.15",
-    "tomli>=2.0; python_version < '3.11'",
 ]
 
 [project.optional-dependencies]
 camera = [
-    "numpy>=2.2,<3; python_version >= '3.12'",
-    "opencv-python-headless>=4.12,<5; python_version >= '3.12' and platform_system == 'Linux'",
-    "zstandard>=0.23; python_version >= '3.12'",
+    "numpy>=2.2,<3",
+    "opencv-python-headless>=4.12,<5; platform_system == 'Linux'",
+    "zstandard>=0.23",
 ]
 dataset = [
-    "lerobot[dataset]>=0.6,<0.7; python_version >= '3.12'",
-    "numpy>=2.2,<3; python_version >= '3.12'",
-    "pandas>=2.3,<3; python_version >= '3.12'",
-    "torch==2.11.0+cpu; python_version >= '3.12'",
-    "torchvision==0.26.0+cpu; python_version >= '3.12'",
+    "lerobot[dataset]>=0.6,<0.7",
+    "numpy>=2.2,<3",
+    "pandas>=2.3,<3",
+    "torch==2.11.0+cpu",
+    "torchvision==0.26.0+cpu",
 ]
 sim = [
     "daqp>=0.7",
@@ -65,16 +65,12 @@ explicit = true
 dev = [
     "build>=1.2",
     "numpy>=2.2,<3",
-    "pytest>=8.3",
     "ruff>=0.11",
 ]
 
 [tool.ruff]
 line-length = 100
-target-version = "py310"
-
-[tool.pytest.ini_options]
-testpaths = ["tests"]
+target-version = "py312"
 
 [tool.ruff.lint]
 select = ["B", "C4", "E4", "E7", "E9", "F", "I", "PIE", "PT", "RUF", "SIM", "UP"]

@@ -78,12 +78,22 @@ Live 4-arm OpenArm hardware on Jetson Orin NX (**3.5× lower J1–J7 RMS**: `1.4
 
 ## Quick Start
 
-For a fresh clone on a workstation, Jetson Thor, or Jetson Orin NX (C++ build requires `cmake`, `g++`, `pkg-config`, OpenArmCAN, `orocos-kdl`, `kdl_parser`, `urdfdom`/`urdfdom_headers`, `yaml-cpp`, and Eigen; `embodied-ops` is installed from PyPI):
+For a fresh clone on a workstation, Jetson Thor, or Jetson Orin NX (**Python 3.12+**, zero Git submodules; `embodied-ops` is installed from PyPI; C++17 build requires `cmake`, `g++`, `pkg-config`, `OpenArmCAN`, `orocos-kdl`, `kdl_parser`, `urdfdom`/`urdfdom_headers`, `yaml-cpp`, and `Eigen`):
 
 ```bash
-uv sync --frozen                   # Add `--extra sim --extra camera --extra dataset` as needed
+uv sync --frozen                   # Add `--extra camera --extra dataset --extra sim` as needed
 just oss-build && just oss-check   # Build C++17 150 Hz controller & offline CTest
 ```
+
+### Dependencies & Package Boundaries
+
+| Layer | Dependency | Source | Role |
+|---|---|---|---|
+| Core runtime & Web UI | [`embodied-ops[lerobot-dataset,web]`](https://github.com/pengyue-polaron/embodied-ops) (`>=0.14.4`) | PyPI | Unified Web Workspace (`:8766`), guarded HTTP/MCP skills, `ThreadedCameraPreviewServer`, `IdleExportWorker`, `AtomicLeRobotEpisode`, LeRobot v3/v2.1 validation & conversion |
+| Optional `[camera]` | `opencv-python-headless`, `numpy`, `zstandard` | PyPI | Live V4L2/RealSense capture owner & `:8088` MJPEG preview |
+| Optional `[dataset]` | `lerobot[dataset]`, `torch+cpu`, `torchvision+cpu`, `pandas` | PyPI + PyTorch CPU | Two-stage raw recording → canonical LeRobotDataset v3.0 export |
+| Optional `[sim]` | `mujoco`, `mink`, `daqp` | PyPI | 1:1 MuJoCo twin, 3D Real2Sim mirror, and 7/14-DOF QP-IK |
+| Real-time C++17 core | `OpenArmCAN`, `orocos-kdl`, `kdl_parser`, `urdfdom`, `yaml-cpp`, `Eigen` | System packages | `150 Hz` SocketCAN FD control, KDL gravity/RNE/friction & FT payload compensation |
 
 For a new physical station, start from [`configs/examples/`](configs/examples/README.md) (set `[ft_sensor].enabled = false` to disable FT capture and right-arm 340 g payload comp).
 
