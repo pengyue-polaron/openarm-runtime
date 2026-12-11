@@ -234,10 +234,7 @@ class DirectLeRobotEpisode:
         if self._committed:
             raise RuntimeError("episode transaction was already committed")
         use_parallel = len(self.identity.contract.cameras) > 1
-        try:
-            self._dataset.save_episode(parallel_encoding=use_parallel)
-        except TypeError:
-            self._dataset.save_episode(parallel_encoding=False)
+        self._dataset.save_episode(parallel_encoding=use_parallel)
         self._finalize()
         assert self._transaction.path is not None
         info = read_json(self._transaction.path / "meta/info.json")
@@ -257,8 +254,8 @@ class DirectLeRobotEpisode:
         if self._episode_health is not None:
             health_path = self._transaction.path / SYNC_HEALTH_PATH
             health_entry = {
-                "episode_index": _non_negative_int(info, "total_episodes") - 1,
                 **self._episode_health,
+                "episode_index": _non_negative_int(info, "total_episodes") - 1,
             }
             existing_lines = (
                 health_path.read_text(encoding="utf-8") if health_path.is_file() else ""

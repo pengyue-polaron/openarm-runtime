@@ -16,7 +16,7 @@ from typing import Any, Protocol
 from .cameras import CameraFrameMetadata, CameraSetValidator
 from .collection.schema import CameraSample, validate_camera_image
 from .configuration import CameraConfig, SystemConfig
-from .v4l2_native import NativeV4L2Stream, supports_pixel_format
+from .v4l2_native import NativeV4L2Stream, find_min_span_match, supports_pixel_format
 
 
 @dataclass(frozen=True)
@@ -79,8 +79,11 @@ class V4L2CameraSet:
         if unsupported:
             raise ValueError(f"enabled camera roles require unsupported drivers: {unsupported}")
         self._startup_timeout_s = config.cameras.startup_timeout_s
+        self._max_age_ns = int(config.cameras.max_age_s * 1_000_000_000)
         self._max_pair_skew_ns = int(config.cameras.max_pair_skew_s * 1_000_000_000)
         self._backend = backend or _NativeV4L2Backend()
+        self._state_lock = threading.Lock()
+        self._capture_lock = threading.Lock()
         self._readers: dict[str, CameraDeviceReader] = {}
         self._epochs: dict[str, str] = {}
         self._last_synced_seq: dict[str, int] = {}
@@ -100,7 +103,18 @@ class V4L2CameraSet:
                     raise TimeoutError("camera set startup timed out")
                 capture = self._readers[stream.role].capture(timeout_s=remaining)
                 validate_camera_image(capture.image, stream)
-                self._last_synced_seq[stream.role] = capture.source_sequence
+                # Leave _last_synced_seq at 0 so the first ring-synced capture can pick
+                # the true global minimum-skew phase across all buffered startup frames.
+                self._last_synced_seq[stream.role] = 0
+            # Brief 1-frame warmup so ring buffers hold >=2 frames before Frame 0 phase-lock.
+            if self._supports_ring_sync() and len(self._streams) > 1:
+                for stream in self._streams:
+                    reader = self._readers[stream.role]
+                    history_fn = getattr(reader, "history", None)
+                    if not callable(history_fn):
+                        continue
+                    while len(history_fn()) < 2 and time.monotonic() < deadline:
+                        time.sleep(0.005)
             self._executor = ThreadPoolExecutor(
                 max_workers=len(self._streams),
                 thread_name_prefix="openarm-camera-set",
@@ -122,25 +136,26 @@ class V4L2CameraSet:
         ):
             raise ValueError("camera capture timeout must be finite and positive")
         deadline = time.monotonic() + timeout_s
-        if self._supports_ring_sync():
-            captures = self._capture_ring_synchronized(deadline=deadline)
-        else:
-            captures = self._capture_roles(
-                tuple(stream.role for stream in self._streams),
-                deadline=deadline,
-            )
-            while True:
-                latest_ns = max(capture.monotonic_ns for capture in captures.values())
-                lagging_roles = tuple(
-                    role
-                    for role, capture in captures.items()
-                    if latest_ns - capture.monotonic_ns > self._max_pair_skew_ns
+        with self._capture_lock:
+            if self._supports_ring_sync():
+                captures = self._capture_ring_synchronized(deadline=deadline)
+            else:
+                captures = self._capture_roles(
+                    tuple(stream.role for stream in self._streams),
+                    deadline=deadline,
                 )
-                if not lagging_roles:
-                    break
-                captures.update(self._capture_roles(lagging_roles, deadline=deadline))
-            for role, capture in captures.items():
-                self._last_synced_seq[role] = capture.source_sequence
+                while True:
+                    latest_ns = max(capture.monotonic_ns for capture in captures.values())
+                    lagging_roles = tuple(
+                        role
+                        for role, capture in captures.items()
+                        if latest_ns - capture.monotonic_ns > self._max_pair_skew_ns
+                    )
+                    if not lagging_roles:
+                        break
+                    captures.update(self._capture_roles(lagging_roles, deadline=deadline))
+                for role, capture in captures.items():
+                    self._last_synced_seq[role] = capture.source_sequence
 
         return self._wrap_samples(captures)
 
@@ -150,10 +165,11 @@ class V4L2CameraSet:
         after: Mapping[str, int] | None = None,
         max_skew_ns: int | None = None,
     ) -> dict[str, CameraSample] | None:
-        """Select the tightest nearest-neighbor synchronized frame set from reader ring buffers."""
+        """Select the tightest fresh nearest-neighbor synchronized frame set from ring buffers."""
 
-        if len(self._readers) != len(self._streams) or self._executor is None:
-            raise RuntimeError("camera set is not open")
+        with self._state_lock:
+            if len(self._readers) != len(self._streams) or self._executor is None:
+                raise RuntimeError("camera set is not open")
         limit_skew_ns = self._max_pair_skew_ns if max_skew_ns is None else max_skew_ns
         min_seq = {
             stream.role: (-1 if after is None else int(after.get(stream.role, -1)))
@@ -167,8 +183,10 @@ class V4L2CameraSet:
     def stream_stats(self) -> dict[str, dict[str, Any]]:
         """Return per-camera V4L2 telemetry (kernel timestamps, drops, stalls, reconnects)."""
 
+        with self._state_lock:
+            readers_snapshot = tuple(self._readers.items())
         report: dict[str, dict[str, Any]] = {}
-        for role, reader in self._readers.items():
+        for role, reader in readers_snapshot:
             stats_fn = getattr(reader, "stats", None)
             if callable(stats_fn):
                 stats = stats_fn()
@@ -176,10 +194,12 @@ class V4L2CameraSet:
         return report
 
     def _supports_ring_sync(self) -> bool:
-        return bool(self._readers) and all(
-            callable(getattr(reader, "closest", None))
+        with self._state_lock:
+            readers = tuple(self._readers.values())
+        return bool(readers) and all(
+            callable(getattr(reader, "history", None))
             and callable(getattr(reader, "wait_next", None))
-            for reader in self._readers.values()
+            for reader in readers
         )
 
     def _match_from_rings(
@@ -188,30 +208,38 @@ class V4L2CameraSet:
         after: Mapping[str, int],
         max_skew_ns: int,
     ) -> dict[str, CameraCapture] | None:
-        latest_by_role: dict[str, CameraCapture] = {}
-        for role, reader in self._readers.items():
-            latest = reader.latest()
-            if latest is None or latest.source_sequence <= after[role]:
-                return None
-            latest_by_role[role] = latest
+        with self._state_lock:
+            readers_snapshot = tuple(self._readers.items())
+        if len(readers_snapshot) != len(self._streams):
+            return None
 
-        # Earliest of the newest frames: every camera has already captured up to
-        # at least anchor_ns, so nearest-neighbor matching never waits on future
-        # frames and bounds asynchronous skew to <= half a frame period.
-        anchor_ns = min(frame.monotonic_ns for frame in latest_by_role.values())
-        selected: dict[str, CameraCapture] = {}
-        for role, reader in self._readers.items():
-            closest_fn = getattr(reader, "closest", None)
-            if callable(closest_fn):
-                candidate = closest_fn(anchor_ns, after_sequence=after[role])
+        # Only consider fresh frames (within half of max_age_s, min 150ms) so an older
+        # buffered tuple never beats a fresh synchronized set after pauses or initial connect.
+        now_ns = time.monotonic_ns()
+        fresh_budget_ns = min(self._max_age_ns, max(150_000_000, self._max_age_ns // 2))
+        min_fresh_ns = now_ns - fresh_budget_ns
+
+        candidates_by_role: dict[str, list[CameraCapture]] = {}
+        for role, reader in readers_snapshot:
+            history_fn = getattr(reader, "history", None)
+            if callable(history_fn):
+                all_new = [f for f in history_fn() if f.source_sequence > after[role]]
+                fresh = [f for f in all_new if f.monotonic_ns >= min_fresh_ns]
+                frames = fresh if fresh else all_new[-2:]
             else:
-                candidate = latest_by_role[role]
-            if candidate is None:
+                latest = reader.latest()
+                frames = (
+                    [latest] if latest is not None and latest.source_sequence > after[role] else []
+                )
+            if not frames:
                 return None
-            selected[role] = candidate
+            candidates_by_role[role] = frames
 
-        timestamps = [frame.monotonic_ns for frame in selected.values()]
-        if max(timestamps) - min(timestamps) > max_skew_ns:
+        result = find_min_span_match(candidates_by_role)
+        if result is None:
+            return None
+        span_ns, selected = result
+        if span_ns > max_skew_ns:
             return None
         return selected
 
@@ -282,9 +310,12 @@ class V4L2CameraSet:
     def latest(self) -> dict[str, CameraSample]:
         """Snapshot the newest frames without advancing collection delivery state."""
 
-        if len(self._readers) != len(self._streams) or self._executor is None:
-            raise RuntimeError("camera set is not open")
-        captures = {role: reader.latest() for role, reader in self._readers.items()}
+        with self._state_lock:
+            if len(self._readers) != len(self._streams) or self._executor is None:
+                raise RuntimeError("camera set is not open")
+            readers_snapshot = tuple(self._readers.items())
+            epochs_snapshot = dict(self._epochs)
+        captures = {role: reader.latest() for role, reader in readers_snapshot}
         if any(capture is None for capture in captures.values()):
             return {}
         stream_by_role = {stream.role: stream for stream in self._streams}
@@ -293,7 +324,7 @@ class V4L2CameraSet:
                 CameraFrameMetadata(
                     role=role,
                     device_id=str(stream_by_role[role].device_id),
-                    stream_epoch=self._epochs[role],
+                    stream_epoch=epochs_snapshot[role],
                     source_sequence=capture.source_sequence,
                     monotonic_ns=capture.monotonic_ns,
                 ),
@@ -338,16 +369,19 @@ class V4L2CameraSet:
 
     def _close(self) -> None:
         errors: list[BaseException] = []
-        executor, self._executor = self._executor, None
-        for role in reversed(tuple(self._readers)):
+        with self._state_lock:
+            executor, self._executor = self._executor, None
+            readers_to_close = list(reversed(tuple(self._readers.values())))
+            self._readers.clear()
+            self._epochs.clear()
+            self._last_synced_seq.clear()
+        for reader in readers_to_close:
             try:
-                self._readers.pop(role).close()
+                reader.close()
             except BaseException as error:
                 errors.append(error)
         if executor is not None:
             executor.shutdown(wait=True, cancel_futures=True)
-        self._epochs.clear()
-        self._last_synced_seq.clear()
         if errors:
             raise RuntimeError(f"failed to stop {len(errors)} camera stream(s)") from errors[0]
 

@@ -386,8 +386,9 @@ def _run_rgbd_command(args: argparse.Namespace) -> int:
     if args.json:
         print(json.dumps(report.as_dict(), indent=2, sort_keys=True))
     else:
+        status = "PASS" if report.synced_frames > 0 else "FAIL"
         print(
-            f"PASS rgbd ({report.stream_count} streams, {report.synced_frames} synced frames in "
+            f"{status} rgbd ({report.stream_count} streams, {report.synced_frames} synced frames in "
             f"{report.duration_s:.2f}s, {report.effective_fps:.2f} FPS, "
             f"skew p50={report.p50_skew_ms:.2f}ms p95={report.p95_skew_ms:.2f}ms "
             f"max={report.max_skew_ms:.2f}ms)"
@@ -399,7 +400,7 @@ def _run_rgbd_command(args: argparse.Namespace) -> int:
                 f"stalls={info['stalls']} reconn={info['reconnects']} "
                 f"kts={'Y' if info['kernel_timestamps'] else 'N'} ({info['usb_port']})"
             )
-    return 0
+    return 0 if report.synced_frames > 0 else 2
 
 
 def _run_camera_check(args: argparse.Namespace) -> int:

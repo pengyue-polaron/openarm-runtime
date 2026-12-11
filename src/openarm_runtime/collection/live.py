@@ -161,9 +161,10 @@ class LiveCollectionSource:
             yield CollectionSample(observation, action, cameras, ft, scale), now_ns
             now_loop = time.monotonic_ns()
             next_tick += period_ns
-            if now_loop - next_tick > period_ns:
-                # Avoid burst catch-up storms after any transient stall.
-                next_tick = now_loop + period_ns
+            if now_loop > next_tick:
+                # Reset without sleeping when already behind to prevent burst catch-up
+                # storms without needlessly dropping effective capture FPS.
+                next_tick = now_loop
             remaining_ns = next_tick - now_loop
             if remaining_ns > 0:
                 time.sleep(remaining_ns / 1_000_000_000)

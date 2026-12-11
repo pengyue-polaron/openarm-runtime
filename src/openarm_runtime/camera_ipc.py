@@ -9,6 +9,7 @@ import socketserver
 import struct
 import threading
 import time
+from contextlib import suppress
 from dataclasses import asdict
 from pathlib import Path
 from typing import Any, Protocol
@@ -84,6 +85,9 @@ class RawCameraBridgeServer:
         self._server: _ThreadingUnixServer | None = None
         self._thread: threading.Thread | None = None
         self._error: BaseException | None = None
+        self._clients_lock = threading.Lock()
+        self._active_clients: set[socket.socket] = set()
+        self._closing = threading.Event()
 
     def __enter__(self) -> RawCameraBridgeServer:
         self.start()
@@ -114,8 +118,16 @@ class RawCameraBridgeServer:
         thread.start()
 
     def close(self) -> None:
+        self._closing.set()
         server, self._server = self._server, None
         thread, self._thread = self._thread, None
+        with self._clients_lock:
+            clients = tuple(self._active_clients)
+        for sock in clients:
+            with suppress(OSError):
+                sock.shutdown(socket.SHUT_RDWR)
+            with suppress(OSError):
+                sock.close()
         if server is not None:
             server.shutdown()
             server.server_close()
@@ -128,6 +140,14 @@ class RawCameraBridgeServer:
                 self.socket_path.unlink()
         except FileNotFoundError:
             pass
+
+    def register_client(self, sock: socket.socket) -> None:
+        with self._clients_lock:
+            self._active_clients.add(sock)
+
+    def unregister_client(self, sock: socket.socket) -> None:
+        with self._clients_lock:
+            self._active_clients.discard(sock)
 
     def exception(self) -> BaseException | None:
         return self._error
@@ -176,7 +196,7 @@ class RawCameraBridgeServer:
 
         deadline = time.monotonic() + wait_s
         sync_fn = getattr(self._source, "sync_snapshot", None)
-        while True:
+        while not self._closing.is_set():
             if callable(sync_fn):
                 samples = sync_fn(after=sequence_after, max_skew_ns=self._max_skew_ns)
                 if samples is not None:
@@ -198,16 +218,17 @@ class RawCameraBridgeServer:
                 if all_changed and synchronized:
                     return self._encode_samples(samples)
             if time.monotonic() >= deadline:
-                return (
-                    {
-                        "ok": True,
-                        "version": _PROTOCOL_VERSION,
-                        "changed": False,
-                        "payload_bytes": 0,
-                    },
-                    b"",
-                )
+                break
             time.sleep(0.002)
+        return (
+            {
+                "ok": True,
+                "version": _PROTOCOL_VERSION,
+                "changed": False,
+                "payload_bytes": 0,
+            },
+            b"",
+        )
 
     def _encode_samples(self, samples: dict[str, CameraSample]) -> tuple[dict[str, Any], bytes]:
         arrays: list[dict[str, Any]] = []
@@ -417,12 +438,23 @@ class _ThreadingUnixServer(socketserver.ThreadingMixIn, socketserver.UnixStreamS
 
 class _RawCameraRequestHandler(socketserver.BaseRequestHandler):
     def handle(self) -> None:
-        while True:
-            request = _receive_request(self.request)
-            if request is None:
-                return
-            header, payload = self.server.bridge.response(request)
-            _send_response(self.request, header, payload)
+        bridge = self.server.bridge
+        bridge.register_client(self.request)
+        try:
+            while True:
+                try:
+                    request = _receive_request(self.request)
+                except OSError:
+                    return
+                if request is None:
+                    return
+                header, payload = bridge.response(request)
+                try:
+                    _send_response(self.request, header, payload)
+                except OSError:
+                    return
+        finally:
+            bridge.unregister_client(self.request)
 
 
 class _NumpyFrameCodec:

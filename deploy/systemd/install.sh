@@ -35,6 +35,8 @@ else
 fi
 
 sudo udevadm control --reload-rules
-sudo udevadm trigger --subsystem-match=usb --subsystem-match=video4linux || true
+sudo udevadm trigger --action=change --subsystem-match=usb --subsystem-match=video4linux || true
 sudo systemctl daemon-reload
-sudo systemctl enable --now openarm-usb-tune.service openarm-can-rename.service openarm-panel.service
+sudo systemctl enable openarm-usb-tune.service openarm-can-rename.service openarm-panel.service
+sudo systemctl restart openarm-usb-tune.service
+sudo systemctl start openarm-can-rename.service openarm-panel.service

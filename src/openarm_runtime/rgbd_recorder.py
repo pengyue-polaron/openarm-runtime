@@ -7,6 +7,7 @@ long multi-camera RGB-D sessions keep constant RAM usage.
 
 from __future__ import annotations
 
+import errno
 import json
 import queue
 import shutil
@@ -27,6 +28,7 @@ from .v4l2_native import (
     NativeV4L2Stream,
     V4L2Frame,
     discover_realsense_streams,
+    find_min_span_match,
 )
 
 _DEFAULT_WRITER_QUEUE_DEPTH = 32
@@ -72,6 +74,37 @@ def _percentile(sorted_values: Sequence[float], pct: float) -> float:
     return float(sorted_values[idx])
 
 
+def _probe_nvenc_usable(ffmpeg_bin: str) -> bool:
+    """Verify h264_nvenc actually initializes on this GPU (Jetson ffmpeg often lacks desktop NVENC)."""
+
+    try:
+        res = subprocess.run(
+            [
+                ffmpeg_bin,
+                "-hide_banner",
+                "-loglevel",
+                "error",
+                "-f",
+                "lavfi",
+                "-i",
+                "color=c=black:s=64x64:d=0.04",
+                "-frames:v",
+                "1",
+                "-c:v",
+                "h264_nvenc",
+                "-f",
+                "null",
+                "-",
+            ],
+            capture_output=True,
+            timeout=5,
+            check=False,
+        )
+        return res.returncode == 0
+    except (OSError, subprocess.TimeoutExpired):
+        return False
+
+
 def _detect_ffmpeg_encoder() -> tuple[str, list[str]] | None:
     ffmpeg = shutil.which("ffmpeg")
     if ffmpeg is None:
@@ -84,13 +117,27 @@ def _detect_ffmpeg_encoder() -> tuple[str, list[str]] | None:
             timeout=5,
             check=False,
         ).stdout
-    except OSError:
+    except (OSError, subprocess.TimeoutExpired):
         return None
-    if "h264_nvenc" in out:
+    if "h264_nvenc" in out and _probe_nvenc_usable(ffmpeg):
         return ffmpeg, ["-c:v", "h264_nvenc", "-preset", "p1", "-tune", "ll", "-b:v", "6M"]
     if "libx264" in out:
         return ffmpeg, ["-c:v", "libx264", "-preset", "ultrafast", "-crf", "20"]
     return ffmpeg, ["-c:v", "mpeg4", "-q:v", "4"]
+
+
+def _enqueue_sentinel(
+    q: queue.Queue[Any], thread: threading.Thread, *, timeout_s: float = 5.0
+) -> None:
+    """Send None sentinel without deadlocking if the worker thread already died."""
+
+    deadline = time.monotonic() + timeout_s
+    while thread.is_alive() and time.monotonic() < deadline:
+        try:
+            q.put(None, timeout=0.1)
+            return
+        except queue.Full:
+            continue
 
 
 class _BoundedRgbWriter:
@@ -122,16 +169,24 @@ class _BoundedRgbWriter:
         )
         self._thread.start()
 
-    def push(self, image: np.ndarray) -> None:
+    def is_full(self) -> bool:
+        return self._queue.full()
+
+    def check_health(self) -> None:
         if self._error is not None:
             raise RuntimeError(f"RGB writer {self._role} failed") from self._error
+
+    def push(self, image: np.ndarray) -> bool:
+        self.check_health()
         try:
             self._queue.put_nowait(image)
+            return True
         except queue.Full:
             self.dropped += 1
+            return False
 
     def close(self) -> None:
-        self._queue.put(None)
+        _enqueue_sentinel(self._queue, self._thread, timeout_s=5.0)
         self._thread.join(timeout=30.0)
         if self._error is not None:
             raise RuntimeError(f"RGB writer {self._role} failed") from self._error
@@ -180,7 +235,17 @@ class _BoundedRgbWriter:
         finally:
             with suppress(OSError):
                 proc.stdin.close()
-            rc = proc.wait(timeout=15)
+            try:
+                rc = proc.wait(timeout=15)
+            except subprocess.TimeoutExpired:
+                proc.terminate()
+                try:
+                    rc = proc.wait(timeout=5)
+                except subprocess.TimeoutExpired:
+                    proc.kill()
+                    rc = proc.wait(timeout=5)
+                if self._error is None:
+                    self._error = RuntimeError(f"ffmpeg timed out closing {self._role}")
             if rc != 0 and self._error is None:
                 self._error = RuntimeError(f"ffmpeg exited with code {rc} for {self._role}")
 
@@ -226,6 +291,8 @@ class _BoundedDepthWriter:
     ) -> None:
         self._role = role
         self._output_dir = output_dir
+        if self._output_dir.exists() and any(self._output_dir.iterdir()):
+            raise ValueError(f"depth output directory is not empty: {self._output_dir}")
         self._output_dir.mkdir(parents=True, exist_ok=True)
         self._chunk_frames = max(1, chunk_frames)
         self._queue: queue.Queue[np.ndarray | None] = queue.Queue(maxsize=queue_depth)
@@ -248,16 +315,24 @@ class _BoundedDepthWriter:
         )
         self._thread.start()
 
-    def push(self, depth_u16: np.ndarray) -> None:
+    def is_full(self) -> bool:
+        return self._queue.full()
+
+    def check_health(self) -> None:
         if self._error is not None:
             raise RuntimeError(f"Depth writer {self._role} failed") from self._error
+
+    def push(self, depth_u16: np.ndarray) -> bool:
+        self.check_health()
         try:
             self._queue.put_nowait(depth_u16)
+            return True
         except queue.Full:
             self.dropped += 1
+            return False
 
     def close(self) -> None:
-        self._queue.put(None)
+        _enqueue_sentinel(self._queue, self._thread, timeout_s=5.0)
         self._thread.join(timeout=30.0)
         if self._error is not None:
             raise RuntimeError(f"Depth writer {self._role} failed") from self._error
@@ -306,6 +381,13 @@ def run_multicam_rgbd_session(
 ) -> SyncBatchReport:
     """Open all discovered RealSense RGB(+Depth) streams, sync via ring buffers, and record/bench."""
 
+    if duration_s <= 0:
+        raise ValueError("duration_s must be positive")
+    if width <= 0 or height <= 0 or fps <= 0:
+        raise ValueError("width, height, and fps must be positive")
+    if max_skew_ms < 0:
+        raise ValueError("max_skew_ms must be non-negative")
+
     discovered = discover_realsense_streams()
     if serials:
         wanted = set(serials)
@@ -319,12 +401,16 @@ def run_multicam_rgbd_session(
     stream_meta: dict[str, DiscoveredRealSenseStream] = {}
     writers: dict[str, _BoundedRgbWriter | _BoundedDepthWriter] = {}
     ts_file = None
+    cleanup_errors: list[BaseException] = []
 
     def _resolve_discovered(item: DiscoveredRealSenseStream) -> Path:
         for candidate in discover_realsense_streams():
             if candidate.serial == item.serial and candidate.kind == item.kind:
                 return candidate.device
-        return item.device
+        raise OSError(
+            errno.ENODEV,
+            f"RealSense {item.serial} ({item.kind}) is currently absent from /dev/v4l/by-path",
+        )
 
     try:
         # Phase 1: Negotiate V4L2 format + MMAP buffers on every endpoint BEFORE STREAMON.
@@ -350,12 +436,21 @@ def run_multicam_rgbd_session(
             stream.start()
             time.sleep(0.03)
 
-        # Wait for every stream to deliver at least one frame before timing begins.
+        # Wait for every stream to fill at least 2 frames into its ring buffer so Frame 0
+        # locks onto the true global minimum-skew phase instead of a startup stagger offset.
+        warmup_deadline = time.monotonic() + 5.0
         for stream in streams.values():
-            stream.capture(timeout_s=5.0)
+            while len(stream.history()) < 2:
+                remaining = warmup_deadline - time.monotonic()
+                if remaining <= 0:
+                    stream.capture(timeout_s=1.0)
+                    break
+                time.sleep(0.005)
 
         if output_dir is not None:
             output_dir = output_dir.expanduser().resolve()
+            if output_dir.exists() and any(output_dir.iterdir()):
+                raise ValueError(f"recording output directory is not empty: {output_dir}")
             output_dir.mkdir(parents=True, exist_ok=True)
             for role, item in stream_meta.items():
                 if item.kind == "rgb":
@@ -375,51 +470,64 @@ def run_multicam_rgbd_session(
 
         max_skew_ns = int(max_skew_ms * 1_000_000)
         period_ns = round(1_000_000_000 / fps)
-        after_seq = {
-            role: (stream.latest().source_sequence if stream.latest() else 0)
-            for role, stream in streams.items()
-        }  # type: ignore[union-attr]
+        after_seq = dict.fromkeys(streams, 0)
         skews_ms: list[float] = []
         synced_frames = 0
+        batch_drops = 0
 
         t_start = time.monotonic()
         t_end = t_start + duration_s
         next_tick = time.monotonic_ns()
+        phase_wait_started: float | None = None
 
         while time.monotonic() < t_end:
-            latest_map: dict[str, V4L2Frame] = {}
+            candidates: dict[str, list[V4L2Frame]] = {}
             ready = True
             for role, stream in streams.items():
-                latest = stream.latest()
-                if latest is None or latest.source_sequence <= after_seq[role]:
+                frames = [f for f in stream.history() if f.source_sequence > after_seq[role]]
+                if not frames:
                     ready = False
                     break
-                latest_map[role] = latest
+                candidates[role] = frames
 
             if not ready:
                 time.sleep(0.002)
                 continue
 
-            anchor_ns = min(frame.monotonic_ns for frame in latest_map.values())
-            matched: dict[str, V4L2Frame] = {}
-            ok = True
-            for role, stream in streams.items():
-                cand = stream.closest(anchor_ns, after_sequence=after_seq[role])
-                if cand is None:
-                    ok = False
-                    break
-                matched[role] = cand
-
-            if not ok:
+            match = find_min_span_match(candidates)
+            if match is None:
                 time.sleep(0.002)
                 continue
 
-            ts_values = [frame.monotonic_ns for frame in matched.values()]
-            skew_ns = max(ts_values) - min(ts_values)
+            skew_ns, matched = match
+            if skew_ns > period_ns:
+                now_m = time.monotonic()
+                if phase_wait_started is None:
+                    phase_wait_started = now_m
+                if now_m - phase_wait_started < (1.2 / fps):
+                    time.sleep(0.002)
+                    continue
+            phase_wait_started = None
+
             if skew_ns > max_skew_ns:
                 time.sleep(0.002)
                 continue
 
+            # Atomic backpressure: check all writers before committing the batch so
+            # video/depth frame indices and timestamps.jsonl stay 100% 1:1 aligned.
+            if writers:
+                for writer in writers.values():
+                    writer.check_health()
+                if any(writer.is_full() for writer in writers.values()):
+                    batch_drops += 1
+                    for role, frame in matched.items():
+                        after_seq[role] = frame.source_sequence
+                        if writers[role].is_full():
+                            writers[role].dropped += 1
+                    continue
+
+            ts_values = [frame.monotonic_ns for frame in matched.values()]
+            anchor_ns = (min(ts_values) + max(ts_values)) // 2
             skew_ms = skew_ns / 1_000_000.0
             skews_ms.append(skew_ms)
             synced_frames += 1
@@ -449,8 +557,8 @@ def run_multicam_rgbd_session(
 
             now_ns = time.monotonic_ns()
             next_tick += period_ns
-            if now_ns - next_tick > period_ns:
-                next_tick = now_ns + period_ns
+            if now_ns > next_tick:
+                next_tick = now_ns
             rem_ns = next_tick - now_ns
             if rem_ns > 0:
                 time.sleep(rem_ns / 1_000_000_000)
@@ -467,14 +575,25 @@ def run_multicam_rgbd_session(
         }
     finally:
         if ts_file is not None:
-            ts_file.close()
+            with suppress(OSError):
+                ts_file.close()
         for writer in writers.values():
-            writer.close()
+            try:
+                writer.close()
+            except BaseException as exc:
+                cleanup_errors.append(exc)
         for stream in streams.values():
-            with suppress(Exception):
+            try:
                 stream.close()
+            except BaseException as exc:
+                cleanup_errors.append(exc)
+
+    if cleanup_errors:
+        raise cleanup_errors[0]
 
     writer_drops = {role: w.dropped for role, w in writers.items()}
+    if batch_drops:
+        writer_drops["_dropped_batches"] = batch_drops
     report = SyncBatchReport(
         duration_s=elapsed_s,
         synced_frames=synced_frames,
