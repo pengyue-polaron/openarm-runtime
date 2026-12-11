@@ -2,24 +2,18 @@
 
 from __future__ import annotations
 
-import argparse
-import json
-import os
 import sys
 from pathlib import Path
 from typing import Any
 
 from embodied_ops.export_queue import (
-    MANIFEST_NAME,
-    CollectionExportBusy,
     IdleExportWorker as SharedIdleExportWorker,
     enqueue_saved_recording as _enqueue_saved_recording,
     export_overview as _export_overview,
     export_overview_multi,
-    export_result_path,
     pending_exports as _pending_exports,
-    recordings_root as _recordings_root,
-    write_queue_file,
+    run_export_cli,
+    run_export_job,
 )
 
 from .. import console
@@ -27,7 +21,6 @@ from .configuration import CollectionConfig, load_collection_config
 from .raw_export import export_raw_recording
 
 _POLL_S = 3.0
-_EXPORT_NICE = 5
 
 
 def _data_root(config: CollectionConfig) -> Path:
@@ -118,7 +111,9 @@ def create_idle_export_worker(
     )
 
 
-def _resolve_job_config(default_config: CollectionConfig, manifest: dict[str, Any]) -> CollectionConfig:
+def _resolve_job_config(
+    default_config: CollectionConfig, manifest: dict[str, Any]
+) -> CollectionConfig:
     raw_cfg = manifest.get("config_path")
     if isinstance(raw_cfg, str) and raw_cfg.strip():
         candidate = Path(raw_cfg)
@@ -130,60 +125,34 @@ def _resolve_job_config(default_config: CollectionConfig, manifest: dict[str, An
 
 
 def run_job(config: CollectionConfig, recording: Path) -> dict[str, Any] | None:
-    data_root = _data_root(config)
-    root = _recordings_root(data_root).resolve()
-    recording = Path(recording).resolve(strict=True)
-    if recording.parent.parent != root or recording not in pending_exports(config):
-        return None
-    target = export_result_path(data_root, recording.name)
-    manifest = json.loads((recording / MANIFEST_NAME).read_text(encoding="utf-8"))
-    try:
+    def _export(rec: Path, manifest: dict[str, Any]) -> dict[str, Any]:
         job_config = _resolve_job_config(config, manifest)
-        result = export_raw_recording(recording, config=job_config)
-    except CollectionExportBusy:
-        return None
-    except Exception as exc:
-        report: dict[str, Any] = {"state": "failed", "detail": str(exc)}
-    else:
-        report = {
+        result = export_raw_recording(rec, config=job_config)
+        return {
             "state": "exported" if result.stored_frames else "stationary",
             "stored_frames": result.stored_frames,
             "sampled_frames": result.sampled_frames,
             "trimmed_frames": result.trimmed_frames,
             "dataset": str(result.root) if result.root is not None else None,
         }
-    record = {
-        "bag_id": manifest["bag_id"],
-        "experiment": manifest["experiment"],
-        **report,
-    }
-    write_queue_file(target, record)
-    console.step(f"Dataset export {recording.name}: {report['state']}")
-    return record
+
+    return run_export_job(
+        data_root=_data_root(config),
+        recording=recording,
+        exporter=_export,
+        on_complete=lambda rec, record: console.step(
+            f"Dataset export {rec.name}: {record['state']}"
+        ),
+    )
 
 
 def main() -> int:
-    parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--config", type=Path, required=True)
-    mode = parser.add_mutually_exclusive_group()
-    mode.add_argument("--job", type=Path, help=argparse.SUPPRESS)
-    mode.add_argument("--enqueue", type=Path, help="queue a previously saved raw recording")
-    args = parser.parse_args()
-    config = load_collection_config(args.config)
-    if args.enqueue:
-        enqueue_saved_recording(config, args.enqueue)
-        return 0
-    try:
-        os.nice(_EXPORT_NICE)
-    except OSError:
-        pass
-    try:
-        jobs = [args.job] if args.job else pending_exports(config)
-        for recording in jobs:
-            run_job(config, recording)
-    except KeyboardInterrupt:
-        return 130
-    return 0
+    return run_export_cli(
+        description=__doc__,
+        load_config=load_collection_config,
+        data_root_for=_data_root,
+        run_job_fn=run_job,
+    )
 
 
 if __name__ == "__main__":

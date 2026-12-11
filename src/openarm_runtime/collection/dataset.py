@@ -5,14 +5,21 @@ from __future__ import annotations
 import json
 import os
 import re
-import shutil
-import stat
 from collections.abc import Callable, Mapping
 from dataclasses import dataclass, replace
 from pathlib import Path
 from typing import Any, Protocol
 
-from embodied_ops import OutputDirectoryTransaction, atomic_write_text
+from embodied_ops import atomic_write_text
+from embodied_ops.datasets import (
+    AtomicLeRobotEpisode,
+    EpisodeDatasetBackend as DatasetBackend,
+    copy_dataset_snapshot,
+    non_negative_json_int as _non_negative_int,
+    read_json_object as read_json,
+    validate_no_transaction_leftovers,
+    validate_real_dataset_tree as _validate_real_dataset_tree,
+)
 
 from .dependencies import collection_dependency_error, require_collection_python
 from .schema import DATASET_SCHEMA, DatasetContract, canonical_dataset_contract, normalize_task
@@ -51,16 +58,6 @@ _REPRODUCIBILITY_FIELDS = {
     "teleoperation_provider",
     "teleoperation_state_protocol_version",
 }
-
-
-class DatasetBackend(Protocol):
-    def add_frame(self, frame: dict[str, Any]) -> None: ...
-
-    def save_episode(self, parallel_encoding: bool = False) -> None: ...
-
-    def clear_episode_buffer(self) -> None: ...
-
-    def finalize(self) -> None: ...
 
 
 class DatasetBackendFactory(Protocol):
@@ -175,22 +172,35 @@ class DirectLeRobotEpisode:
         self.provenance = snapshot
         self._factory = backend_factory
         self._inspector = inspector or inspect_direct_dataset
-        self._transaction: OutputDirectoryTransaction | None = None
-        self._dataset: DatasetBackend | None = None
         self._episode_health: dict[str, Any] | None = None
         self._source_recording_id: str | None = None
-        self._finalized = False
-        self._committed = False
+        self._tx = AtomicLeRobotEpisode(
+            target_root=self.identity.target_root,
+            prepare_existing=self._prepare_existing,
+            create_backend=lambda staging: self._factory.create(self.identity, staging),
+            resume_backend=lambda staging: self._factory.resume(self.identity, staging),
+            on_before_commit=self._write_metadata,
+            validate_staged=lambda staging: self._inspector(
+                replace(self.identity, target_root=staging),
+                expected_task=self.task,
+                expected_provenance=self.provenance,
+            ),
+            parallel_encoding=len(self.identity.contract.cameras) > 1,
+        )
 
-    def __enter__(self) -> DirectLeRobotEpisode:
+    def _prepare_existing(self) -> int:
         state = self._inspector(
             self.identity,
             expected_task=self.task,
             expected_provenance=self.provenance,
         )
-        exists = state.total_episodes > 0
-        if exists:
-            previous = read_json(self.identity.target_root / PROVENANCE_PATH)
+        if state.total_episodes > 0:
+            prov_path = self.identity.target_root / PROVENANCE_PATH
+            if not prov_path.is_file():
+                legacy_prov = self.identity.target_root / "meta/vlai_l1.json"
+                if legacy_prov.is_file():
+                    prov_path = legacy_prov
+            previous = read_json(prov_path)
             changed = sorted(
                 key for key, value in self.provenance.items() if previous.get(key) != value
             )
@@ -199,31 +209,55 @@ class DirectLeRobotEpisode:
                     "collection provenance changed; use a new experiment "
                     f"identity (fields={changed})"
                 )
+        return state.total_episodes
 
-        transaction = OutputDirectoryTransaction(
-            self.identity.target_root,
-            overwrite=exists,
-            precreate_staging=False,
+    def _write_metadata(self, staging: Path, info: dict[str, Any]) -> None:
+        total_episodes = _non_negative_int(info, "total_episodes")
+        total_frames = _non_negative_int(info, "total_frames")
+        payload = {
+            **self.provenance,
+            "dataset_schema": DATASET_SCHEMA,
+            "repo_id": self.identity.repo_id,
+            "experiment": self.identity.experiment,
+            "task": self.task,
+            "total_episodes": total_episodes,
+            "total_frames": total_frames,
+        }
+        atomic_write_text(
+            staging / PROVENANCE_PATH,
+            json.dumps(payload, indent=2, sort_keys=True) + "\n",
         )
-        transaction.__enter__()
-        self._transaction = transaction
-        assert transaction.path is not None
-        try:
-            if exists:
-                copy_dataset_snapshot(self.identity.target_root, transaction.path)
-                self._dataset = self._factory.resume(self.identity, transaction.path)
-            else:
-                self._dataset = self._factory.create(self.identity, transaction.path)
-        except BaseException as error:
-            transaction.__exit__(type(error), error, error.__traceback__)
-            self._transaction = None
-            raise
+        if self._episode_health is not None:
+            health_path = staging / SYNC_HEALTH_PATH
+            health_entry = {
+                **self._episode_health,
+                "episode_index": total_episodes - 1,
+            }
+            existing_lines = (
+                health_path.read_text(encoding="utf-8") if health_path.is_file() else ""
+            )
+            atomic_write_text(
+                health_path,
+                existing_lines + json.dumps(health_entry, sort_keys=True) + "\n",
+            )
+        if self._source_recording_id is not None:
+            rec_path = staging / EXPORTED_RECORDINGS_PATH
+            rec_entry = {
+                "bag_id": self._source_recording_id,
+                "episode_index": total_episodes - 1,
+            }
+            existing_recs = rec_path.read_text(encoding="utf-8") if rec_path.is_file() else ""
+            atomic_write_text(
+                rec_path,
+                existing_recs + json.dumps(rec_entry, sort_keys=True) + "\n",
+            )
+
+    def __enter__(self) -> DirectLeRobotEpisode:
+        self._tx.__enter__()
         return self
 
     def add_frame(self, frame: dict[str, Any]) -> None:
-        if self._dataset is None:
-            raise RuntimeError("episode transaction has not started")
-        self._dataset.add_frame(frame)
+        self._tx.add_frame(frame)
 
     def set_episode_health(self, health: Mapping[str, Any]) -> None:
         """Attach per-episode sync/capture telemetry persisted on commit."""
@@ -238,84 +272,13 @@ class DirectLeRobotEpisode:
         self._source_recording_id = recording_id.strip()
 
     def commit(self) -> Path:
-        if self._dataset is None or self._transaction is None:
-            raise RuntimeError("episode transaction has not started")
-        if self._committed:
-            raise RuntimeError("episode transaction was already committed")
-        use_parallel = len(self.identity.contract.cameras) > 1
-        self._dataset.save_episode(parallel_encoding=use_parallel)
-        self._finalize()
-        assert self._transaction.path is not None
-        info = read_json(self._transaction.path / "meta/info.json")
-        payload = {
-            **self.provenance,
-            "dataset_schema": DATASET_SCHEMA,
-            "repo_id": self.identity.repo_id,
-            "experiment": self.identity.experiment,
-            "task": self.task,
-            "total_episodes": _non_negative_int(info, "total_episodes"),
-            "total_frames": _non_negative_int(info, "total_frames"),
-        }
-        atomic_write_text(
-            self._transaction.path / PROVENANCE_PATH,
-            json.dumps(payload, indent=2, sort_keys=True) + "\n",
-        )
-        if self._episode_health is not None:
-            health_path = self._transaction.path / SYNC_HEALTH_PATH
-            health_entry = {
-                **self._episode_health,
-                "episode_index": _non_negative_int(info, "total_episodes") - 1,
-            }
-            existing_lines = (
-                health_path.read_text(encoding="utf-8") if health_path.is_file() else ""
-            )
-            atomic_write_text(
-                health_path,
-                existing_lines + json.dumps(health_entry, sort_keys=True) + "\n",
-            )
-        if self._source_recording_id is not None:
-            rec_path = self._transaction.path / EXPORTED_RECORDINGS_PATH
-            rec_entry = {
-                "bag_id": self._source_recording_id,
-                "episode_index": _non_negative_int(info, "total_episodes") - 1,
-            }
-            existing_recs = rec_path.read_text(encoding="utf-8") if rec_path.is_file() else ""
-            atomic_write_text(
-                rec_path,
-                existing_recs + json.dumps(rec_entry, sort_keys=True) + "\n",
-            )
-        self._inspector(
-            replace(self.identity, target_root=self._transaction.path),
-            expected_task=self.task,
-            expected_provenance=self.provenance,
-        )
-        try:
-            return self._transaction.commit()
-        finally:
-            self._committed = self._transaction.committed
+        return self._tx.commit()
 
     def discard(self) -> None:
-        if self._dataset is not None:
-            self._dataset.clear_episode_buffer()
-
-    def _finalize(self) -> None:
-        if self._dataset is not None and not self._finalized:
-            self._dataset.finalize()
-            self._finalized = True
+        self._tx.discard()
 
     def __exit__(self, exc_type, exc, traceback) -> None:
-        cleanup_error: BaseException | None = None
-        try:
-            if not self._committed:
-                self.discard()
-                self._finalize()
-        except BaseException as error:
-            cleanup_error = error
-        finally:
-            if self._transaction is not None:
-                self._transaction.__exit__(exc_type, exc, traceback)
-        if exc_type is None and cleanup_error is not None:
-            raise cleanup_error
+        self._tx.__exit__(exc_type, exc, traceback)
 
 
 def inspect_direct_dataset(
@@ -422,67 +385,6 @@ def provenance_from_config(config: Any) -> dict[str, Any]:
     }
 
 
-def validate_no_transaction_leftovers(target_root: Path) -> None:
-    leftovers = sorted(
-        path.name
-        for pattern in (f".{target_root.name}.staging-*", f".{target_root.name}.backup-*")
-        for path in target_root.parent.glob(pattern)
-    )
-    if leftovers:
-        raise ValueError(
-            f"dataset has an unfinished transaction; inspect it before reuse: {leftovers}"
-        )
-
-
-def copy_dataset_snapshot(source: Path, target: Path) -> None:
-    """Copy metadata and hard-link immutable data/video payloads for one append."""
-
-    target.mkdir(parents=True)
-    for path in source.rglob("*"):
-        relative = path.relative_to(source)
-        destination = target / relative
-        mode = os.lstat(path).st_mode
-        if stat.S_ISLNK(mode):
-            raise ValueError(f"dataset snapshot refuses symbolic links: {path}")
-        if stat.S_ISDIR(mode):
-            destination.mkdir(parents=True, exist_ok=True)
-            continue
-        if not stat.S_ISREG(mode):
-            raise ValueError(f"dataset snapshot refuses special files: {path}")
-        destination.parent.mkdir(parents=True, exist_ok=True)
-        if relative.parts[0] in {"data", "videos", "images"}:
-            try:
-                os.link(path, destination)
-            except OSError as exc:
-                raise RuntimeError(
-                    f"atomic append requires hard-link support for payload {path}"
-                ) from exc
-        else:
-            shutil.copy2(path, destination)
-
-
-def _validate_real_dataset_tree(root: Path) -> None:
-    for directory, names, files in os.walk(root, followlinks=False):
-        directory_path = Path(directory)
-        for name in (*names, *files):
-            path = directory_path / name
-            mode = os.lstat(path).st_mode
-            if stat.S_ISLNK(mode):
-                raise ValueError(f"canonical dataset refuses symbolic links: {path}")
-            if not stat.S_ISDIR(mode) and not stat.S_ISREG(mode):
-                raise ValueError(f"canonical dataset refuses special files: {path}")
-
-
-def read_json(path: Path) -> dict[str, Any]:
-    try:
-        value = json.loads(path.read_text(encoding="utf-8"))
-    except (OSError, json.JSONDecodeError) as exc:
-        raise ValueError(f"cannot read JSON object {path}: {exc}") from exc
-    if not isinstance(value, dict):
-        raise ValueError(f"expected a JSON object: {path}")
-    return value
-
-
 def _validate_features(value: Any, contract: DatasetContract) -> None:
     if not isinstance(value, dict):
         raise ValueError("canonical info.features must be an object")
@@ -499,10 +401,3 @@ def _validate_features(value: Any, contract: DatasetContract) -> None:
                 wanted = list(wanted)
             if actual.get(field) != wanted:
                 raise ValueError(f"canonical feature {key!r}.{field} differs")
-
-
-def _non_negative_int(value: Mapping[str, Any], key: str) -> int:
-    result = value.get(key)
-    if isinstance(result, bool) or not isinstance(result, int) or result < 0:
-        raise ValueError(f"{key} must be a non-negative integer")
-    return result

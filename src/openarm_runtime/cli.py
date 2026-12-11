@@ -343,11 +343,18 @@ def _run_collection_command(args: argparse.Namespace) -> int:
                 )
             return 0
         if args.dataset_command == "export-v21":
-            result = export_v21_dataset(config, args.experiment)
+            identity = identity_from_config(config, args.experiment)
+            target_root = config.derivative_root / f"{args.experiment}_v21"
+            result = export_v21_dataset(
+                source=identity,
+                target_root=target_root,
+                repo_id=f"{identity.repo_id}_v21",
+                expected_provenance=provenance_from_config(config),
+            )
             if args.json:
-                print(json.dumps({"target_root": str(result)}, indent=2))
+                print(json.dumps(result, indent=2, default=str))
             else:
-                console.success(f"Exported LeRobot v2.1: {result}")
+                console.success(f"Exported LeRobot v2.1: {target_root}")
             return 0
         if args.dataset_command == "trim-leading-stillness":
             result = trim_leading_stillness_dataset(
