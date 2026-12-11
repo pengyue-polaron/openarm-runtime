@@ -1,6 +1,6 @@
 # OpenArm v1.0 Wrist Force/Torque Sensor Mounting
 
-The right follower arm in **OpenArm Runtime** (OpenArm v1.0 / v1.1) mounts a six-axis **Hangkai HKVL-75B** force/torque (F/T) sensor inline between the silver `link7` U-fork wrist bracket and the DM4310 parallel-link gripper actuator using two custom CNC aluminum adapters. The **Intel RealSense D405** wrist camera clamps around the DM4310 housing distal to the sensor. [OpenArm CAD & BOM](https://github.com/enactic/openarm_hardware) · [OpenArm URDF & xacro](https://github.com/enactic/openarm_description)
+The right follower arm in **OpenArm Runtime** (OpenArm v1.0 / v1.1) mounts a six-axis **Hangkai HKVL-75B** force/torque (F/T) sensor inline between the silver `link7` U-fork wrist bracket and the DM4310 parallel-link gripper actuator using two custom CNC aluminum adapters. The **Intel RealSense D405** wrist camera mounts distal to the sensor via the recommended [v2 4×M3 sandwiched fixed-31° mount](../openarm_wrist_camera/README.md) (clamped flat between the distal adapter and DM4310) or a clamp bracket. [OpenArm CAD & BOM](https://github.com/enactic/openarm_hardware) · [OpenArm URDF & xacro](https://github.com/enactic/openarm_description)
 
 ![OpenArm Runtime wrist showing the robot wrist, inline Hangkai HKVL-75B F/T sensor, RealSense D405 wrist camera, and parallel-link gripper](../../docs/assets/openarm_oss/openarm_ft_sensor_installation.webp)
 
@@ -55,7 +55,7 @@ Both binary STL exports are in millimetres and verified watertight. CNC-machined
 2. **Mount HKVL-75B to proximal adapter**: Clock the `+X` mark and radial cable exit consistently with the wrist frame, record the orientation relative to `link7`, and fasten the sensor base through the matching Ø66 mm holes.
 3. **Bolt distal adapter to the DM4310 actuator FIRST**: Seat 4 × M3 socket-head cap screws from the counterbored sensor side of [`hkvl75b_to_gripper_adapter.stl`](cad/hkvl75b_to_gripper_adapter.stl) into the rear of the DM4310 gripper motor, confirming the screw heads sit flush below the mating face.
 4. **Bolt the gripper subassembly to the HKVL-75B**: Insert 4 × M6 socket-head cap screws through the four radial scallops into the sensor's black load-side flange. (The sensor covers the M3 counterbores once mounted.)
-5. **Mount D405 & route cables**: Clamp the RealSense D405 wrist camera bracket around the DM4310 housing. Route the HKVL-75B cable back along the wrist with arm-side strain relief, and leave a soft service loop on the D405 cable so cable tension does not bias wrench readings across wrist motion.
+5. **Mount D405 & route cables**: If using the recommended [v2 sandwiched fixed-31° D405 mount](../openarm_wrist_camera/README.md), sandwich its `2.5 mm` flange between the distal adapter and DM4310 during Step 3 (`4 × M3×14/16` SHCS). Route the HKVL-75B cable back along the wrist with arm-side strain relief, and leave a soft service loop on the D405 cable so cable tension does not bias wrench readings across wrist motion.
 
 ---
 

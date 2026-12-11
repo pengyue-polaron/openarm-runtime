@@ -13,16 +13,16 @@ Open-source **150 Hz** bimanual control, dynamics & F/T payload calibration, inl
   <img src="docs/assets/openarm_oss/openarm_station_hero.png" alt="OpenArm Runtime bimanual station" width="88%">
 </p>
 
-- **150 Hz C++17 SocketCAN FD Control**: 4 arms (32 Damiao MIT motors), `4.94 ms` p50 RTT, **0 CAN overruns**, calibrated KDL gravity / RNE / friction feedforward, **3.5× lower J1–J7 RMS**, **6× lower hover jitter**, and **98%** usable gripper stroke.
-- **Inline Wrist F/T Sensor Kit**: Custom CNC adapter STLs for **Hangkai HKVL-75B** (between `link7` and DM4310 gripper) + calibrated **340 g** KDL payload compensation + `1 Mbps` RS-485 driver, toggleable via `[ft_sensor].enabled`.
-- **1:1 MuJoCo Twin & Web Console**: Browser workspace (`:8766`) with live cameras, Real2Sim 3D twin, desk-safe startup homing / reverse park (`+70.3 mm` clearance), and 4-arm telemetry.
-- **Data, IK & Policy Stack**: Synchronized LeRobot v3.0 capture (with v2.1 export), `mink` QP-IK (7-DOF / 14-DOF), collision planner, GraspGen, 150 Hz VLA policy runner (`OAP1`), and unified `embodied-ops` HTTP/MCP Agent Skills.
+- **150 Hz C++17 SocketCAN FD Control**: 4 arms (32 Damiao MIT motors), `4.94 ms` p50 RTT, **0 CAN overruns**, calibrated KDL gravity / RNE / friction feedforward, fault-isolated soft-landing, **3.5× lower J1–J7 RMS**, **6× lower hover jitter**, and **98%** usable gripper stroke.
+- **Open-Source Wrist Hardware Kits**: Inline CNC **Hangkai HKVL-75B** F/T sensor adapters (`340 g` calibrated payload + `1 Mbps` RS-485), 4×M3 sandwiched fixed-31° **RealSense D405** mount (solid `26×26 mm` neck clearing the CNC gripper arch), and drop-in **Hybrid UMI Fin-Ray TPU 95A** compliant gripper jaws.
+- **Unified Web Workspace & 3D Twin**: Browser workspace (`:8766`, powered by PyPI `embodied-ops[web]`) with up to 7 live cameras, Real2Sim Three.js twin + IK/FK planner, one-click Skill Server & Teleop controls, and two-stage raw capture + background LeRobot v3.0 export.
+- **Data, IK & Policy Stack**: Two-stage raw recording + idle LeRobot v3.0 / v2.1 export, `mink` QP-IK (7-DOF / 14-DOF), collision planner, GraspGen, 150 Hz VLA policy runner (`OAP1`), and unified `embodied-ops` HTTP/MCP Agent Skills.
 
 ---
 
-## Wrist F/T Sensor Kit (Hangkai HKVL-75B)
+## Wrist F/T Sensor, D405 Camera Mount & Fin-Ray Jaws
 
-Two CNC 6061 aluminum adapters mount a six-axis **Hangkai HKVL-75B** (`Ø75 × 31.5 mm`, ±200 N / ±8 N·m) inline between the OpenArm `link7` U-fork and DM4310 gripper (`+51.5 mm` axial, `0.34 kg` calibrated payload), with RealSense D405 clamped on the gripper side.
+Two CNC 6061 aluminum adapters mount a six-axis **Hangkai HKVL-75B** (`Ø75 × 31.5 mm`, ±200 N / ±8 N·m) inline between the OpenArm `link7` U-fork and DM4310 gripper (`+51.5 mm` axial, `0.34 kg` calibrated payload), with the **v2 Sandwiched Fixed-31° RealSense D405 Mount** clamped between the distal adapter and DM4310 by the same `4 × M3` bolts and drop-in **Hybrid UMI Fin-Ray TPU 95A** gripper jaws on the linear carriages.
 
 <p align="center">
   <img src="docs/assets/openarm_oss/openarm_ft_sensor_installation.webp" alt="OpenArm wrist with inline Hangkai HKVL-75B F/T sensor and D405 camera" width="76%">
@@ -32,7 +32,15 @@ Two CNC 6061 aluminum adapters mount a six-axis **Hangkai HKVL-75B** (`Ø75 × 3
   <img src="docs/assets/openarm_oss/openarm_ft_sensor_adapters.webp" alt="Dimensioned adapter STLs and inline wrist assembly" width="100%">
 </p>
 
-[Assembly Guide & BOM](hardware/openarm_ft_sensor/README.md) · [Proximal STL (6 mm)](hardware/openarm_ft_sensor/cad/wrist_to_hkvl75b_adapter.stl) · [Distal STL (14 mm)](hardware/openarm_ft_sensor/cad/hkvl75b_to_gripper_adapter.stl) · [HKVL Serial Protocol](docs/HKVL_SERIAL.md) · [OpenArm CAD](https://github.com/enactic/openarm_hardware) · [OpenArm URDF](https://github.com/enactic/openarm_description)
+<p align="center">
+  <img src="docs/assets/openarm_oss/openarm_d405_sandwich_fixed31_showcase.webp" alt="OpenArm v2 sandwiched 2.5 mm flange fixed 31-degree D405 wrist camera mount" width="100%">
+</p>
+
+<p align="center">
+  <img src="docs/assets/openarm_oss/openarm_v1_finray_jaws_showcase.webp" alt="OpenArm v1 hybrid UMI Fin-Ray TPU 95A compliant gripper jaws" width="100%">
+</p>
+
+[F/T Assembly Guide & BOM](hardware/openarm_ft_sensor/README.md) · [D405 Wrist Camera Mounts](hardware/openarm_wrist_camera/README.md) · [Fin-Ray TPU Jaws](hardware/openarm_finray_jaws/README.md) · [HKVL Serial Protocol](docs/HKVL_SERIAL.md) · [OpenArm CAD](https://github.com/enactic/openarm_hardware) · [OpenArm URDF](https://github.com/enactic/openarm_description)
 
 ---
 
@@ -70,13 +78,11 @@ Live 4-arm OpenArm hardware on Jetson Orin NX (**3.5× lower J1–J7 RMS**: `1.4
 
 ## Quick Start
 
-For a fresh clone on a workstation or Jetson Orin NX (C++ build requires `cmake`, `g++`, `pkg-config`, OpenArmCAN, `orocos-kdl`, `kdl_parser`, `urdfdom`/`urdfdom_headers`, `yaml-cpp`, and Eigen):
+For a fresh clone on a workstation, Jetson Thor, or Jetson Orin NX (C++ build requires `cmake`, `g++`, `pkg-config`, OpenArmCAN, `orocos-kdl`, `kdl_parser`, `urdfdom`/`urdfdom_headers`, `yaml-cpp`, and Eigen; `embodied-ops` is installed from PyPI):
 
 ```bash
-git submodule update --init --recursive
-uv sync --dev                      # Add `--extra sim --extra camera --extra dataset` as needed
+uv sync --frozen                   # Add `--extra sim --extra camera --extra dataset` as needed
 just oss-build && just oss-check   # Build C++17 150 Hz controller & offline CTest
-uv run pytest -q                   # Hardware-free integration tests
 ```
 
 For a new physical station, start from [`configs/examples/`](configs/examples/README.md) (set `[ft_sensor].enabled = false` to disable FT capture and right-arm 340 g payload comp).
@@ -109,7 +115,7 @@ just skill-server real             # Add `--real-mirror` (requires `--extra sim`
 
 | Path | Contents |
 |---|---|
-| [`docs/ARCHITECTURE.md`](docs/ARCHITECTURE.md) | Layered architecture, `embodied-ops` v0.13 ownership map, camera IPC vs. preview split, and skill/MCP parity |
+| [`docs/ARCHITECTURE.md`](docs/ARCHITECTURE.md) | Layered architecture, `embodied-ops` v0.14 ownership map, camera IPC vs. preview split, and skill/MCP parity |
 | [`hardware/openarm_ft_sensor/`](hardware/openarm_ft_sensor/README.md) | Hangkai HKVL-75B mounting guide, BOM, and CNC adapter STLs |
 | [`hardware/openarm_wrist_camera/`](hardware/openarm_wrist_camera/README.md) | RealSense D405 wrist camera mounts (fixed 31° sandwiched STL + official OpenArm v1.1 STL/STEP) |
 | [`hardware/openarm_finray_jaws/`](hardware/openarm_finray_jaws/README.md) | Drop-in hybrid UMI Fin-Ray TPU 95A compliant gripper jaws (rigid bases + symmetric TPU fingers) |

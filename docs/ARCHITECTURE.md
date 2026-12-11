@@ -3,7 +3,7 @@
 `openarm-runtime` is the composition root for the 4-arm OpenArm v1.0 / v1.1
 bimanual station. It pairs a **150 Hz C++17 SocketCAN FD real-time core** with
 thin Python adapters built on the shared zero-dependency
-[`embodied-ops`](https://github.com/pengyue-polaron/embodied-ops) (`>=0.14.2`, installed from PyPI) core.
+[`embodied-ops`](https://github.com/pengyue-polaron/embodied-ops) (`>=0.14.4`, installed from PyPI) core.
 
 ## Layered Overview
 
@@ -15,7 +15,7 @@ flowchart TD
     Inf["openarm_runtime/remote_inference.py &amp; control/graspgen_client.py<br/>(ManagedInferenceLease + GraspGenHttpClient)"]
     Backends["Swappable Backends (StateReader + CameraReader)<br/>DryRunBackend · MuJoCoSimBackend · RealOap1Backend"]
     CamOwner["camera_service.py &amp; camera_bridge.py<br/>Single V4L2/RealSense Camera Owner"]
-    CamPrev["camera_preview.py (CameraPreviewServer :8088)<br/>embodied_ops.runtime.CameraPreviewHttpServer"]
+    CamPrev["camera_preview.py (CameraPreviewServer :8088)<br/>embodied_ops.runtime.ThreadedCameraPreviewServer"]
     CamIPC["camera_ipc.py<br/>Raw UDS /run/openarm/camera-bridge.sock (30 Hz recording)"]
     CPP["cpp/openarm_unified_150hz (C++17 · SocketCAN FD)<br/>OAP1 command UDS · VL1S state UDS · KDL RNE/gravity/FT"]
 
@@ -31,14 +31,14 @@ flowchart TD
 
 ## Ownership vs. `embodied-ops`
 
-| Concern | Owned by `embodied-ops` (`>=0.13`) | Owned by `openarm-runtime` |
+| Concern | Owned by `embodied-ops` (`>=0.14.4`, PyPI) | Owned by `openarm-runtime` |
 | --- | --- | --- |
 | Multi-arm state & freshness | `ArmSpec`, `ArmSample`, `RobotSnapshot` (`validate_against_specs`, skew/freshness) | `openarm_arm_specs()` (left/right 7-DOF + gripper), `VL1S` UDS decoding, unit conversion |
-| Camera observation & preview | `CameraFrame`, `CameraReader`, `FreshCameraReader`, `CameraPreviewHttpServer`, strict `HttpCameraReader` | `V4L2CameraSet` (`CameraDeviceReader`), raw UDS `camera-bridge.sock`, OpenCV JPEG encoding, MuJoCo twin camera rendering |
+| Camera observation & preview | `CameraFrame`, `CameraReader`, `FreshCameraReader`, `ThreadedCameraPreviewServer`, `CameraPreviewHttpServer`, strict `HttpCameraReader` | `V4L2CameraSet` (`CameraDeviceReader`), raw UDS `camera-bridge.sock`, OpenCV JPEG encoding, MuJoCo twin camera rendering |
 | Guarded skills & MCP | `SkillExecutionGate` (`CancellationToken`, `stop_generation`, `run_exclusive`), `SkillRegistry`, `SkillHttpServer`, `run_skill_http_server`, `SkillMcpBridge` | `skills_registry.py`, `grasp_pipeline.py`, `mink` QP-IK, `SceneCollisionChecker` (pedestal/desk/obstacles), bimanual quintic planner, hand-eye transforms |
 | Remote inference & GraspGen | `InferenceEndpoint`, `ManagedInferenceLease`, `GraspGenHttpClient` | SSH/systemd GPU worker profiles, local SSH tunnels, 150 Hz `OAP1` policy runner |
-| Datasets & artifacts | `OutputDirectoryTransaction`, LeRobot v3 validation & v3-to-v2.1 format engine | 16-DOF bimanual / 8-DOF right-only schema, HKVL FT & scale fusion, collection policies |
-| Real-time control & Web 3D twin | Nothing | `cpp/openarm_unified_150hz`, MIT gains/KDL calibration, `:8766` Web Workspace & Real2Sim MuJoCo viewer |
+| Datasets & background export | `AtomicLeRobotEpisode`, `IdleExportWorker`, `run_export_job`/`run_export_cli`, `OutputDirectoryTransaction`, LeRobot v3 validation & v3-to-v2.1 format engine | 16-DOF bimanual / 8-DOF right-only schema, raw recording + HKVL FT fusion, collection policies |
+| Web Workspace & real-time control | `embodied_ops.workspace` (`aiohttp` server + React 19 / Three.js UI + dynamic SVG favicon) & `embodied_ops.operator_panel` | `cpp/openarm_unified_150hz`, MIT gains/KDL calibration, `:8766` OpenArm telemetry/3D twin adapter (`web_workspace.py`, `panel.py`) |
 
 ## Swappable Execution Backends
 
@@ -49,7 +49,7 @@ implements both `embodied_ops.runtime.StateReader` and `CameraReader`:
 | --- | --- | --- | --- |
 | `dryrun` (`DryRunBackend`) | None | Instant kinematic state updates (ideal for offline tests & planning validation) | None (`camera_roles() == ()`, returns `None`) |
 | `sim` (`MuJoCoSimBackend`) | None (`[sim]` extra) | In-process 1:1 MuJoCo physics twin with optional `VL1S` mirror to Web Workspace | Rendered MuJoCo views (`overview`, `topdown`, `agent`, `wrist_left`, `wrist_right`) |
-| `real` (`RealOap1Backend`) | Orin NX + `openarm_unified_150hz --mode policy-exec` | Serialized 150 Hz `OAP1` commands + `VL1S` state listener + settle-phase STOP hold | Read-only `HttpCameraReader` targeting `CameraPreviewServer` (+ optional MuJoCo mirror `overview`/`topdown`) |
+| `real` (`RealOap1Backend`) | Jetson Thor / Orin NX + `openarm_unified_150hz --mode policy-exec` | Serialized 150 Hz `OAP1` commands + `VL1S` state listener + settle-phase STOP hold | Read-only `HttpCameraReader` targeting `CameraPreviewServer` (+ optional MuJoCo mirror `overview`/`topdown`) |
 
 ## Camera Split: Raw IPC vs. HTTP Preview
 
@@ -60,8 +60,8 @@ starving 30 Hz LeRobot recording:
 2. **`camera_ipc.py`** serves copied uncompressed raw RGB frames over Unix
    domain socket `/run/openarm/camera-bridge.sock` for 30 Hz data collection and
    camera health checks.
-3. **`camera_preview.py`** (`CameraPreviewServer`, implementing `CameraReader`
-   over `embodied_ops.runtime.CameraPreviewHttpServer` on `:8088`) encodes
+3. **`camera_preview.py`** (`CameraPreviewServer`, built on
+   `embodied_ops.runtime.ThreadedCameraPreviewServer` on `:8088`) encodes
    low-rate JPEGs and serves `/healthz`, `/{role}.mjpg`, and
    `/snapshot/{role}.jpg` (with `X-Frame-Seq` and `X-Frame-Age-Ms`). Browsers
    consume `:8088` directly, while the Python `RealOap1Backend` / skill server
