@@ -29,7 +29,7 @@ Manufactured by **Suzhou Hangkai Microelectronics (苏州航凯微电子)**. The
 
 ## Custom Adapter STLs
 
-![Dimensioned STL views of both adapters and exploded inline wrist assembly showing the M3-first, M6-second distal fastening order](../../docs/assets/openarm_oss/openarm_ft_sensor_adapters.webp)
+![Exploded inline wrist F/T sensor assembly and CNC aluminum proximal and distal adapters](../../docs/assets/openarm_oss/openarm_ft_sensor_adapters.webp)
 
 Both binary STL exports are in millimetres and verified watertight. CNC-machined 6061-T6 aluminum is recommended (mass estimates below use 2.70 g/cm³).
 

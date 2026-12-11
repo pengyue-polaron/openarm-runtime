@@ -4,7 +4,7 @@ Drop-in compliant Fin-Ray replacement jaws for the OpenArm v1.0 / v1.1 parallel 
 
 ![OpenArm v1 Hybrid UMI Fin-Ray TPU 95A Gripper Jaws Showcase](../../docs/assets/openarm_oss/openarm_v1_finray_jaws_showcase.webp)
 
-## Design Highlights (Codex Cross-Reviewed v2)
+## Design Highlights
 
 - **2-Piece Hybrid Architecture**: Rigid `PETG` / `PLA+` base shoes bolt rigidly to the OpenArm linear carriages (extracting 100% verbatim geometry from official `left-jaw.STL` & `right-jaw.STL`, including their asymmetric rear stabilizer tabs: left `Y = 41.05..45.05`, right `Y = 16.85..20.85`). Swappable symmetric **TPU 95A** Fin-Ray fingers slide vertically onto a `0.25 mm`-clearance trapezoidal dovetail with bottom stop ledge and lock via `2 × M3×16` SHCS + captive DIN 934 M3 hex nuts.
 - **True Fin-Ray Kinematics**: `2.00 mm` front contact wall (`1.75 mm` min at `0.25 mm` flat-bottomed micro-texture grooves, `>85%` flat land for **3M TB641 / GM641** grip tape), `2.50 mm` normal outer back-spine, and `6 × 1.60 mm` internal ribs angled `10.0°` toward the root with `R = 0.90 mm` living-hinge fillets.
