@@ -99,6 +99,7 @@ just skill-server sim     # Or `just skill-server real --real-mirror` / `just sk
 | Path | Contents |
 |---|---|
 | [`hardware/openarm_ft_sensor/`](hardware/openarm_ft_sensor/README.md) | Hangkai HKVL-75B mounting guide, BOM, and CNC adapter STLs |
+| [`hardware/openarm_wrist_camera/`](hardware/openarm_wrist_camera/README.md) | Official OpenArm v1.1 RealSense D405 wrist camera mount (STL & STEP) |
 | [`docs/DYNAMICS_AND_CALIBRATION.md`](docs/DYNAMICS_AND_CALIBRATION.md) | 150 Hz SocketCAN FD, MIT gains, KDL gravity/RNE/friction & 340 g FT payload model |
 | [`docs/HKVL_SERIAL.md`](docs/HKVL_SERIAL.md) | HKVL-75B `1 Mbps` USB–RS-485 binary frame format & CLI capture |
 | [`docs/DATASETS.md`](docs/DATASETS.md) | LeRobot v3.0 / v2.1 dataset schema & validation |
