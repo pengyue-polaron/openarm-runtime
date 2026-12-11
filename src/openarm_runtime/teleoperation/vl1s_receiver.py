@@ -119,24 +119,31 @@ class Vl1sBimanualAssembler:
         self._last_emitted["right"] = right.source_sequence
         self._output_sequence += 1
         metadata = SampleMetadata(
+            source_sequence=self._output_sequence,
             monotonic_ns=max(left.monotonic_ns, right.monotonic_ns),
-            sequence=self._output_sequence,
-            source="openarm_oss_vl1s",
         )
         names = feature_names_for_sides(SIDES)
         follower = NamedJointVector(
-            names=names,
-            values_deg=tuple(
-                math.degrees(v) for v in (*left.follower_radians, *right.follower_radians)
+            values=dict(
+                zip(
+                    names,
+                    (math.degrees(v) for v in (*left.follower_radians, *right.follower_radians)),
+                    strict=True,
+                )
             ),
             metadata=metadata,
+            feature_names=names,
         )
         leader = NamedJointVector(
-            names=names,
-            values_deg=tuple(
-                math.degrees(v) for v in (*left.leader_radians, *right.leader_radians)
+            values=dict(
+                zip(
+                    names,
+                    (math.degrees(v) for v in (*left.leader_radians, *right.leader_radians)),
+                    strict=True,
+                )
             ),
             metadata=metadata,
+            feature_names=names,
         )
         return follower, leader
 
@@ -162,19 +169,30 @@ class Vl1sSingleSideAssembler:
         self._last_received = packet.source_sequence
         self._output_sequence += 1
         metadata = SampleMetadata(
+            source_sequence=self._output_sequence,
             monotonic_ns=packet.monotonic_ns,
-            sequence=self._output_sequence,
-            source="openarm_oss_vl1s",
         )
         follower = NamedJointVector(
-            names=self._names,
-            values_deg=tuple(math.degrees(v) for v in packet.follower_radians),
+            values=dict(
+                zip(
+                    self._names,
+                    (math.degrees(v) for v in packet.follower_radians),
+                    strict=True,
+                )
+            ),
             metadata=metadata,
+            feature_names=self._names,
         )
         leader = NamedJointVector(
-            names=self._names,
-            values_deg=tuple(math.degrees(v) for v in packet.leader_radians),
+            values=dict(
+                zip(
+                    self._names,
+                    (math.degrees(v) for v in packet.leader_radians),
+                    strict=True,
+                )
+            ),
             metadata=metadata,
+            feature_names=self._names,
         )
         return follower, leader
 
