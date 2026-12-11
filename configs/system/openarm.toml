@@ -84,6 +84,54 @@ crop_y = 0
 crop_width = 480
 crop_height = 480
 
+[cameras.agent_2]
+required_for_collection = false
+enabled = true
+device_id = "201523060521"
+exposure_mode = "device"
+width = 640
+height = 480
+fps = 30
+driver = "v4l2"
+video_index = 0
+crop_enabled = false
+
+[cameras.agent_3]
+required_for_collection = false
+enabled = true
+device_id = "263723060705"
+exposure_mode = "device"
+width = 640
+height = 480
+fps = 30
+driver = "v4l2"
+video_index = 0
+crop_enabled = false
+
+[cameras.agent_4]
+required_for_collection = false
+enabled = true
+device_id = "261143061975"
+exposure_mode = "device"
+width = 640
+height = 480
+fps = 30
+driver = "v4l2"
+video_index = 0
+crop_enabled = false
+
+[cameras.agent_5]
+required_for_collection = false
+enabled = true
+device_id = "261143061969"
+exposure_mode = "device"
+width = 640
+height = 480
+fps = 30
+driver = "v4l2"
+video_index = 0
+crop_enabled = false
+
 [ft_sensor]
 enabled = false
 port = "/dev/serial/by-id/usb-hkvtech.cn_HKV_USB-RS485_CANFD_20260717-if00"

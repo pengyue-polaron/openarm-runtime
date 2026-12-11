@@ -125,7 +125,8 @@ class L1OperatorPanelAdapter:
                     "port": preview_port,
                     "path": f"/{stream.role}.mjpg",
                 }
-                for stream in config.recording_camera_streams
+                for stream in config.system.cameras.streams
+                if stream.enabled
             ],
             "camera_controls": standard_camera_controls(
                 stop_confirm="Stop the persistent read-only camera service?"
@@ -571,8 +572,12 @@ def _camera_label(role: str) -> str:
     return {
         "wrist_left": "Left wrist",
         "wrist_right": "Right wrist",
-        "agent": "Agent view",
-    }[role]
+        "agent": "Agent 1",
+        "agent_2": "Agent 2",
+        "agent_3": "Agent 3",
+        "agent_4": "Agent 4",
+        "agent_5": "Agent 5",
+    }.get(role, role)
 
 
 def _text(value: Any, label: str) -> str:

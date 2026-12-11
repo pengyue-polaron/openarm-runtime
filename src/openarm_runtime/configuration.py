@@ -26,7 +26,9 @@ MOTOR_NAMES = (
 )
 SIDES = ("left", "right")
 ROLES = ("leader", "follower")
-CAMERA_ROLES = ("wrist_left", "wrist_right", "agent")
+REQUIRED_CAMERA_ROLES = ("wrist_left", "wrist_right", "agent")
+OPTIONAL_CAMERA_ROLES = ("agent_2", "agent_3", "agent_4", "agent_5")
+CAMERA_ROLES = (*REQUIRED_CAMERA_ROLES, *OPTIONAL_CAMERA_ROLES)
 CAMERA_DRIVERS = ("v4l2", "unassigned")
 _MAX_CONFIG_BYTES = 1_048_576
 
@@ -174,7 +176,8 @@ class CamerasConfig:
                 raise ConfigError(f"camera {label} must be finite and positive")
         if self.max_pair_skew_s > self.max_age_s:
             raise ConfigError("camera max_pair_skew_s must not exceed max_age_s")
-        if tuple(stream.role for stream in self.streams) != CAMERA_ROLES:
+        roles = tuple(stream.role for stream in self.streams)
+        if len(roles) != len(set(roles)) or not set(REQUIRED_CAMERA_ROLES).issubset(roles):
             raise ConfigError("camera streams must define both wrists and agent exactly once")
         if not any(stream.required_for_collection for stream in self.streams):
             raise ConfigError("at least one camera must be required for collection")
@@ -398,9 +401,10 @@ def _parse_can(value: Any) -> CanConfig:
 
 def _parse_cameras(value: Any) -> CamerasConfig:
     raw = _mapping(value, "cameras")
-    _exact_keys(
+    _allowed_keys(
         raw,
-        {"max_age_s", "max_pair_skew_s", "startup_timeout_s", *CAMERA_ROLES},
+        {"max_age_s", "max_pair_skew_s", "startup_timeout_s", *REQUIRED_CAMERA_ROLES},
+        set(OPTIONAL_CAMERA_ROLES),
         "cameras",
     )
     max_age = _positive_number(raw["max_age_s"], "cameras.max_age_s")
@@ -408,6 +412,8 @@ def _parse_cameras(value: Any) -> CamerasConfig:
     startup_timeout = _positive_number(raw["startup_timeout_s"], "cameras.startup_timeout_s")
     streams: list[CameraConfig] = []
     for role in CAMERA_ROLES:
+        if role not in raw:
+            continue
         label = f"cameras.{role}"
         table = _mapping(raw[role], label)
         _allowed_keys(
