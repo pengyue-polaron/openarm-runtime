@@ -32,8 +32,10 @@ up:
 probe:
     #!/usr/bin/env bash
     set -euo pipefail
+    ft_flag="$({{ vpy }} -c 'from pathlib import Path; from openarm_runtime.configuration import load_system_config; print("" if load_system_config(Path("{{ system_config }}")).ft_sensor.enabled else "--no-right-ft")')"
     [[ -d /run/openarm && -w /run/openarm ]] || sudo install -d -m 0777 /run/openarm
-    {{ openarm_bin }} --config {{ openarm_config }} --side both --mode teleop --probe-only
+    # shellcheck disable=SC2086
+    {{ openarm_bin }} --config {{ openarm_config }} --side both --mode teleop --probe-only ${ft_flag}
 
 # Start 150 Hz bimanual teleop (desk-safe homing + graceful 4-stage park + 100 Hz VL1S).
 # Right-arm FT payload compensation automatically follows `[ft_sensor].enabled` in openarm.toml.
