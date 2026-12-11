@@ -19,6 +19,7 @@ from .schema import DATASET_SCHEMA, DatasetContract, canonical_dataset_contract,
 
 PROVENANCE_PATH = Path("meta/openarm.json")
 SYNC_HEALTH_PATH = Path("meta/sync_health.jsonl")
+EXPORTED_RECORDINGS_PATH = Path("meta/exported_recordings.jsonl")
 LEROBOT_VERSION = "v3.0"
 GENERATED_FEATURES = {
     "timestamp": {"dtype": "float32", "shape": (1,), "names": None},
@@ -177,6 +178,7 @@ class DirectLeRobotEpisode:
         self._transaction: OutputDirectoryTransaction | None = None
         self._dataset: DatasetBackend | None = None
         self._episode_health: dict[str, Any] | None = None
+        self._source_recording_id: str | None = None
         self._finalized = False
         self._committed = False
 
@@ -228,6 +230,13 @@ class DirectLeRobotEpisode:
 
         self._episode_health = json.loads(json.dumps(dict(health), allow_nan=False))
 
+    def set_source_recording_id(self, recording_id: str) -> None:
+        """Record the immutable raw recording ID atomically inside the dataset commit."""
+
+        if not isinstance(recording_id, str) or not recording_id.strip():
+            raise ValueError("recording_id must be a non-empty string")
+        self._source_recording_id = recording_id.strip()
+
     def commit(self) -> Path:
         if self._dataset is None or self._transaction is None:
             raise RuntimeError("episode transaction has not started")
@@ -263,6 +272,17 @@ class DirectLeRobotEpisode:
             atomic_write_text(
                 health_path,
                 existing_lines + json.dumps(health_entry, sort_keys=True) + "\n",
+            )
+        if self._source_recording_id is not None:
+            rec_path = self._transaction.path / EXPORTED_RECORDINGS_PATH
+            rec_entry = {
+                "bag_id": self._source_recording_id,
+                "episode_index": _non_negative_int(info, "total_episodes") - 1,
+            }
+            existing_recs = rec_path.read_text(encoding="utf-8") if rec_path.is_file() else ""
+            atomic_write_text(
+                rec_path,
+                existing_recs + json.dumps(rec_entry, sort_keys=True) + "\n",
             )
         self._inspector(
             replace(self.identity, target_root=self._transaction.path),

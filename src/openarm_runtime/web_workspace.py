@@ -39,6 +39,8 @@ from embodied_ops.workspace import (
 )
 from embodied_ops.workspace.auth import AuthPolicy, NoAuth, PasswordCookieAuth, require_same_origin
 
+from .collection.export_queue import create_idle_export_worker, export_overview_for_repo
+
 DEFAULT_WEB_VL1S_SOCKET = Path(
     os.environ.get("OPENARM_WEB_VL1S_SOCKET", "/tmp/openarm-teleop-web.sock")
 )
@@ -995,6 +997,7 @@ def create_openarm_workspace_app(
             control_enabled=True,
             features=(
                 "collection",
+                "collection_exports",
                 "inference",
                 "skills",
                 "operations",
@@ -1021,6 +1024,24 @@ def create_openarm_workspace_app(
                 panel_app.workflow.stop()
 
     task_lib = CollectionTaskLibrary(adapter.repo_root)
+    export_worker = (
+        create_idle_export_worker(
+            repo_root=adapter.repo_root,
+            collection_config_path=col_cfg.path,
+        )
+        if col_cfg is not None
+        else None
+    )
+    export_status_fn = (
+        (
+            lambda: export_overview_for_repo(
+                adapter.repo_root,
+                default_config_path=col_cfg.path,
+            )
+        )
+        if col_cfg is not None
+        else None
+    )
     web_app = create_workspace_app(
         cfg,
         auth=auth,
@@ -1032,6 +1053,8 @@ def create_openarm_workspace_app(
         telemetry=_OpenArmTelemetry(),
         task_library=CatalogTaskLibraryProvider(task_lib),
         twin=_OpenArmTwin(),
+        export_overview=export_status_fn,
+        idle_export_worker=export_worker,
         extra_routes=_extra_routes,
         on_cleanup=_cleanup,
     )

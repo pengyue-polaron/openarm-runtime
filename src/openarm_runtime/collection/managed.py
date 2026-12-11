@@ -17,6 +17,7 @@ from embodied_ops import (
     announce_collection_summary,
     announce_episode_capture,
     announce_episode_outcome,
+    collection_export_lock,
     normalize_collection_start,
     normalize_episode_decision,
 )
@@ -28,15 +29,16 @@ from ..cameras import CameraSetValidator
 from ..teleoperation import ManagedOpenArmRuntime, TeleopStateReceiver
 from .configuration import CollectionConfig
 from .dataset import (
-    DirectLeRobotEpisode,
-    LeRobotBackendFactory,
     identity_from_config,
     inspect_direct_dataset,
     provenance_from_config,
 )
+from .export_queue import pending_exports, run_job
 from .interaction import L1_COLLECTION_INTERACTION
-from .orchestration import EpisodeResult, complete_episode
+from .orchestration import EpisodeResult
+from .raw_recording import RawEpisodeRecorder
 from .schema import CameraSample, CollectionSample, SampleAssembler, normalize_task
+from embodied_ops.export_queue import load_recording_manifest
 
 
 class RuntimeSession(Protocol):
@@ -69,8 +71,34 @@ def collect_managed_session(
     task: str,
     runtime_factory: type[RuntimeSession] | None = None,
 ) -> tuple[EpisodeResult, ...]:
-    """Collect operator-bounded episodes in one persistent teleoperation session."""
+    """Collect operator-bounded raw episodes queued for idle LeRobot export."""
 
+    with collection_export_lock(config.dataset_root.parent, wait_s=30.0):
+        results = _collect_managed_session_locked(
+            config,
+            experiment=experiment,
+            task=task,
+            runtime_factory=runtime_factory,
+        )
+    saved_takes = [
+        item.dataset_root
+        for item in results
+        if item.decision is EpisodeDecision.SAVE and item.dataset_root is not None
+    ]
+    if saved_takes and sys.stdin.isatty():
+        console.step(f"Exporting {len(saved_takes)} saved raw take(s) to LeRobot v3")
+        for take in saved_takes:
+            run_job(config, take)
+    return results
+
+
+def _collect_managed_session_locked(
+    config: CollectionConfig,
+    *,
+    experiment: str,
+    task: str,
+    runtime_factory: type[RuntimeSession] | None = None,
+) -> tuple[EpisodeResult, ...]:
     if runtime_factory is None:
         runtime_factory = default_runtime_factory()
     task = normalize_task(task)
@@ -82,7 +110,18 @@ def collect_managed_session(
         expected_task=task,
         expected_provenance=provenance,
     )
-    episode_index = existing.total_episodes
+    queued_for_experiment = 0
+    for path in pending_exports(config):
+        if path.parent.name != experiment:
+            continue
+        manifest = load_recording_manifest(path)
+        if manifest is not None and manifest.get("task") not in (None, task):
+            raise ValueError(
+                f"experiment '{experiment}' already has pending raw takes for task "
+                f"{manifest.get('task')!r} (requested {task!r}); use a new experiment name"
+            )
+        queued_for_experiment += 1
+    episode_index = existing.total_episodes + queued_for_experiment
     announce_collection_session(
         experiment=experiment,
         task=task,
@@ -94,8 +133,6 @@ def collect_managed_session(
             f"· cameras={','.join(config.record_camera_roles)}"
         ),
     )
-    backend_factory = LeRobotBackendFactory(config.image_writer_threads)
-    backend_factory.verify_dependency()
     console.step("Starting or verifying persistent camera service")
     camera_status = CameraServiceController(config.system).start()
     console.success(
@@ -133,13 +170,12 @@ def collect_managed_session(
                 console.step("Rechecking cameras after operator confirmation")
                 _preflight_cameras(source.camera_source, config)
                 console.success("Recorded cameras are fresh, synchronized, and ready to record")
-                sink = DirectLeRobotEpisode(
-                    identity=identity,
+                sink = RawEpisodeRecorder(
+                    config=config,
+                    experiment=experiment,
                     task=task,
-                    provenance=provenance,
-                    backend_factory=backend_factory,
                 )
-                console.step("Preparing atomic episode transaction")
+                console.step("Preparing raw episode recording")
                 with sink:
                     capture = _record_interactive_episode(
                         samples=source.samples(),
@@ -154,13 +190,26 @@ def collect_managed_session(
                     decision = capture.decision
                     if config.reset_policy.required_after(decision):
                         runtimes.adjust_position(receiver)
-                        console.success("Robot is at Reset position; finalizing the episode")
+                        console.success("Robot is at Reset position; finalizing the raw take")
                     result = _complete_interactive_episode(
                         sink,
-                        captured_frames=capture.stored_frames,
+                        captured_frames=capture.sampled_frames,
                         decision=decision,
                     )
                 _report_episode_result(result, episode_index=episode_index)
+                if result.decision is EpisodeDecision.SAVE:
+                    announce_progress(
+                        "raw-saved",
+                        "Raw recording saved",
+                        None,
+                        None,
+                        phase="saved",
+                        detail=(
+                            f"Saved raw take ({result.frame_count} frames) · "
+                            "queued for background LeRobot export"
+                        ),
+                        force=True,
+                    )
                 if result.decision is EpisodeDecision.QUIT:
                     break
                 results.append(result)
@@ -178,7 +227,7 @@ def collect_managed_session(
 
 
 def _complete_interactive_episode(
-    sink: DirectLeRobotEpisode,
+    sink: RawEpisodeRecorder,
     *,
     captured_frames: int,
     decision: EpisodeDecision,
@@ -189,15 +238,12 @@ def _complete_interactive_episode(
             console.warning("Empty episode discarded instead of publishing")
             decision = EpisodeDecision.DISCARD
         return EpisodeResult(decision, 0, None)
-    action = "Saving episode and encoding videos"
-    if decision is not EpisodeDecision.SAVE:
-        action = f"Discarding {captured_frames} captured frames"
-    console.step(action)
-    return complete_episode(
-        sink=sink,
-        frame_count=captured_frames,
-        decision=decision,
-    )
+    if decision is EpisodeDecision.SAVE:
+        console.step(f"Finalizing raw take ({captured_frames} frames) and queueing LeRobot export")
+        return EpisodeResult(decision, captured_frames, sink.commit())
+    console.step(f"Discarding {captured_frames} captured frames")
+    sink.discard()
+    return EpisodeResult(decision, captured_frames, None)
 
 
 def _report_episode_result(result: EpisodeResult, *, episode_index: int) -> None:
@@ -265,34 +311,36 @@ def _record_interactive_episode(
     *,
     samples: Iterable[tuple[CollectionSample, int]],
     assembler: SampleAssembler,
-    sink: DirectLeRobotEpisode,
+    sink: RawEpisodeRecorder,
     task: str,
     episode_index: int = 0,
     target_fps: int,
     minimum_fps: float,
     leading_stillness: LeadingStillnessConfig,
 ) -> EpisodeCaptureReport:
-    """Record until the operator explicitly saves, discards, or quits."""
+    """Record raw samples until the operator explicitly saves, discards, or quits."""
 
+    del task, target_fps
     console.warning(L1_COLLECTION_INTERACTION.recording_notice(episode_index))
-    announce_input(L1_COLLECTION_INTERACTION.recording_action_ids)
+    announce_input(L1_COLLECTION_INTERACTION.recording_action_ids, phase="recording")
     status = console.LiveStatusLine()
     started = time.monotonic()
-    captured = 0
+    motion_frames = 0
     sampled = 0
     cam_skews_ms: list[float] = []
     robot_cam_skews_ms: list[float] = []
     decision: EpisodeDecision | None = None
-    trimmer = LeadingStillnessTrimmer[dict[str, object]](leading_stillness)
+    trimmer = LeadingStillnessTrimmer[None](leading_stillness)
     announce_progress(
         "collection",
         "Recording episode",
-        0,
+        episode_index,
         None,
-        phase="capture",
+        phase="recording",
         detail=f"minimum {minimum_fps:.2f} FPS",
         force=True,
     )
+    announce_progress("capture", "Elapsed", 0, None, phase="recording", force=True)
     try:
         for sample, now_ns in samples:
             command = _poll_stdin_line()
@@ -301,7 +349,7 @@ def _record_interactive_episode(
                     decision = normalize_episode_decision(command)
                 except ValueError:
                     console.warning("Press Enter to save, enter d to discard, or enter q to quit")
-                    announce_input(L1_COLLECTION_INTERACTION.recording_action_ids)
+                    announce_input(L1_COLLECTION_INTERACTION.recording_action_ids, phase="recording")
                 else:
                     break
             validated = assembler.validate(sample, now_ns=now_ns)
@@ -311,19 +359,18 @@ def _record_interactive_episode(
                 cam_skews_ms.append((max(cam_ts) - min(cam_ts)) / 1_000_000.0)
                 obs_ns = sample.observation.metadata.monotonic_ns
                 robot_cam_skews_ms.append(max(abs(ts - obs_ns) for ts in cam_ts) / 1_000_000.0)
-            frame = validated.lerobot_frame(task=task)
-            for ready in trimmer.push(frame, validated.action):
-                sink.add_frame(ready)
-                captured += 1
+            sink.add_sample(validated, monotonic_ns=now_ns)
+            motion_frames += len(trimmer.push(None, validated.action))
+            elapsed_now = int(time.monotonic() - started)
             phase = "recording" if trimmer.result.started else "waiting for motion"
-            status.update(f"{phase.title()} · stored {captured} · sampled {sampled}")
+            status.update(f"{phase.title()} · raw {sampled} · active {motion_frames}")
             announce_progress(
-                "collection",
-                "Recording episode",
-                captured,
+                "capture",
+                "Elapsed",
+                elapsed_now,
                 None,
-                phase="capture",
-                detail=f"stored {captured} · sampled {sampled}",
+                phase="recording",
+                detail=f"{sampled} raw frames",
             )
     finally:
         status.close()
@@ -334,16 +381,16 @@ def _record_interactive_episode(
     announce_progress(
         "collection",
         "Recording episode",
-        captured,
+        episode_index,
         None,
         phase="complete" if decision is EpisodeDecision.SAVE else decision.value,
-        detail=(f"{effective_fps:.2f} FPS · trimmed {trimmer.result.trimmed_frames}"),
+        detail=f"{effective_fps:.2f} FPS · {sampled} raw frames",
         force=True,
     )
     report = EpisodeCaptureReport(
         episode_index=episode_index,
         sampled_frames=sampled,
-        stored_frames=captured,
+        stored_frames=motion_frames,
         trimmed_frames=trimmer.result.trimmed_frames,
         elapsed_s=elapsed_s,
         effective_fps=effective_fps,
@@ -366,7 +413,7 @@ def _record_interactive_episode(
             set_health(
                 {
                     "sampled_frames": sampled,
-                    "stored_frames": captured,
+                    "stored_frames": motion_frames,
                     "effective_fps": round(effective_fps, 2),
                     "cam_skew_p50_ms": round(p50_cam, 3),
                     "cam_skew_p95_ms": round(p95_cam, 3),
