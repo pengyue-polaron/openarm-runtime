@@ -142,7 +142,7 @@ stop_bits = 1
 startup_timeout_s = 2.0
 
 [scale]
-enabled = true
+enabled = false
 port = "/dev/vlai-scale"
 baudrate = 9600
 data_bits = 8
