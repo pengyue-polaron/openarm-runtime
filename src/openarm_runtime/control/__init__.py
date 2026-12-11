@@ -11,7 +11,7 @@ from .backends import (
 from .calibration import CameraExtrinsics, CameraIntrinsics, HandEyeCalibration, solve_eye_to_hand
 from .collision import CollisionReport, Obstacle, SceneCollisionChecker, StationGeometry
 from .grasp import ActionPhase, GraspCandidate, MultiStagePlan, plan_grasp_candidates, plan_place
-from .mcp_bridge import MCP_TOOLS, dispatch_local_tool, handle_mcp_request, serve_mcp_stdio
+from .mcp_bridge import OpenArmMcpServer, serve_mcp_stdio
 from .mink_ik import BimanualIKResult, MinkOpenArmIK
 from .openarm_model import IKResult, OpenArmKinematics, PoseSE3, Side
 from .planner import OpenArmMotionPlanner, PlannedTrajectory, TrajectorySample
@@ -28,7 +28,6 @@ from .skill_server import (
 __all__ = [
     "DEFAULT_SKILL_HOST",
     "DEFAULT_SKILL_PORT",
-    "MCP_TOOLS",
     "ActionPhase",
     "BimanualIKResult",
     "CameraExtrinsics",
@@ -45,6 +44,7 @@ __all__ = [
     "MultiStagePlan",
     "Obstacle",
     "OpenArmKinematics",
+    "OpenArmMcpServer",
     "OpenArmMotionPlanner",
     "OpenArmSimDaemon",
     "OpenArmSkillService",
@@ -60,8 +60,6 @@ __all__ = [
     "TrajectorySample",
     "build_skill_service",
     "create_skill_http_server",
-    "dispatch_local_tool",
-    "handle_mcp_request",
     "plan_grasp_candidates",
     "plan_place",
     "serve_mcp_stdio",

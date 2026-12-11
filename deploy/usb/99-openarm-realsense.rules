@@ -1,0 +1,6 @@
+# Disable USB autosuspend on Intel RealSense cameras and Genesys Logic 5G/10G hubs.
+ACTION=="add", SUBSYSTEM=="usb", ATTR{idVendor}=="8086", TEST=="power/control", ATTR{power/control}="on"
+ACTION=="add", SUBSYSTEM=="usb", ATTR{idVendor}=="05e3", TEST=="power/control", ATTR{power/control}="on"
+
+# Deterministic per-serial symlinks under /dev/realsense/by-serial/
+SUBSYSTEM=="video4linux", ATTRS{idVendor}=="8086", ATTRS{serial}=="?*", ATTR{index}=="?*", SYMLINK+="realsense/by-serial/$attr{serial}-index$attr{index}"

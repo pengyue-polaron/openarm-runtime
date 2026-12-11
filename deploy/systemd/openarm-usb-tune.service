@@ -1,0 +1,12 @@
+[Unit]
+Description=OpenArm RealSense USB/UVC stability and kernel timestamp tuning
+After=local-fs.target systemd-udev-settle.service
+Before=openarm-panel.service
+
+[Service]
+Type=oneshot
+ExecStart=/usr/local/sbin/openarm-usb-tune
+RemainAfterExit=yes
+
+[Install]
+WantedBy=multi-user.target

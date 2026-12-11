@@ -83,6 +83,35 @@ def build_parser() -> argparse.ArgumentParser:
     camera_service_run = subparsers.add_parser("camera-service-run")
     camera_service_run.add_argument("--config", type=Path, required=True)
 
+    rgbd_bench = subparsers.add_parser(
+        "rgbd-bench",
+        help="stress-test all connected RealSense RGB(+Depth) cameras with kernel timestamps",
+    )
+    rgbd_bench.add_argument("--duration", type=float, default=15.0)
+    rgbd_bench.add_argument("--fps", type=int, default=30)
+    rgbd_bench.add_argument("--width", type=int, default=640)
+    rgbd_bench.add_argument("--height", type=int, default=480)
+    rgbd_bench.add_argument("--max-skew-ms", type=float, default=50.0)
+    rgbd_bench.add_argument("--no-depth", action="store_true")
+    rgbd_bench.add_argument("--exposure", type=int, default=None)
+    rgbd_bench.add_argument("--serials", nargs="*", default=None)
+    rgbd_bench.add_argument("--json", action="store_true")
+
+    rgbd_record = subparsers.add_parser(
+        "rgbd-record",
+        help="stream all connected RealSense RGB(+Depth) cameras to disk via bounded queues",
+    )
+    rgbd_record.add_argument("output_dir", type=Path)
+    rgbd_record.add_argument("--duration", type=float, default=30.0)
+    rgbd_record.add_argument("--fps", type=int, default=30)
+    rgbd_record.add_argument("--width", type=int, default=640)
+    rgbd_record.add_argument("--height", type=int, default=480)
+    rgbd_record.add_argument("--max-skew-ms", type=float, default=50.0)
+    rgbd_record.add_argument("--no-depth", action="store_true")
+    rgbd_record.add_argument("--exposure", type=int, default=None)
+    rgbd_record.add_argument("--serials", nargs="*", default=None)
+    rgbd_record.add_argument("--json", action="store_true")
+
     for command in ("validate-collection", "describe-collection"):
         child = subparsers.add_parser(command)
         _add_collection_selection(child)
@@ -222,6 +251,8 @@ def main(argv: Sequence[str] | None = None) -> int:
             return _run_camera_check(args)
         if args.command in {"camera-service", "camera-service-run"}:
             return _run_camera_service_command(args)
+        if args.command in {"rgbd-bench", "rgbd-record"}:
+            return _run_rgbd_command(args)
         if args.command == "hardware":
             config = _load_selected_collection_config(args)
             return print_hardware_report(inspect_hardware(config), json_output=args.json)
@@ -335,6 +366,40 @@ def _run_collection_command(args: argparse.Namespace) -> int:
                 console.success(f"Trim leading stillness complete: {result}")
             return 0
     raise ValueError(f"Unsupported command: {args.command}")
+
+
+def _run_rgbd_command(args: argparse.Namespace) -> int:
+    from .rgbd_recorder import run_multicam_rgbd_session
+
+    report = run_multicam_rgbd_session(
+        duration_s=args.duration,
+        width=args.width,
+        height=args.height,
+        fps=args.fps,
+        include_depth=not args.no_depth,
+        max_skew_ms=args.max_skew_ms,
+        output_dir=getattr(args, "output_dir", None),
+        exposure_mode="manual" if args.exposure is not None else "device",
+        exposure_absolute=args.exposure,
+        serials=args.serials,
+    )
+    if args.json:
+        print(json.dumps(report.as_dict(), indent=2, sort_keys=True))
+    else:
+        print(
+            f"PASS rgbd ({report.stream_count} streams, {report.synced_frames} synced frames in "
+            f"{report.duration_s:.2f}s, {report.effective_fps:.2f} FPS, "
+            f"skew p50={report.p50_skew_ms:.2f}ms p95={report.p95_skew_ms:.2f}ms "
+            f"max={report.max_skew_ms:.2f}ms)"
+        )
+        for role, info in sorted(report.streams.items()):
+            print(
+                f"  - {role:22s} {info['effective_fps']:5.2f} fps | "
+                f"frames={info['frames_captured']:4d} drops={info['kernel_drops']} "
+                f"stalls={info['stalls']} reconn={info['reconnects']} "
+                f"kts={'Y' if info['kernel_timestamps'] else 'N'} ({info['usb_port']})"
+            )
+    return 0
 
 
 def _run_camera_check(args: argparse.Namespace) -> int:

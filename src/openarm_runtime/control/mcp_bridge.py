@@ -2,59 +2,14 @@
 
 from __future__ import annotations
 
+import argparse
 from typing import Any, TextIO
 
 from embodied_ops.skills import MCP_PROTOCOL_VERSION, SkillMcpBridge
 
 from .skill_server import OpenArmSkillService, build_skill_service
 
-__all__ = [
-    "MCP_PROTOCOL_VERSION",
-    "MCP_TOOLS",
-    "OpenArmMcpServer",
-    "dispatch_local_tool",
-    "handle_mcp_request",
-    "serve_mcp_stdio",
-]
-
-
-def _default_mcp_tools() -> list[dict[str, Any]]:
-    svc = build_skill_service("dryrun")
-    try:
-        return svc.build_registry().mcp_tools()
-    finally:
-        svc.close()
-
-
-MCP_TOOLS: list[dict[str, Any]] = _default_mcp_tools()
-
-
-def dispatch_local_tool(
-    service: OpenArmSkillService,
-    tool_name: str,
-    arguments: dict[str, Any] | None = None,
-) -> dict[str, Any]:
-    """Dispatch one MCP or canonical skill name against an in-process OpenArmSkillService."""
-    return service.build_registry().invoke(tool_name, arguments or {}, caller="mcp").to_dict()
-
-
-def handle_mcp_request(
-    request: dict[str, Any],
-    *,
-    service: OpenArmSkillService | None = None,
-    skill_url: str | None = None,
-) -> dict[str, Any] | None:
-    """Process a single MCP JSON-RPC 2.0 request (compatibility helper)."""
-    bridge = SkillMcpBridge(
-        registry=service.build_registry() if service is not None else None,
-        skill_url=skill_url,
-        server_name="openarm-robot-skills",
-        server_version="1.1.0",
-    )
-    try:
-        return bridge.handle_request(request)
-    finally:
-        bridge.close()
+__all__ = ["MCP_PROTOCOL_VERSION", "OpenArmMcpServer", "serve_mcp_stdio"]
 
 
 class OpenArmMcpServer:
@@ -77,7 +32,7 @@ class OpenArmMcpServer:
             registry=service.build_registry() if service is not None else None,
             skill_url=self.skill_url,
             server_name="openarm-robot-skills",
-            server_version="1.1.0",
+            server_version="1.2.0",
             max_workers=max_workers,
             stdin=stdin,
             stdout=stdout,
@@ -90,9 +45,11 @@ class OpenArmMcpServer:
         self._bridge.serve_stdio()
 
     def close(self) -> None:
-        self._bridge.close()
-        if self.service is not None:
-            self.service.close()
+        try:
+            self._bridge.close()
+        finally:
+            if self.service is not None:
+                self.service.close()
 
 
 def serve_mcp_stdio(
@@ -101,9 +58,25 @@ def serve_mcp_stdio(
     skill_url: str | None = None,
 ) -> int:
     service = None if skill_url else build_skill_service(backend)
-    server = OpenArmMcpServer(service=service, skill_url=skill_url)
+    server: OpenArmMcpServer | None = None
     try:
+        server = OpenArmMcpServer(service=service, skill_url=skill_url)
         server.serve_stdio()
     finally:
-        server.close()
+        if server is not None:
+            server.close()
+        elif service is not None:
+            service.close()
     return 0
+
+
+def main(argv: list[str] | None = None) -> int:
+    parser = argparse.ArgumentParser(description="OpenArm MCP stdio bridge")
+    parser.add_argument("--backend", default="dryrun", choices=("dryrun", "sim", "real"))
+    parser.add_argument("--skill-url", default=None)
+    args = parser.parse_args(argv)
+    return serve_mcp_stdio(backend=args.backend, skill_url=args.skill_url)
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

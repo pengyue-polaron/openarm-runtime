@@ -4,6 +4,7 @@ Strictly resolves and opens ONLY the configured `agent` camera serial (default
 251643060089) without touching `wrist_left` or `wrist_right`. Uses zero-dependency
 stdlib V4L2 Z16 ioctl/mmap for 16-bit millimeter depth plus OpenCV V4L2 YUYV RGB.
 """
+
 from __future__ import annotations
 
 import base64
@@ -48,7 +49,9 @@ class AgentRgbdFrame:
     color_device: str | None
 
     def depth_b64(self) -> str:
-        return base64.b64encode(np.ascontiguousarray(self.depth_mm, dtype=np.uint16).tobytes()).decode("ascii")
+        return base64.b64encode(
+            np.ascontiguousarray(self.depth_mm, dtype=np.uint16).tobytes()
+        ).decode("ascii")
 
     def aligned_rgb(
         self, shift_uv: tuple[int, int] = DEFAULT_RGB_TO_DEPTH_SHIFT_UV
@@ -120,7 +123,10 @@ def resolve_agent_v4l2_devices(serial: str = "251643060089") -> tuple[str, str |
     """Find (z16_depth_dev, yuyv_color_dev) strictly matching `serial` (never touches wrist cams)."""
     depth_dev: str | None = None
     color_dev: str | None = None
-    for p in sorted(Path("/dev").glob("video*"), key=lambda x: int(x.name.replace("video", "")) if x.name[5:].isdigit() else 999):
+    for p in sorted(
+        Path("/dev").glob("video*"),
+        key=lambda x: int(x.name.replace("video", "")) if x.name[5:].isdigit() else 999,
+    ):
         dev = str(p)
         try:
             res = subprocess.run(
@@ -140,11 +146,15 @@ def resolve_agent_v4l2_devices(serial: str = "251643060089") -> tuple[str, str |
         if color_dev is None and any(f.startswith("YUYV") for f in fmts):
             color_dev = dev
     if depth_dev is None:
-        raise RuntimeError(f"Agent D455 (serial={serial}) Z16 depth device not found under /dev/video*")
+        raise RuntimeError(
+            f"Agent D455 (serial={serial}) Z16 depth device not found under /dev/video*"
+        )
     return depth_dev, color_dev
 
 
-def capture_v4l2_z16(dev_path: str, width: int = 640, height: int = 480, warmup: int = 6) -> np.ndarray:
+def capture_v4l2_z16(
+    dev_path: str, width: int = 640, height: int = 480, warmup: int = 6
+) -> np.ndarray:
     """Capture one 16-bit millimeter depth frame over pure V4L2 mmap."""
     fd = os.open(dev_path, os.O_RDWR)
     bufs: list[tuple[bytearray, mmap.mmap]] = []
@@ -169,7 +179,9 @@ def capture_v4l2_z16(dev_path: str, width: int = 640, height: int = 480, warmup:
             fcntl.ioctl(fd, VIDIOC_QUERYBUF, b)
             length = struct.unpack_from("I", b, 72)[0]
             off = struct.unpack_from("I", b, 64)[0]
-            mm = mmap.mmap(fd, length, mmap.MAP_SHARED, mmap.PROT_READ | mmap.PROT_WRITE, offset=off)
+            mm = mmap.mmap(
+                fd, length, mmap.MAP_SHARED, mmap.PROT_READ | mmap.PROT_WRITE, offset=off
+            )
             bufs.append((b, mm))
             fcntl.ioctl(fd, VIDIOC_QBUF, b)
 

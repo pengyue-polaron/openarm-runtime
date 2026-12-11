@@ -2,14 +2,11 @@
 
 from __future__ import annotations
 
-import errno
-import fcntl
 import math
-import os
-import struct
 import threading
 import time
 import uuid
+from collections.abc import Mapping
 from concurrent.futures import Future, ThreadPoolExecutor
 from contextlib import suppress
 from dataclasses import dataclass
@@ -19,6 +16,7 @@ from typing import Any, Protocol
 from .cameras import CameraFrameMetadata, CameraSetValidator
 from .collection.schema import CameraSample, validate_camera_image
 from .configuration import CameraConfig, SystemConfig
+from .v4l2_native import NativeV4L2Stream, supports_pixel_format
 
 
 @dataclass(frozen=True)
@@ -44,11 +42,6 @@ class CameraDeviceReader(Protocol):
     def latest(self) -> CameraCapture | None: ...
 
     def close(self) -> None: ...
-
-
-# Backward-compatible alias; prefer ``CameraDeviceReader`` to distinguish from
-# ``embodied_ops.runtime.CameraReader`` (read-only encoded JPEG snapshots).
-CameraReader = CameraDeviceReader
 
 
 class CameraBackend(Protocol):
@@ -87,9 +80,10 @@ class V4L2CameraSet:
             raise ValueError(f"enabled camera roles require unsupported drivers: {unsupported}")
         self._startup_timeout_s = config.cameras.startup_timeout_s
         self._max_pair_skew_ns = int(config.cameras.max_pair_skew_s * 1_000_000_000)
-        self._backend = backend or _OpenCvBackend()
-        self._readers: dict[str, CameraReader] = {}
+        self._backend = backend or _NativeV4L2Backend()
+        self._readers: dict[str, CameraDeviceReader] = {}
         self._epochs: dict[str, str] = {}
+        self._last_synced_seq: dict[str, int] = {}
         self._executor: ThreadPoolExecutor | None = None
 
     def __enter__(self) -> V4L2CameraSet:
@@ -106,9 +100,10 @@ class V4L2CameraSet:
                     raise TimeoutError("camera set startup timed out")
                 capture = self._readers[stream.role].capture(timeout_s=remaining)
                 validate_camera_image(capture.image, stream)
+                self._last_synced_seq[stream.role] = capture.source_sequence
             self._executor = ThreadPoolExecutor(
                 max_workers=len(self._streams),
-                thread_name_prefix="vlai-camera-set",
+                thread_name_prefix="openarm-camera-set",
             )
         except BaseException:
             with suppress(RuntimeError):
@@ -127,21 +122,148 @@ class V4L2CameraSet:
         ):
             raise ValueError("camera capture timeout must be finite and positive")
         deadline = time.monotonic() + timeout_s
-        captures = self._capture_roles(
-            tuple(stream.role for stream in self._streams),
-            deadline=deadline,
-        )
-        while True:
-            latest_ns = max(capture.monotonic_ns for capture in captures.values())
-            lagging_roles = tuple(
-                role
-                for role, capture in captures.items()
-                if latest_ns - capture.monotonic_ns > self._max_pair_skew_ns
+        if self._supports_ring_sync():
+            captures = self._capture_ring_synchronized(deadline=deadline)
+        else:
+            captures = self._capture_roles(
+                tuple(stream.role for stream in self._streams),
+                deadline=deadline,
             )
-            if not lagging_roles:
-                break
-            captures.update(self._capture_roles(lagging_roles, deadline=deadline))
+            while True:
+                latest_ns = max(capture.monotonic_ns for capture in captures.values())
+                lagging_roles = tuple(
+                    role
+                    for role, capture in captures.items()
+                    if latest_ns - capture.monotonic_ns > self._max_pair_skew_ns
+                )
+                if not lagging_roles:
+                    break
+                captures.update(self._capture_roles(lagging_roles, deadline=deadline))
+            for role, capture in captures.items():
+                self._last_synced_seq[role] = capture.source_sequence
 
+        return self._wrap_samples(captures)
+
+    def sync_snapshot(
+        self,
+        *,
+        after: Mapping[str, int] | None = None,
+        max_skew_ns: int | None = None,
+    ) -> dict[str, CameraSample] | None:
+        """Select the tightest nearest-neighbor synchronized frame set from reader ring buffers."""
+
+        if len(self._readers) != len(self._streams) or self._executor is None:
+            raise RuntimeError("camera set is not open")
+        limit_skew_ns = self._max_pair_skew_ns if max_skew_ns is None else max_skew_ns
+        min_seq = {
+            stream.role: (-1 if after is None else int(after.get(stream.role, -1)))
+            for stream in self._streams
+        }
+        matched = self._match_from_rings(after=min_seq, max_skew_ns=limit_skew_ns)
+        if matched is None:
+            return None
+        return self._wrap_samples(matched)
+
+    def stream_stats(self) -> dict[str, dict[str, Any]]:
+        """Return per-camera V4L2 telemetry (kernel timestamps, drops, stalls, reconnects)."""
+
+        report: dict[str, dict[str, Any]] = {}
+        for role, reader in self._readers.items():
+            stats_fn = getattr(reader, "stats", None)
+            if callable(stats_fn):
+                stats = stats_fn()
+                report[role] = stats.as_dict() if hasattr(stats, "as_dict") else dict(stats)
+        return report
+
+    def _supports_ring_sync(self) -> bool:
+        return bool(self._readers) and all(
+            callable(getattr(reader, "closest", None))
+            and callable(getattr(reader, "wait_next", None))
+            for reader in self._readers.values()
+        )
+
+    def _match_from_rings(
+        self,
+        *,
+        after: Mapping[str, int],
+        max_skew_ns: int,
+    ) -> dict[str, CameraCapture] | None:
+        latest_by_role: dict[str, CameraCapture] = {}
+        for role, reader in self._readers.items():
+            latest = reader.latest()
+            if latest is None or latest.source_sequence <= after[role]:
+                return None
+            latest_by_role[role] = latest
+
+        # Earliest of the newest frames: every camera has already captured up to
+        # at least anchor_ns, so nearest-neighbor matching never waits on future
+        # frames and bounds asynchronous skew to <= half a frame period.
+        anchor_ns = min(frame.monotonic_ns for frame in latest_by_role.values())
+        selected: dict[str, CameraCapture] = {}
+        for role, reader in self._readers.items():
+            closest_fn = getattr(reader, "closest", None)
+            if callable(closest_fn):
+                candidate = closest_fn(anchor_ns, after_sequence=after[role])
+            else:
+                candidate = latest_by_role[role]
+            if candidate is None:
+                return None
+            selected[role] = candidate
+
+        timestamps = [frame.monotonic_ns for frame in selected.values()]
+        if max(timestamps) - min(timestamps) > max_skew_ns:
+            return None
+        return selected
+
+    def _capture_ring_synchronized(self, *, deadline: float) -> dict[str, CameraCapture]:
+        assert self._executor is not None
+        roles = tuple(stream.role for stream in self._streams)
+        after = {role: self._last_synced_seq.get(role, 0) for role in roles}
+        while True:
+            matched = self._match_from_rings(after=after, max_skew_ns=self._max_pair_skew_ns)
+            if matched is not None:
+                for role, frame in matched.items():
+                    self._last_synced_seq[role] = frame.source_sequence
+                return matched
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                raise TimeoutError("camera set synchronization timed out")
+            pending_roles: list[str] = []
+            latest_map: dict[str, CameraCapture] = {}
+            for role in roles:
+                latest = self._readers[role].latest()
+                if latest is None or latest.source_sequence <= after[role]:
+                    pending_roles.append(role)
+                else:
+                    latest_map[role] = latest
+            if not pending_roles and latest_map:
+                slowest_role = min(latest_map, key=lambda r: latest_map[r].monotonic_ns)
+                wait_after = latest_map[slowest_role].source_sequence
+                self._readers[slowest_role].wait_next(  # type: ignore[attr-defined]
+                    after_sequence=wait_after,
+                    timeout_s=remaining,
+                )
+            else:
+                futures = {
+                    role: self._executor.submit(
+                        self._readers[role].wait_next,  # type: ignore[attr-defined]
+                        after_sequence=after[role],
+                        timeout_s=remaining,
+                    )
+                    for role in pending_roles
+                }
+                try:
+                    for future in futures.values():
+                        rem = deadline - time.monotonic()
+                        if rem <= 0:
+                            raise TimeoutError("camera set synchronization timed out")
+                        future.result(timeout=rem)
+                except BaseException:
+                    for future in futures.values():
+                        future.cancel()
+                    raise
+
+    def _wrap_samples(self, captures: Mapping[str, CameraCapture]) -> dict[str, CameraSample]:
         stream_by_role = {stream.role: stream for stream in self._streams}
         return {
             role: CameraSample(
@@ -225,6 +347,7 @@ class V4L2CameraSet:
         if executor is not None:
             executor.shutdown(wait=True, cancel_futures=True)
         self._epochs.clear()
+        self._last_synced_seq.clear()
         if errors:
             raise RuntimeError(f"failed to stop {len(errors)} camera stream(s)") from errors[0]
 
@@ -319,7 +442,7 @@ class _OpenCvReader:
         self._error: RuntimeError | None = None
         self._thread = threading.Thread(
             target=self._read_frames,
-            name=f"vlai-{role}-camera",
+            name=f"openarm-{role}-camera",
             daemon=True,
         )
         self._thread.start()
@@ -410,8 +533,24 @@ class _OpenCvReader:
             self._condition.notify_all()
 
 
+class _NativeV4L2Backend:
+    """Default Linux V4L2 ioctl/mmap backend with kernel timestamps and watchdog."""
+
+    def open(self, stream: CameraConfig) -> CameraDeviceReader:
+        return NativeV4L2Stream(
+            role=stream.role,
+            device_resolver=lambda s=stream: _resolve_v4l2_device(s),
+            width=stream.width,
+            height=stream.height,
+            fps=stream.fps,
+            pixel_format="YUYV",
+            exposure_mode=stream.exposure_mode,
+            exposure_absolute=stream.exposure_absolute,
+        )
+
+
 class _OpenCvBackend:
-    def open(self, stream: CameraConfig) -> CameraReader:
+    def open(self, stream: CameraConfig) -> CameraDeviceReader:
         try:
             import cv2
         except ModuleNotFoundError as exc:  # pragma: no cover - environment dependent
@@ -494,19 +633,4 @@ def _resolve_v4l2_device(
 
 def _supports_yuyv(device: Path) -> bool:
     """Query formats without starting a stream; UVC interface indices can collide."""
-    fd = os.open(device, os.O_RDONLY | os.O_NONBLOCK)
-    try:
-        for index in range(32):
-            descriptor = bytearray(64)
-            struct.pack_into("II", descriptor, 0, index, 1)  # V4L2_BUF_TYPE_VIDEO_CAPTURE
-            try:
-                fcntl.ioctl(fd, 0xC0405602, descriptor, True)  # VIDIOC_ENUM_FMT
-            except OSError as exc:
-                if exc.errno == errno.EINVAL:
-                    return False
-                raise
-            if descriptor[44:48] == b"YUYV":
-                return True
-        raise RuntimeError(f"too many V4L2 formats on {device}")
-    finally:
-        os.close(fd)
+    return supports_pixel_format(device, "YUYV")

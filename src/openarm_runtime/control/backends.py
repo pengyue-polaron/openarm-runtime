@@ -19,7 +19,16 @@ from pathlib import Path
 from typing import Any, Protocol
 
 import numpy as np
-from embodied_ops.runtime import ArmSample, ArmSpec, CameraFrame, HttpCameraReader, RobotSnapshot
+from embodied_ops.runtime import (
+    ArmSample,
+    ArmSpec,
+    CameraFrame,
+    CameraReader,
+    FreshCameraReader,
+    HttpCameraReader,
+    RobotSnapshot,
+    StateReader,
+)
 
 from .openarm_model import OpenArmKinematics, Side
 from .planner import PlannedTrajectory
@@ -91,7 +100,7 @@ def openarm_arm_specs(kinematics: OpenArmKinematics) -> tuple[ArmSpec, ArmSpec]:
     return (specs[0], specs[1])
 
 
-class RobotBackend(Protocol):
+class RobotBackend(StateReader, CameraReader, Protocol):
     name: str
 
     def arm_specs(self) -> tuple[ArmSpec, ...]: ...
@@ -107,8 +116,6 @@ class RobotBackend(Protocol):
         *,
         stop_on_contact_n: float | None = None,
     ) -> ExecutionResult: ...
-
-    def capture_camera_jpeg(self, role: str) -> bytes | None: ...
 
     def close(self) -> None: ...
 
@@ -215,10 +222,6 @@ class DryRunBackend:
         return ()
 
     def latest_jpeg(self, role: str) -> CameraFrame | None:
-        _ = role
-        return None
-
-    def capture_camera_jpeg(self, role: str) -> bytes | None:
         _ = role
         return None
 
@@ -380,24 +383,16 @@ class MuJoCoSimBackend:
     def latest_jpeg(self, role: str) -> CameraFrame | None:
         if role not in self.camera_roles():
             return None
-        jpg = self.capture_camera_jpeg(role)
-        if jpg is None:
+        try:
+            rgb = self.twin.render_camera(role, width=640, height=480)
+            jpg = _rgb_to_jpeg(rgb)
+        except Exception:
+            return None
+        if not jpg:
             return None
         seq = getattr(self, "_cam_seq", 0) + 1
         self._cam_seq = seq
         return CameraFrame(role=role, jpeg_bytes=jpg, seq=seq, monotonic_s=time.monotonic())
-
-    def capture_camera_jpeg(self, role: str) -> bytes | None:
-        cam_name = (
-            role
-            if role in ("overview", "topdown", "agent", "wrist_left", "wrist_right")
-            else "overview"
-        )
-        try:
-            rgb = self.twin.render_camera(cam_name, width=640, height=480)
-            return _rgb_to_jpeg(rgb)
-        except Exception:
-            return None
 
     def close(self) -> None:
         if self._tx_sock is not None:
@@ -438,11 +433,14 @@ class RealOap1Backend:
         self.policy_socket = Path(policy_socket)
         self.vl1s_socket = Path(vl1s_socket)
         self.camera_preview_url = camera_preview_url.rstrip("/")
-        self._http_camera_reader = HttpCameraReader(
-            self.camera_preview_url,
-            roles=("agent", "wrist_left", "wrist_right", "left_wrist", "right_wrist"),
-            role_aliases={"left_wrist": "wrist_left", "right_wrist": "wrist_right"},
-            timeout_s=1.5,
+        self._http_camera_reader = FreshCameraReader(
+            HttpCameraReader(
+                self.camera_preview_url,
+                roles=("agent", "wrist_left", "wrist_right", "left_wrist", "right_wrist"),
+                role_aliases={"left_wrist": "wrist_left", "right_wrist": "wrist_right"},
+                timeout_s=1.5,
+            ),
+            max_age_s=0.5,
         )
         self._mirror_cam_seq = 0
         self._ft_reader = ft_reader
@@ -499,7 +497,7 @@ class RealOap1Backend:
 
     def _start_keepalive_thread(self) -> None:
         self._hold_thread = threading.Thread(
-            target=self._keepalive_loop, name="vlai-real-oap1-hold", daemon=True
+            target=self._keepalive_loop, name="openarm-real-oap1-hold", daemon=True
         )
         self._hold_thread.start()
 
@@ -861,10 +859,6 @@ class RealOap1Backend:
                 monotonic_s=time.monotonic(),
             )
         return self._http_camera_reader.latest_jpeg(role)
-
-    def capture_camera_jpeg(self, role: str) -> bytes | None:
-        frame = self.latest_jpeg(role)
-        return None if frame is None else frame.jpeg_bytes
 
     def close(self) -> None:
         self._stop_bg.set()

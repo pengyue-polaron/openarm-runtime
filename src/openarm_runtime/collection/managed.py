@@ -280,6 +280,8 @@ def _record_interactive_episode(
     started = time.monotonic()
     captured = 0
     sampled = 0
+    cam_skews_ms: list[float] = []
+    robot_cam_skews_ms: list[float] = []
     decision: EpisodeDecision | None = None
     trimmer = LeadingStillnessTrimmer[dict[str, object]](leading_stillness)
     announce_progress(
@@ -304,6 +306,11 @@ def _record_interactive_episode(
                     break
             validated = assembler.validate(sample, now_ns=now_ns)
             sampled += 1
+            cam_ts = [cam.metadata.monotonic_ns for cam in sample.cameras.values()]
+            if cam_ts:
+                cam_skews_ms.append((max(cam_ts) - min(cam_ts)) / 1_000_000.0)
+                obs_ns = sample.observation.metadata.monotonic_ns
+                robot_cam_skews_ms.append(max(abs(ts - obs_ns) for ts in cam_ts) / 1_000_000.0)
             frame = validated.lerobot_frame(task=task)
             for ready in trimmer.push(frame, validated.action):
                 sink.add_frame(ready)
@@ -342,6 +349,32 @@ def _record_interactive_episode(
         effective_fps=effective_fps,
         decision=decision,
     )
+    if cam_skews_ms:
+        sorted_cam = sorted(cam_skews_ms)
+        sorted_rc = sorted(robot_cam_skews_ms)
+        p50_cam = sorted_cam[len(sorted_cam) // 2]
+        p95_cam = sorted_cam[min(len(sorted_cam) - 1, round(0.95 * (len(sorted_cam) - 1)))]
+        max_cam = sorted_cam[-1]
+        p95_rc = sorted_rc[min(len(sorted_rc) - 1, round(0.95 * (len(sorted_rc) - 1)))]
+        max_rc = sorted_rc[-1]
+        console.step(
+            f"Sync health · cam skew p50={p50_cam:.2f}ms p95={p95_cam:.2f}ms max={max_cam:.2f}ms "
+            f"· robot-cam p95={p95_rc:.2f}ms max={max_rc:.2f}ms"
+        )
+        set_health = getattr(sink, "set_episode_health", None)
+        if callable(set_health):
+            set_health(
+                {
+                    "sampled_frames": sampled,
+                    "stored_frames": captured,
+                    "effective_fps": round(effective_fps, 2),
+                    "cam_skew_p50_ms": round(p50_cam, 3),
+                    "cam_skew_p95_ms": round(p95_cam, 3),
+                    "cam_skew_max_ms": round(max_cam, 3),
+                    "robot_cam_skew_p95_ms": round(p95_rc, 3),
+                    "robot_cam_skew_max_ms": round(max_rc, 3),
+                }
+            )
     announce_episode_capture(report)
     if sampled > 0 and effective_fps < minimum_fps:
         raise RuntimeError(

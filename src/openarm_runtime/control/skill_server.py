@@ -10,24 +10,22 @@ plan and execute manipulation safely across Sim and Real backends.
 from __future__ import annotations
 
 import base64
+import json
 import math
-import signal
 import threading
-import time
 from dataclasses import replace
 from pathlib import Path
 from typing import Any
 
 import numpy as np
-from embodied_ops.runtime import CameraFrame, CameraReader
+from embodied_ops.runtime import CameraReader
 from embodied_ops.skills import (
     CancellationToken,
-    RouteBinding,
     SkillContext,
     SkillExecutionGate,
     SkillHttpServer,
     SkillRegistry,
-    SkillSpec,
+    run_skill_http_server,
 )
 
 from .backends import DryRunBackend, MuJoCoSimBackend, RealOap1Backend, RobotBackend
@@ -36,31 +34,11 @@ from .collision import Obstacle, SceneCollisionChecker
 from .grasp import GraspCandidate, MultiStagePlan, plan_grasp_candidates, plan_place
 from .openarm_model import OpenArmKinematics, PoseSE3, Side
 from .planner import OpenArmMotionPlanner, PlannedTrajectory, parameterize_bimanual_waypoints
+from .skills_registry import build_openarm_skill_registry, openarm_http_routes
 
 DEFAULT_SKILL_HOST = "127.0.0.1"
 DEFAULT_SKILL_PORT = 8780
 _MAX_BODY_BYTES = 2 * 1024 * 1024
-
-
-class _LegacyBackendCameraAdapter:
-    """Adapts a legacy backend implementing only ``capture_camera_jpeg()`` to ``CameraReader``."""
-
-    def __init__(self, backend: RobotBackend) -> None:
-        self._backend = backend
-        self._lock = threading.Lock()
-        self._seq: dict[str, int] = {}
-
-    def camera_roles(self) -> tuple[str, ...]:
-        return ("agent", "wrist_left", "wrist_right", "overview", "topdown")
-
-    def latest_jpeg(self, role: str) -> CameraFrame | None:
-        jpg = self._backend.capture_camera_jpeg(role)
-        if not jpg:
-            return None
-        with self._lock:
-            seq = self._seq.get(role, 0) + 1
-            self._seq[role] = seq
-        return CameraFrame(role=role, jpeg_bytes=jpg, seq=seq, monotonic_s=time.monotonic())
 
 
 class OpenArmSkillService:
@@ -79,12 +57,7 @@ class OpenArmSkillService:
         self.checker = SceneCollisionChecker(kinematics=self.kinematics)
         self.planner = OpenArmMotionPlanner(kinematics=self.kinematics, checker=self.checker)
         self.calibration = calibration or HandEyeCalibration.load()
-        if camera_reader is not None:
-            self.camera_reader: CameraReader = camera_reader
-        elif isinstance(backend, CameraReader):
-            self.camera_reader = backend
-        else:
-            self.camera_reader = _LegacyBackendCameraAdapter(backend)
+        self.camera_reader: CameraReader = camera_reader if camera_reader is not None else backend
         self.gate = SkillExecutionGate()
         self._station_lock = threading.Lock()
         self._last_action: dict[str, Any] = {"action": "idle", "ok": True}
@@ -1006,327 +979,9 @@ class OpenArmSkillService:
 
     def build_registry(self) -> SkillRegistry:
         """Build (and cache) the single-source ``embodied_ops.skills.SkillRegistry``."""
-        if self._registry is not None:
-            return self._registry
-        reg = SkillRegistry(robot_id="openarm", gate=self.gate)
-        side_schema = {"type": "string", "enum": ["left", "right"]}
-        pos_schema = {"type": "array", "items": {"type": "number"}, "minItems": 3, "maxItems": 3}
-        quat_schema = {"type": "array", "items": {"type": "number"}, "minItems": 4, "maxItems": 4}
-
-        reg.register(
-            SkillSpec(
-                name="get_state",
-                description="Read bimanual OpenArm joint angles, TCP poses, gripper widths, desk/self/obstacle clearances, and active contacts.",
-                access="read",
-            ),
-            lambda _a, _c: self.get_state(),
-        )
-        reg.register(
-            SkillSpec(
-                name="observe_scene",
-                description="Observe the station layout, active obstacles, camera extrinsics, and optionally capture a camera snapshot.",
-                input_schema={
-                    "type": "object",
-                    "properties": {
-                        "camera": {"type": "string", "default": "agent"},
-                        "include_image_b64": {"type": "boolean", "default": False},
-                    },
-                },
-                access="read",
-            ),
-            lambda a, _c: self.observe_scene(
-                camera=str(a.get("camera", "agent")),
-                include_image_b64=bool(a.get("include_image_b64", False)),
-            ),
-        )
-        reg.register(
-            SkillSpec(
-                name="plan_move_eef",
-                description="Dry-run 7-DOF IK and collision-free motion planning to a target end-effector pose without moving the robot.",
-                input_schema={
-                    "type": "object",
-                    "required": ["side", "position"],
-                    "properties": {
-                        "side": side_schema,
-                        "position": pos_schema,
-                        "quat_wxyz": quat_schema,
-                        "yaw_rad": {"type": "number", "default": 0.0},
-                        "pitch_tilt_rad": {"type": "number", "default": 0.25},
-                        "linear": {"type": "boolean", "default": False},
-                        "position_only": {"type": "boolean", "default": False},
-                        "frame": {"type": "string", "default": "base"},
-                    },
-                },
-                access="read",
-            ),
-            lambda a, _c: self.plan_move_eef(a)[1],
-        )
-        reg.register(
-            SkillSpec(
-                name="move_eef",
-                description="Plan, collision-verify, and execute a guarded end-effector motion for the left or right OpenArm.",
-                input_schema={
-                    "type": "object",
-                    "required": ["side", "position"],
-                    "properties": {
-                        "side": side_schema,
-                        "position": pos_schema,
-                        "quat_wxyz": quat_schema,
-                        "yaw_rad": {"type": "number", "default": 0.0},
-                        "pitch_tilt_rad": {"type": "number", "default": 0.25},
-                        "linear": {"type": "boolean", "default": False},
-                        "speed_scale": {"type": "number", "default": 0.85},
-                        "frame": {"type": "string", "default": "base"},
-                        "stop_on_contact_n": {"type": "number"},
-                    },
-                },
-                access="mutate",
-            ),
-            lambda a, c: self.move_eef(a, token=c.token),
-        )
-        reg.register(
-            SkillSpec(
-                name="move_bimanual_eef",
-                description="Simultaneously move both OpenArm end-effectors via coupled 14-DOF IK with live desk and self-collision avoidance.",
-                input_schema={
-                    "type": "object",
-                    "required": ["left", "right"],
-                    "properties": {
-                        "left": {"type": "object", "required": ["position"]},
-                        "right": {"type": "object", "required": ["position"]},
-                        "position_only": {"type": "boolean", "default": False},
-                        "speed_scale": {"type": "number", "default": 0.80},
-                        "frame": {"type": "string", "default": "base"},
-                    },
-                },
-                access="mutate",
-            ),
-            lambda a, c: self.move_bimanual_eef(a, token=c.token),
-        )
-        reg.register(
-            SkillSpec(
-                name="move_joints",
-                description="Plan and execute a collision-verified 7-DOF joint-space move for left or right arm.",
-                input_schema={
-                    "type": "object",
-                    "required": ["side"],
-                    "properties": {
-                        "side": side_schema,
-                        "q_rad": {
-                            "type": "array",
-                            "items": {"type": "number"},
-                            "minItems": 7,
-                            "maxItems": 7,
-                        },
-                        "q_deg": {
-                            "type": "array",
-                            "items": {"type": "number"},
-                            "minItems": 7,
-                            "maxItems": 7,
-                        },
-                        "speed_scale": {"type": "number", "default": 0.85},
-                    },
-                },
-                access="mutate",
-            ),
-            lambda a, c: self.move_joints(a, token=c.token),
-        )
-        reg.register(
-            SkillSpec(
-                name="plan_grasp",
-                description="Rank and collision-verify GraspGen 6-DoF grasp candidates without moving the robot.",
-                input_schema={
-                    "type": "object",
-                    "required": ["side"],
-                    "properties": {
-                        "side": side_schema,
-                        "candidates": {"type": "array", "items": {"type": "object"}},
-                        "position": pos_schema,
-                        "quat_wxyz": quat_schema,
-                        "width_m": {"type": "number", "default": 0.06},
-                        "pregrasp_offset_m": {"type": "number", "default": 0.08},
-                        "lift_height_m": {"type": "number", "default": 0.10},
-                        "target_obstacle_id": {"type": "string"},
-                    },
-                },
-                access="read",
-            ),
-            lambda a, _c: self.plan_grasp(a)[1],
-        )
-        reg.register(
-            SkillSpec(
-                name="execute_grasp",
-                description="Rank GraspGen candidates and execute the top collision-free multi-stage grasp.",
-                input_schema={
-                    "type": "object",
-                    "required": ["side"],
-                    "properties": {
-                        "side": side_schema,
-                        "candidates": {"type": "array", "items": {"type": "object"}},
-                        "position": pos_schema,
-                        "quat_wxyz": quat_schema,
-                        "width_m": {"type": "number", "default": 0.06},
-                        "pregrasp_offset_m": {"type": "number", "default": 0.08},
-                        "lift_height_m": {"type": "number", "default": 0.10},
-                        "close_open_frac": {"type": "number", "default": 0.0},
-                        "speed_scale": {"type": "number", "default": 0.80},
-                        "contact_force_limit_n": {"type": "number"},
-                    },
-                },
-                access="mutate",
-            ),
-            lambda a, c: self.execute_grasp(a, token=c.token),
-        )
-        reg.register(
-            SkillSpec(
-                name="perceive_grasp",
-                description="Capture agent RGB-D, query GraspGen-X, and plan (or execute) a collision-free grasp.",
-                input_schema={
-                    "type": "object",
-                    "properties": {
-                        "side": {
-                            "type": "string",
-                            "enum": ["auto", "left", "right"],
-                            "default": "auto",
-                        },
-                        "bbox_xyxy": {
-                            "type": "array",
-                            "items": {"type": "integer"},
-                            "minItems": 4,
-                            "maxItems": 4,
-                        },
-                        "execute": {"type": "boolean", "default": False},
-                        "desk_top_z": {"type": "number"},
-                        "speed_scale": {"type": "number", "default": 0.70},
-                    },
-                },
-                access="mutate",
-            ),
-            lambda a, c: self.perceive_and_grasp(a, token=c.token),
-        )
-        reg.register(
-            SkillSpec(
-                name="place",
-                description="Execute a guarded multi-stage place sequence (preplace -> descend -> release -> retract).",
-                input_schema={
-                    "type": "object",
-                    "required": ["side", "position"],
-                    "properties": {
-                        "side": side_schema,
-                        "position": pos_schema,
-                        "quat_wxyz": quat_schema,
-                        "preplace_height_m": {"type": "number", "default": 0.10},
-                        "release_open_frac": {"type": "number", "default": 0.85},
-                        "speed_scale": {"type": "number", "default": 0.80},
-                    },
-                },
-                access="mutate",
-            ),
-            lambda a, c: self.place(a, token=c.token),
-        )
-        reg.register(
-            SkillSpec(
-                name="set_gripper",
-                description="Open or close the left or right gripper via open_frac (0..1) or width_m.",
-                input_schema={
-                    "type": "object",
-                    "required": ["side"],
-                    "properties": {
-                        "side": side_schema,
-                        "open_frac": {"type": "number"},
-                        "width_m": {"type": "number"},
-                        "duration_s": {"type": "number", "default": 0.45},
-                    },
-                },
-                access="mutate",
-            ),
-            lambda a, c: self.set_gripper(a, token=c.token),
-        )
-        reg.register(
-            SkillSpec(
-                name="go_ready",
-                description="Move both OpenArm arms through the calibrated desk-safe homing trajectory to READY.",
-                input_schema={
-                    "type": "object",
-                    "properties": {"speed_scale": {"type": "number", "default": 0.8}},
-                },
-                access="mutate",
-            ),
-            lambda a, c: self.go_ready(speed_scale=float(a.get("speed_scale", 0.8)), token=c.token),
-        )
-        reg.register(
-            SkillSpec(
-                name="go_park",
-                description="Return both OpenArm arms through the calibrated reverse desk-safe trajectory to PARK.",
-                input_schema={
-                    "type": "object",
-                    "properties": {"speed_scale": {"type": "number", "default": 0.8}},
-                },
-                access="mutate",
-            ),
-            lambda a, c: self.go_park(speed_scale=float(a.get("speed_scale", 0.8)), token=c.token),
-        )
-        reg.register(
-            SkillSpec(
-                name="get_obstacles",
-                description="List dynamic collision obstacles in the OpenArm station.",
-                access="read",
-            ),
-            lambda _a, _c: {"ok": True, "obstacles": self.checker.list_obstacles()},
-        )
-        reg.register(
-            SkillSpec(
-                name="manage_obstacles",
-                description="Add, remove, list, or clear dynamic collision obstacles in the OpenArm station.",
-                input_schema={
-                    "type": "object",
-                    "required": ["action"],
-                    "properties": {
-                        "action": {"type": "string", "enum": ["list", "add", "remove", "clear"]},
-                        "obstacle": {"type": "object"},
-                        "obstacle_id": {"type": "string"},
-                    },
-                },
-                access="mutate",
-            ),
-            self._handle_manage_obstacles,
-        )
-        reg.register(
-            SkillSpec(
-                name="get_station",
-                description="Read physical station bounds (desk_top_z, safety_margin_m).",
-                access="read",
-            ),
-            lambda _a, _c: self.get_station(),
-        )
-        reg.register(
-            SkillSpec(
-                name="set_station",
-                description="Atomically update physical station bounds (e.g., desk_top_z, safety_margin_m).",
-                input_schema={"type": "object", "properties": {"desk_top_z": {"type": "number"}}},
-                access="mutate",
-                mcp_name="robot_set_station",
-            ),
-            lambda a, _c: self.update_station(a) if a else self.get_station(),
-        )
-        reg.register(
-            SkillSpec(
-                name="calibration",
-                description="Read hand-eye camera extrinsics and intrinsics.",
-                access="read",
-            ),
-            lambda _a, _c: {"ok": True, "cameras": self.calibration.to_dict()},
-        )
-        reg.register(
-            SkillSpec(
-                name="stop",
-                description="Immediately signal cancellation of any executing or preparing skill.",
-                access="control",
-            ),
-            lambda a, _c: self.stop(str(a.get("reason", "stop_requested"))),
-        )
-        self._registry = reg
-        return reg
+        if self._registry is None:
+            self._registry = build_openarm_skill_registry(self)
+        return self._registry
 
     def _handle_manage_obstacles(self, args: dict[str, Any], _ctx: SkillContext) -> dict[str, Any]:
         action = str(args.get("action", "list")).lower()
@@ -1382,51 +1037,8 @@ def create_skill_http_server(
     host: str = DEFAULT_SKILL_HOST,
     port: int = DEFAULT_SKILL_PORT,
 ) -> SkillHttpServer:
-    """Create unified ``embodied_ops.skills.SkillHttpServer`` preserving all OpenArm routes."""
-    import json
-
+    """Create unified ``embodied_ops.skills.SkillHttpServer`` for OpenArm."""
     registry = service.build_registry()
-
-    routes = (
-        RouteBinding("GET", "/api/state", "get_state"),
-        RouteBinding(
-            "GET",
-            "/api/scene",
-            "observe_scene",
-            arg_builder=lambda _b, qs: {
-                "camera": qs.get("camera", ["agent"])[0],
-                "include_image_b64": qs.get("include_image", ["0"])[0] in ("1", "true", "yes"),
-            },
-        ),
-        RouteBinding("GET", "/api/obstacles", "get_obstacles"),
-        RouteBinding("GET", "/api/calibration", "calibration"),
-        RouteBinding("GET", "/api/station", "get_station"),
-        RouteBinding("POST", "/api/plan/move_eef", "plan_move_eef"),
-        RouteBinding("POST", "/api/skill/move_eef", "move_eef"),
-        RouteBinding("POST", "/api/skill/move_bimanual_eef", "move_bimanual_eef"),
-        RouteBinding("POST", "/api/skill/move_joints", "move_joints"),
-        RouteBinding("POST", "/api/plan/grasp", "plan_grasp"),
-        RouteBinding("POST", "/api/skill/grasp", "execute_grasp"),
-        RouteBinding("POST", "/api/skill/perceive_grasp", "perceive_grasp"),
-        RouteBinding("POST", "/api/skill/place", "place"),
-        RouteBinding("POST", "/api/skill/gripper", "set_gripper"),
-        RouteBinding("POST", "/api/skill/ready", "go_ready"),
-        RouteBinding("POST", "/api/skill/park", "go_park"),
-        RouteBinding("POST", "/api/skill/stop", "stop"),
-        RouteBinding(
-            "POST",
-            "/api/obstacles",
-            "manage_obstacles",
-            arg_builder=lambda b, _q: {"action": "add", "obstacle": b},
-        ),
-        RouteBinding(
-            "POST",
-            "/api/obstacles/clear",
-            "manage_obstacles",
-            arg_builder=lambda _b, _q: {"action": "clear"},
-        ),
-        RouteBinding("POST", "/api/station", "set_station"),
-    )
 
     def _custom_delete(path: str, _qs: dict[str, list[str]], _body: bytes | None):
         if path.startswith("/api/obstacles/"):
@@ -1434,14 +1046,8 @@ def create_skill_http_server(
             res = registry.invoke(
                 "manage_obstacles", {"action": "remove", "obstacle_id": obs_id}, caller="http"
             )
-            # Preserve legacy HTTP 200 status for DELETE /api/obstacles/<id> (even when ok=False).
-            http_status = (
-                200
-                if res.status_code in (200, 409) and res.payload.get("removed_id") == obs_id
-                else res.status_code
-            )
             return (
-                http_status,
+                res.status_code,
                 "application/json; charset=utf-8",
                 json.dumps(res.to_dict()).encode("utf-8"),
             )
@@ -1461,7 +1067,7 @@ def create_skill_http_server(
         registry,
         host=host,
         port=port,
-        routes=routes,
+        routes=openarm_http_routes(),
         custom_delete_handler=_custom_delete,
         health_provider=_health,
         camera_reader=lambda: service.camera_reader,
@@ -1490,26 +1096,9 @@ def serve_skill_server(
         calibration_path=calibration_path,
         enable_real_mirror=enable_real_mirror,
     )
-    server = create_skill_http_server(service, host=host, port=port)
-    print(
-        f"[PASS] OpenArm Agent Skill Server ready (backend={backend}) -> http://{host}:{port}",
-        flush=True,
+    return run_skill_http_server(
+        lambda: create_skill_http_server(service, host=host, port=port),
+        on_stop=service.stop,
+        on_close=service.close,
+        ready_message=f"[PASS] OpenArm Agent Skill Server ready (backend={backend}) -> http://{host}:{port}",
     )
-
-    def _on_term(_signum: int, _frame: Any) -> None:
-        service.stop("sigterm")
-        server.request_stop()
-
-    prev_term = signal.getsignal(signal.SIGTERM)
-    if threading.current_thread() is threading.main_thread():
-        signal.signal(signal.SIGTERM, _on_term)
-    try:
-        server.serve_forever()
-    except KeyboardInterrupt:
-        pass
-    finally:
-        if threading.current_thread() is threading.main_thread():
-            signal.signal(signal.SIGTERM, prev_term)
-        server.close(timeout_s=5.0)
-        service.close()
-    return 0

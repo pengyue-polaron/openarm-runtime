@@ -176,6 +176,14 @@ camera-check samples="30" timeout="0.25":
     {{ repo }}/scripts/camera_service.sh start
     {{ vpy }} -m openarm_runtime.cli camera-check --config {{ system_config }} --samples "{{ samples }}" --timeout "{{ timeout }}"
 
+# Stress-test all connected RealSense RGB+Depth streams with kernel CLOCK_MONOTONIC sync.
+rgbd-bench duration="15" *args:
+    {{ vpy }} -m openarm_runtime.cli rgbd-bench --duration "{{ duration }}" {{ args }}
+
+# Stream all connected RealSense RGB+Depth cameras to disk via bounded async queues.
+rgbd-record output_dir duration="30" *args:
+    {{ vpy }} -m openarm_runtime.cli rgbd-record "{{ output_dir }}" --duration "{{ duration }}" {{ args }}
+
 hardware *args:
     {{ vpy }} -m openarm_runtime.cli hardware {{ args }}
 

@@ -32,7 +32,7 @@ from embodied_ops.inference import (
     ManagedResource,
 )
 
-DEFAULT_SSH_HOST = os.environ.get("OPENARM_INFER_SSH_HOST", os.environ.get("VLAI_INFER_SSH_HOST", "work-pc"))
+DEFAULT_SSH_HOST = os.environ.get("OPENARM_INFER_SSH_HOST", "work-pc")
 DEFAULT_MEMORY_MAX = "30G"
 _REPO_ROOT = Path(__file__).resolve().parents[2]
 
@@ -51,7 +51,7 @@ class InferenceProfile:
     warmup_task: str | None = None
     sync_files: tuple[tuple[str, str], ...] = ()  # (repo_rel_src, remote_rel_dst)
     memory_max: str = DEFAULT_MEMORY_MAX
-    protocol: str = "ws"  # "ws" or "http" 
+    protocol: str = "ws"  # "ws" or "http"
 
     @property
     def unit_service(self) -> str:
@@ -82,10 +82,14 @@ def load_inference_profiles(path: Path | None = None) -> dict[str, InferenceProf
     except ModuleNotFoundError:  # pragma: no cover - Python 3.10
         import tomli as tomllib  # type: ignore[no-redef]
 
-    candidates = [path] if path is not None else [
-        DEFAULT_PROFILES_PATH,
-        Path.cwd() / "configs" / "inference" / "profiles.toml",
-    ]
+    candidates = (
+        [path]
+        if path is not None
+        else [
+            DEFAULT_PROFILES_PATH,
+            Path.cwd() / "configs" / "inference" / "profiles.toml",
+        ]
+    )
     resolved = next((p for p in candidates if p is not None and p.is_file()), None)
     if resolved is None:
         return {}
@@ -111,6 +115,7 @@ def load_inference_profiles(path: Path | None = None) -> dict[str, InferenceProf
 
 INFERENCE_PROFILES: dict[str, InferenceProfile] = load_inference_profiles()
 
+
 def get_profile(name: str) -> InferenceProfile:
     if name not in INFERENCE_PROFILES:
         valid = ", ".join(sorted(INFERENCE_PROFILES))
@@ -134,7 +139,7 @@ def _resolve_remote_dir(ssh: list[str], remote_dir: str) -> str:
     ).stdout.strip()
     if not out:
         raise RuntimeError("Failed to resolve remote $HOME directory over SSH")
-    return out if remote_dir == "~" else f"{out}/{remote_dir[2:]}" 
+    return out if remote_dir == "~" else f"{out}/{remote_dir[2:]}"
 
 
 def _tcp_port_open(port: int, host: str = "127.0.0.1", timeout_s: float = 0.4) -> bool:
@@ -258,7 +263,7 @@ def _launch_remote_unit(profile: InferenceProfile, repo_root: Path) -> None:
         capture_output=True,
     )
     env_flags: list[str] = []
-    for env_key in ("OPENARM_INFER_ROOT", "VLAI_INFERENCE_ROOT", "VLAI_PYTHON"):
+    for env_key in ("OPENARM_INFER_ROOT", "OPENARM_PYTHON"):
         env_val = os.environ.get(env_key)
         if env_val:
             env_flags.append(f"--setenv={env_key}={env_val}")
@@ -398,7 +403,9 @@ def _wait_and_verify_profile(
         if profile.protocol == "http":
             import urllib.request
 
-            with urllib.request.urlopen(f"http://127.0.0.1:{profile.port}/health", timeout=15.0) as resp:
+            with urllib.request.urlopen(
+                f"http://127.0.0.1:{profile.port}/health", timeout=15.0
+            ) as resp:
                 metadata = json.loads(resp.read().decode("utf-8"))
         else:
             metadata = _verify_ws_handshake(profile.port)

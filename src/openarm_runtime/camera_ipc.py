@@ -175,18 +175,28 @@ class RawCameraBridgeServer:
             raise ValueError(f"wait_s must not exceed {_MAX_WAIT_S:.1f}")
 
         deadline = time.monotonic() + wait_s
+        sync_fn = getattr(self._source, "sync_snapshot", None)
         while True:
-            samples = self._source.latest()
-            if tuple(samples) != self._roles:
-                raise RuntimeError("persistent camera owner did not return every enabled role")
-            timestamps = tuple(sample.metadata.monotonic_ns for sample in samples.values())
-            all_changed = all(
-                samples[role].metadata.source_sequence > sequence_after[role]
-                for role in self._roles
-            )
-            synchronized = max(timestamps) - min(timestamps) <= self._max_skew_ns
-            if all_changed and synchronized:
-                return self._encode_samples(samples)
+            if callable(sync_fn):
+                samples = sync_fn(after=sequence_after, max_skew_ns=self._max_skew_ns)
+                if samples is not None:
+                    if tuple(samples) != self._roles:
+                        raise RuntimeError(
+                            "persistent camera owner did not return every enabled role"
+                        )
+                    return self._encode_samples(samples)
+            else:
+                samples = self._source.latest()
+                if tuple(samples) != self._roles:
+                    raise RuntimeError("persistent camera owner did not return every enabled role")
+                timestamps = tuple(sample.metadata.monotonic_ns for sample in samples.values())
+                all_changed = all(
+                    samples[role].metadata.source_sequence > sequence_after[role]
+                    for role in self._roles
+                )
+                synchronized = max(timestamps) - min(timestamps) <= self._max_skew_ns
+                if all_changed and synchronized:
+                    return self._encode_samples(samples)
             if time.monotonic() >= deadline:
                 return (
                     {

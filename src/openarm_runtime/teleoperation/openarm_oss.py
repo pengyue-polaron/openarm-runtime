@@ -26,7 +26,9 @@ if TYPE_CHECKING:
 
 _REPO_ROOT = Path(__file__).resolve().parents[3]
 _IN_REPO_INSTALL = _REPO_ROOT / "cpp/install/bin"
-_EXT_INSTALL = Path(os.environ.get("OPENARM_OSS_ROOT", str(Path.home() / "openarm-oss"))) / "install/bin"
+_EXT_INSTALL = (
+    Path(os.environ.get("OPENARM_OSS_ROOT", str(Path.home() / "openarm-oss"))) / "install/bin"
+)
 _REPO_OPENARM_CONFIG = _REPO_ROOT / "configs/openarm/calibrated_openarm_params.json"
 
 

@@ -21,7 +21,7 @@ remote_dir = "${OPENARM_INFER_ROOT:-~/openarm-inference}/pi0"
 protocol = "ws"
 serve_cmd = '''
 source bin/env.sh
-exec "$VLAI_PYTHON" bin/serve_native.py --kind pi0 --checkpoint "$VLAI_INFERENCE_ROOT/checkpoints/pi0-29999" --port 8808
+exec "${OPENARM_PYTHON:-$VLAI_PYTHON}" bin/serve_native.py --kind pi0 --checkpoint "$PWD/checkpoints/pi0-29999" --port 8808
 '''
 
 [profiles.unified]
@@ -33,7 +33,7 @@ protocol = "ws"
 warmup_task = "push-distance-unified"
 serve_cmd = '''
 source bin/env.sh
-exec "$VLAI_PYTHON" bin/serve_native.py --kind unified --checkpoint "$VLAI_INFERENCE_ROOT/checkpoints/unified-29999" --port 8809 --history-capacity 16384
+exec "${OPENARM_PYTHON:-$VLAI_PYTHON}" bin/serve_native.py --kind unified --checkpoint "$PWD/checkpoints/unified-29999" --port 8809 --history-capacity 16384
 '''
 
 [profiles.pour]
@@ -50,7 +50,7 @@ sync_files = [
 ]
 serve_cmd = '''
 source bin/env.sh
-exec "$VLAI_PYTHON" bin/serve_native.py --kind unified --task pour_sand --features bin/features.json --checkpoint "$VLAI_INFERENCE_ROOT/checkpoints/unified-pour-29999" --port 8810 --history-capacity 16384
+exec "${OPENARM_PYTHON:-$VLAI_PYTHON}" bin/serve_native.py --kind unified --task pour_sand --features bin/features.json --checkpoint "$PWD/checkpoints/unified-pour-29999" --port 8810 --history-capacity 16384
 '''
 
 [profiles.wipe]
@@ -65,5 +65,5 @@ sync_files = [
 ]
 serve_cmd = '''
 source "${OPENARM_INFER_ROOT:-$HOME/openarm-inference}/unified/bin/env.sh"
-exec "$VLAI_PYTHON" "${OPENARM_INFER_ROOT:-$HOME/openarm-inference}/unified/bin/serve_native.py" --kind unified --features bin/features.json --checkpoint "$PWD/checkpoint" --port 8814 --history-capacity 16384
+exec "${OPENARM_PYTHON:-$VLAI_PYTHON}" "${OPENARM_INFER_ROOT:-$HOME/openarm-inference}/unified/bin/serve_native.py" --kind unified --features bin/features.json --checkpoint "$PWD/checkpoint" --port 8814 --history-capacity 16384
 '''

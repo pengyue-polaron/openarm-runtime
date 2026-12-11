@@ -18,6 +18,7 @@ from .dependencies import collection_dependency_error, require_collection_python
 from .schema import DATASET_SCHEMA, DatasetContract, canonical_dataset_contract, normalize_task
 
 PROVENANCE_PATH = Path("meta/openarm.json")
+SYNC_HEALTH_PATH = Path("meta/sync_health.jsonl")
 LEROBOT_VERSION = "v3.0"
 GENERATED_FEATURES = {
     "timestamp": {"dtype": "float32", "shape": (1,), "names": None},
@@ -175,6 +176,7 @@ class DirectLeRobotEpisode:
         self._inspector = inspector or inspect_direct_dataset
         self._transaction: OutputDirectoryTransaction | None = None
         self._dataset: DatasetBackend | None = None
+        self._episode_health: dict[str, Any] | None = None
         self._finalized = False
         self._committed = False
 
@@ -221,12 +223,21 @@ class DirectLeRobotEpisode:
             raise RuntimeError("episode transaction has not started")
         self._dataset.add_frame(frame)
 
+    def set_episode_health(self, health: Mapping[str, Any]) -> None:
+        """Attach per-episode sync/capture telemetry persisted on commit."""
+
+        self._episode_health = json.loads(json.dumps(dict(health), allow_nan=False))
+
     def commit(self) -> Path:
         if self._dataset is None or self._transaction is None:
             raise RuntimeError("episode transaction has not started")
         if self._committed:
             raise RuntimeError("episode transaction was already committed")
-        self._dataset.save_episode(parallel_encoding=False)
+        use_parallel = len(self.identity.contract.cameras) > 1
+        try:
+            self._dataset.save_episode(parallel_encoding=use_parallel)
+        except TypeError:
+            self._dataset.save_episode(parallel_encoding=False)
         self._finalize()
         assert self._transaction.path is not None
         info = read_json(self._transaction.path / "meta/info.json")
@@ -243,6 +254,19 @@ class DirectLeRobotEpisode:
             self._transaction.path / PROVENANCE_PATH,
             json.dumps(payload, indent=2, sort_keys=True) + "\n",
         )
+        if self._episode_health is not None:
+            health_path = self._transaction.path / SYNC_HEALTH_PATH
+            health_entry = {
+                "episode_index": _non_negative_int(info, "total_episodes") - 1,
+                **self._episode_health,
+            }
+            existing_lines = (
+                health_path.read_text(encoding="utf-8") if health_path.is_file() else ""
+            )
+            atomic_write_text(
+                health_path,
+                existing_lines + json.dumps(health_entry, sort_keys=True) + "\n",
+            )
         self._inspector(
             replace(self.identity, target_root=self._transaction.path),
             expected_task=self.task,

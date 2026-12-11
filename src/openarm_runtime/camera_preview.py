@@ -152,14 +152,23 @@ class CameraPreviewServer:
     def health(self) -> dict[str, Any]:
         now_ns = time.monotonic_ns()
         now = time.monotonic()
+        stats_fn = getattr(self._source, "stream_stats", None)
+        capture_stats = stats_fn() if callable(stats_fn) else {}
         with self._lock:
             streams = {
-                role: _stream_health(
-                    state,
-                    now_ns=now_ns,
-                    now=now,
-                    max_age_s=self._config.max_age_s,
-                )
+                role: {
+                    **_stream_health(
+                        state,
+                        now_ns=now_ns,
+                        now=now,
+                        max_age_s=self._config.max_age_s,
+                    ),
+                    **(
+                        {"capture": capture_stats[role]}
+                        if isinstance(capture_stats, dict) and role in capture_stats
+                        else {}
+                    ),
+                }
                 for role, state in self._streams.items()
             }
         return {

@@ -51,9 +51,7 @@ DEFAULT_WEB_VL1S_SOCKET = Path(
 DEFAULT_RUNTIME_ALERT_PATH = Path(
     os.environ.get("VLAI_RUNTIME_ALERT_PATH", "/run/openarm/runtime_alert.json")
 )
-DEFAULT_LAST_POSE_PATH = Path(
-    os.environ.get("VLAI_LAST_POSE_PATH", "/run/openarm/last_pose.json")
-)
+DEFAULT_LAST_POSE_PATH = Path(os.environ.get("VLAI_LAST_POSE_PATH", "/run/openarm/last_pose.json"))
 DEFAULT_SKILL_SERVER_URL = os.environ.get("VLAI_SKILL_SERVER_URL", "http://127.0.0.1:8780")
 DEFAULT_ASSET_ROOT = Path(__file__).with_name("web_assets")
 
@@ -502,10 +500,14 @@ class _DigitalTwinManager:
                 r_rad = data.get("right_rad")
                 if isinstance(l_rad, list) and len(l_rad) >= 8:
                     self._last_q_left = [float(v) for v in l_rad[:7]]
-                    self._last_g_left = float(kin.j8_rad_to_gripper_open_frac("left", float(l_rad[7])))
+                    self._last_g_left = float(
+                        kin.j8_rad_to_gripper_open_frac("left", float(l_rad[7]))
+                    )
                 if isinstance(r_rad, list) and len(r_rad) >= 8:
                     self._last_q_right = [float(v) for v in r_rad[:7]]
-                    self._last_g_right = float(kin.j8_rad_to_gripper_open_frac("right", float(r_rad[7])))
+                    self._last_g_right = float(
+                        kin.j8_rad_to_gripper_open_frac("right", float(r_rad[7]))
+                    )
                 self._last_pose_mtime = st.st_mtime
         except (OSError, ValueError, TypeError):
             pass

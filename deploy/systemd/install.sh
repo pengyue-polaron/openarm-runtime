@@ -20,7 +20,11 @@ render_unit() {
 }
 
 sudo install -m 0755 "$REPO_DIR/scripts/system/openarm-can-rename" /usr/local/sbin/openarm-can-rename
+sudo install -m 0755 "$REPO_DIR/scripts/system/openarm-usb-tune" /usr/local/sbin/openarm-usb-tune
+sudo install -m 0644 "$REPO_DIR/deploy/usb/99-openarm-realsense.rules" /etc/udev/rules.d/99-openarm-realsense.rules
+sudo install -m 0644 "$REPO_DIR/deploy/usb/openarm-realsense-usb.conf" /etc/modprobe.d/openarm-realsense-usb.conf
 render_unit "$REPO_DIR/deploy/systemd/openarm-can-rename.service"
+render_unit "$REPO_DIR/deploy/systemd/openarm-usb-tune.service"
 render_unit "$REPO_DIR/deploy/systemd/openarm-panel.service"
 
 if systemctl list-unit-files nvpmodel.service >/dev/null 2>&1; then
@@ -30,5 +34,7 @@ else
   echo "[SKIP] openarm-cpu-performance.service (non-Jetson host)"
 fi
 
+sudo udevadm control --reload-rules
+sudo udevadm trigger --subsystem-match=usb --subsystem-match=video4linux || true
 sudo systemctl daemon-reload
-sudo systemctl enable --now openarm-can-rename.service openarm-panel.service
+sudo systemctl enable --now openarm-usb-tune.service openarm-can-rename.service openarm-panel.service
