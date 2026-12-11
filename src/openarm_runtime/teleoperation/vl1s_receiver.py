@@ -8,6 +8,7 @@ import socket
 import stat
 import struct
 import time
+from collections import deque
 from dataclasses import dataclass
 
 from ..configuration import MOTOR_NAMES, SIDES, SystemConfig
@@ -208,6 +209,7 @@ class TeleopStateReceiver:
         self._max_side_skew_s = config.teleoperation.max_side_skew_s
         self._sides = sides
         self._assembler = self._new_assembler()
+        self._history: deque[tuple[NamedJointVector, NamedJointVector]] = deque(maxlen=200)
         self._socket: socket.socket | None = None
         self._socket_inode: int | None = None
 
@@ -246,6 +248,7 @@ class TeleopStateReceiver:
                 return None
             result = self._assembler.accept(packet)
             if result is not None:
+                self._history.append(result)
                 return result
             if _monotonic_seconds() >= deadline:
                 return None
@@ -273,27 +276,43 @@ class TeleopStateReceiver:
         ):
             raise ValueError("target_monotonic_ns must be a non-negative integer")
         _require_timeout(timeout_s)
-        closest: tuple[NamedJointVector, NamedJointVector] | None = None
-        closest_key: tuple[int, int] | None = None
         while True:
             packet = self.receive_packet(timeout_s=0)
             if packet is None:
                 break
             candidate = self._assembler.accept(packet)
             if candidate is not None:
-                timestamp_ns = candidate[0].metadata.monotonic_ns
-                key = (abs(timestamp_ns - target_monotonic_ns), -timestamp_ns)
-                if closest_key is None or key < closest_key:
-                    closest = candidate
-                    closest_key = key
-        if closest is not None:
-            return closest
-        return self.receive(timeout_s=timeout_s)
+                self._history.append(candidate)
+        if not self._history:
+            first = self.receive(timeout_s=timeout_s)
+            if first is None:
+                return None
+        # If the newest buffered state is still older than target_monotonic_ns, wait briefly for
+        # fresher robot state so we straddle the camera exposure timestamp accurately.
+        if self._history[-1][0].metadata.monotonic_ns < target_monotonic_ns:
+            wait_deadline = _monotonic_seconds() + min(timeout_s, 0.03)
+            while (
+                self._history[-1][0].metadata.monotonic_ns < target_monotonic_ns
+                and _monotonic_seconds() < wait_deadline
+            ):
+                rem = max(0.0, wait_deadline - _monotonic_seconds())
+                if self.receive(timeout_s=min(rem, 0.01)) is None:
+                    break
+        closest: tuple[NamedJointVector, NamedJointVector] | None = None
+        closest_key: tuple[int, int] | None = None
+        for candidate in self._history:
+            timestamp_ns = candidate[0].metadata.monotonic_ns
+            key = (abs(timestamp_ns - target_monotonic_ns), -timestamp_ns)
+            if closest_key is None or key < closest_key:
+                closest = candidate
+                closest_key = key
+        return closest
 
     def reset_pairing(self) -> None:
         """Discard queued packets after a deliberate control-loop restart."""
         if self._socket is None:
             raise RuntimeError("VL1S state receiver is not open")
+        self._history.clear()
         while True:
             readable, _, _ = select.select((self._socket,), (), (), 0)
             if not readable:
