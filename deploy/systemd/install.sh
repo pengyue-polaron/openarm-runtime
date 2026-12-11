@@ -7,6 +7,7 @@ REPO_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd)"
 TARGET_USER="${TARGET_USER:-${SUDO_USER:-$USER}}"
 TARGET_GROUP="$(id -gn "$TARGET_USER")"
 TARGET_HOME="$(getent passwd "$TARGET_USER" | cut -d: -f6)"
+INFER_HOST="${OPENARM_INFER_SSH_HOST:-$(if [[ -e /dev/nvidia0 || -e /dev/nvhost-gpu ]]; then echo local; else echo work-pc; fi)}"
 
 render_unit() {
   local src="$1"
@@ -16,8 +17,9 @@ render_unit() {
     -e "s|@GROUP@|${TARGET_GROUP}|g" \
     -e "s|@HOME@|${TARGET_HOME}|g" \
     -e "s|@REPO_DIR@|${REPO_DIR}|g" \
+    -e "s|@INFER_HOST@|${INFER_HOST}|g" \
     "$src" | sudo tee "$dst" >/dev/null
-  echo "[OK] installed $dst (user=${TARGET_USER}, repo=${REPO_DIR})"
+  echo "[OK] installed $dst (user=${TARGET_USER}, repo=${REPO_DIR}, infer=${INFER_HOST})"
 }
 
 sudo install -m 0755 "$REPO_DIR/scripts/system/openarm-can-rename" /usr/local/sbin/openarm-can-rename

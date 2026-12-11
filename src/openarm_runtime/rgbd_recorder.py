@@ -28,7 +28,6 @@ from .v4l2_native import (
     NativeV4L2Stream,
     V4L2Frame,
     discover_realsense_streams,
-    find_min_span_match,
 )
 
 _DEFAULT_WRITER_QUEUE_DEPTH = 32
@@ -453,16 +452,16 @@ def run_multicam_rgbd_session(
             stream.start()
             time.sleep(0.03)
 
-        # Wait for every stream to fill at least 2 frames into its ring buffer so Frame 0
-        # locks onto the true global minimum-skew phase instead of a startup stagger offset.
-        warmup_deadline = time.monotonic() + 5.0
+        # Wait for every stream to finish cold-start and have at least 4 fresh frames
+        # in its ring buffer before the recording clock starts.
+        warmup_deadline = time.monotonic() + 8.0
         for stream in streams.values():
-            while len(stream.history()) < 2:
+            while len(stream.history()) < 4:
                 remaining = warmup_deadline - time.monotonic()
                 if remaining <= 0:
                     stream.capture(timeout_s=1.0)
                     break
-                time.sleep(0.005)
+                time.sleep(0.01)
 
         if output_dir is not None:
             output_dir = output_dir.expanduser().resolve()
@@ -487,47 +486,46 @@ def run_multicam_rgbd_session(
 
         max_skew_ns = int(max_skew_ms * 1_000_000)
         period_ns = round(1_000_000_000 / fps)
-        after_seq = dict.fromkeys(streams, 0)
         skews_ms: list[float] = []
         synced_frames = 0
         batch_drops = 0
 
+        # Delayed Master-Clock Nearest-Neighbor Synchronization:
+        # Advance a steady target clock `t_target` at `fps` Hz trailing wall time by ~1.2 frame
+        # periods so every stream's ring buffer already straddles `t_target`. Each stream picks
+        # its closest kernel-timestamped frame to `t_target`, mathematically bounding skew across
+        # N asynchronous streams to <= 1 frame period (<= 33.3 ms at 30 fps) with zero phase slip.
+        lag_ns = round(period_ns * 1.2)
         t_start = time.monotonic()
         t_end = t_start + duration_s
         next_tick = time.monotonic_ns()
-        phase_wait_started: float | None = None
 
         while time.monotonic() < t_end:
-            candidates: dict[str, list[V4L2Frame]] = {}
-            ready = True
+            now_ns = time.monotonic_ns()
+            if now_ns < next_tick:
+                time.sleep(min(0.005, (next_tick - now_ns) / 1_000_000_000))
+                continue
+
+            anchor_ns = next_tick - lag_ns
+            matched: dict[str, V4L2Frame] = {}
+            ok = True
             for role, stream in streams.items():
-                frames = [f for f in stream.history() if f.source_sequence > after_seq[role]]
-                if not frames:
-                    ready = False
+                cand = stream.closest(anchor_ns)
+                if cand is None:
+                    ok = False
                     break
-                candidates[role] = frames
+                matched[role] = cand
 
-            if not ready:
-                time.sleep(0.002)
+            next_tick += period_ns
+            if time.monotonic_ns() - next_tick > period_ns:
+                next_tick = time.monotonic_ns()
+
+            if not ok:
                 continue
 
-            match = find_min_span_match(candidates)
-            if match is None:
-                time.sleep(0.002)
-                continue
-
-            skew_ns, matched = match
-            if skew_ns > period_ns:
-                now_m = time.monotonic()
-                if phase_wait_started is None:
-                    phase_wait_started = now_m
-                if now_m - phase_wait_started < (1.2 / fps):
-                    time.sleep(0.002)
-                    continue
-            phase_wait_started = None
-
+            ts_values = [frame.monotonic_ns for frame in matched.values()]
+            skew_ns = max(ts_values) - min(ts_values)
             if skew_ns > max_skew_ns:
-                time.sleep(0.002)
                 continue
 
             # Atomic backpressure: check all writers before committing the batch so
@@ -537,20 +535,16 @@ def run_multicam_rgbd_session(
                     writer.check_health()
                 if any(writer.is_full() for writer in writers.values()):
                     batch_drops += 1
-                    for role, frame in matched.items():
-                        after_seq[role] = frame.source_sequence
+                    for role in matched:
                         if writers[role].is_full():
                             writers[role].dropped += 1
                     continue
 
-            ts_values = [frame.monotonic_ns for frame in matched.values()]
-            anchor_ns = (min(ts_values) + max(ts_values)) // 2
             skew_ms = skew_ns / 1_000_000.0
             skews_ms.append(skew_ms)
             synced_frames += 1
 
             for role, frame in matched.items():
-                after_seq[role] = frame.source_sequence
                 writer = writers.get(role)
                 if writer is not None:
                     writer.push(frame.image)
@@ -571,14 +565,6 @@ def run_multicam_rgbd_session(
                     },
                 }
                 ts_file.write(json.dumps(record, separators=(",", ":")) + "\n")
-
-            now_ns = time.monotonic_ns()
-            next_tick += period_ns
-            if now_ns > next_tick:
-                next_tick = now_ns
-            rem_ns = next_tick - now_ns
-            if rem_ns > 0:
-                time.sleep(rem_ns / 1_000_000_000)
 
         elapsed_s = max(1e-6, time.monotonic() - t_start)
         sorted_skews = sorted(skews_ms)

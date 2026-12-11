@@ -6,6 +6,9 @@ state_file="$state_dir/cpu-governors.before-performance"
 
 start() {
     install -d -m 0755 "$state_dir"
+    if command -v nvpmodel >/dev/null 2>&1; then
+        yes N | nvpmodel -m 0 >/dev/null 2>&1 || true
+    fi
     : > "$state_file"
     for policy in /sys/devices/system/cpu/cpufreq/policy*; do
         governor_file="$policy/scaling_governor"
@@ -15,6 +18,9 @@ start() {
         printf '%s\n' performance > "$governor_file"
         [ "$(cat "$governor_file")" = performance ]
     done
+    if command -v jetson_clocks >/dev/null 2>&1; then
+        jetson_clocks >/dev/null 2>&1 || true
+    fi
 }
 
 stop() {

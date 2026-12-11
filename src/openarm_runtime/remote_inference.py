@@ -22,6 +22,7 @@ import subprocess
 import sys
 import time
 from collections.abc import Sequence
+from contextlib import suppress
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
@@ -35,6 +36,7 @@ from embodied_ops.inference import (
 DEFAULT_SSH_HOST = os.environ.get("OPENARM_INFER_SSH_HOST", "work-pc")
 DEFAULT_MEMORY_MAX = "30G"
 _REPO_ROOT = Path(__file__).resolve().parents[2]
+_LOCAL_STATE_DIR = Path("/run/openarm")
 
 
 @dataclass(frozen=True)
@@ -56,6 +58,10 @@ class InferenceProfile:
     @property
     def unit_service(self) -> str:
         return self.unit if self.unit.endswith(".service") else f"{self.unit}.service"
+
+    @property
+    def is_local(self) -> bool:
+        return self.ssh_host in {"local", "localhost", "127.0.0.1"}
 
 
 DEFAULT_PROFILES_PATH = _REPO_ROOT / "configs" / "inference" / "profiles.toml"
@@ -150,7 +156,34 @@ def _tcp_port_open(port: int, host: str = "127.0.0.1", timeout_s: float = 0.4) -
         return False
 
 
+def _local_pid_path(profile: InferenceProfile) -> Path:
+    base = _LOCAL_STATE_DIR if os.access(_LOCAL_STATE_DIR, os.W_OK | os.X_OK) else Path("/tmp")
+    return base / f"infer-{profile.name}.pid"
+
+
+def _local_log_path(profile: InferenceProfile) -> Path:
+    base = _LOCAL_STATE_DIR if os.access(_LOCAL_STATE_DIR, os.W_OK | os.X_OK) else Path("/tmp")
+    return base / f"infer-{profile.name}.log"
+
+
+def _read_local_pid(profile: InferenceProfile) -> int | None:
+    path = _local_pid_path(profile)
+    try:
+        pid = int(path.read_text(encoding="utf-8").strip())
+    except (OSError, ValueError):
+        return None
+    try:
+        os.kill(pid, 0)
+        return pid
+    except OSError:
+        return None
+
+
 def _remote_unit_state(profile: InferenceProfile) -> str:
+    if profile.is_local:
+        if _read_local_pid(profile) is not None or _tcp_port_open(profile.port):
+            return "active"
+        return "inactive"
     res = subprocess.run(
         [
             *_ssh_cmd(profile.ssh_host),
@@ -172,16 +205,21 @@ def _tmux_session_alive(session: str) -> bool:
 
 
 def _query_remote_gpu(host: str = DEFAULT_SSH_HOST) -> str:
-    res = subprocess.run(
+    cmd = (
         [
+            "nvidia-smi",
+            "--query-gpu=name,memory.used,memory.total,utilization.gpu",
+            "--format=csv,noheader",
+        ]
+        if host in {"local", "localhost", "127.0.0.1"}
+        else [
             *_ssh_cmd(host),
             "nvidia-smi --query-gpu=name,memory.used,memory.total,utilization.gpu --format=csv,noheader",
-        ],
-        capture_output=True,
-        text=True,
+        ]
     )
+    res = subprocess.run(cmd, capture_output=True, text=True)
     if res.returncode != 0:
-        return f"unreachable ({res.stderr.strip() or 'ssh error'})"
+        return f"unreachable ({res.stderr.strip() or 'gpu query error'})"
     return res.stdout.strip()
 
 
@@ -238,7 +276,63 @@ def _verify_ws_handshake(port: int, *, timeout_s: float = 15.0) -> dict[str, Any
             time.sleep(0.5)
 
 
+def _launch_local_unit(profile: InferenceProfile, repo_root: Path) -> None:
+    work_dir = Path(profile.remote_dir).expanduser().resolve()
+    if not work_dir.is_dir():
+        raise RuntimeError(f"Local inference directory does not exist: {work_dir}")
+    if profile.sync_files:
+        import shutil
+
+        for sub in ("bin", "tmp", "cache"):
+            (work_dir / sub).mkdir(parents=True, exist_ok=True)
+        for rel_src, rel_dst in profile.sync_files:
+            src = repo_root / rel_src
+            dst = work_dir / rel_dst
+            dst.parent.mkdir(parents=True, exist_ok=True)
+            shutil.copy2(src, dst)
+    log_path = _local_log_path(profile)
+    pid_path = _local_pid_path(profile)
+    log_file = log_path.open("ab", buffering=0)
+    try:
+        proc = subprocess.Popen(
+            ["/bin/bash", "-lc", profile.serve_cmd],
+            cwd=str(work_dir),
+            stdin=subprocess.DEVNULL,
+            stdout=log_file,
+            stderr=subprocess.STDOUT,
+            start_new_session=True,
+        )
+    finally:
+        log_file.close()
+    pid_path.write_text(f"{proc.pid}\n", encoding="utf-8")
+    print(
+        f"[START] Local GPU service {profile.name} launched (pid={proc.pid}, log={log_path})",
+        flush=True,
+    )
+
+
+def _stop_local_unit(profile: InferenceProfile) -> None:
+    pid = _read_local_pid(profile)
+    if pid is not None:
+        try:
+            os.killpg(pid, signal.SIGTERM)
+        except OSError:
+            with suppress(OSError):
+                os.kill(pid, signal.SIGTERM)
+        deadline = time.monotonic() + 8.0
+        while time.monotonic() < deadline and _read_local_pid(profile) is not None:
+            time.sleep(0.2)
+        if _read_local_pid(profile) is not None:
+            with suppress(OSError):
+                os.killpg(pid, signal.SIGKILL)
+    with suppress(FileNotFoundError):
+        _local_pid_path(profile).unlink()
+
+
 def _launch_remote_unit(profile: InferenceProfile, repo_root: Path) -> None:
+    if profile.is_local:
+        _launch_local_unit(profile, repo_root)
+        return
     ssh = _ssh_cmd(profile.ssh_host)
     remote_dir = _resolve_remote_dir(ssh, profile.remote_dir)
     if profile.sync_files:
@@ -287,6 +381,9 @@ def _launch_remote_unit(profile: InferenceProfile, repo_root: Path) -> None:
 
 
 def _stop_remote_unit(profile: InferenceProfile) -> None:
+    if profile.is_local:
+        _stop_local_unit(profile)
+        return
     ssh = _ssh_cmd(profile.ssh_host)
     res = subprocess.run(
         [*ssh, f"systemctl --user stop {shlex.quote(profile.unit_service)}"],
@@ -363,40 +460,60 @@ def _wait_and_verify_profile(
     warmup: bool = True,
     wait_ready_s: float = 120.0,
 ) -> dict[str, Any]:
-    ssh = _ssh_cmd(profile.ssh_host)
     deadline = time.monotonic() + float(wait_ready_s)
-    remote_check_at = 0.0
-    while True:
-        now = time.monotonic()
-        if now >= remote_check_at:
-            remote_check_at = now + 2.0
-            u_state = _remote_unit_state(profile)
-            if u_state in ("failed", "inactive"):
-                logs = subprocess.run(
-                    [
-                        *ssh,
-                        f"journalctl --user -u {shlex.quote(profile.unit_service)} -n 20 --no-pager",
-                    ],
-                    capture_output=True,
-                    text=True,
-                ).stdout
-                raise RuntimeError(
-                    f"Remote 4090 service {profile.unit_service} exited ({u_state}):\n{logs}"
-                )
-            port_ready = (
-                subprocess.run(
-                    [*ssh, f"ss -tln | grep -q ':{profile.port} '"],
-                    capture_output=True,
-                ).returncode
-                == 0
-            )
-            if port_ready and _tcp_port_open(profile.port):
+    if profile.is_local:
+        while True:
+            if _tcp_port_open(profile.port):
                 break
-        if now >= deadline:
-            raise TimeoutError(
-                f"Timed out waiting {wait_ready_s:.0f}s for {profile.unit_service} on port {profile.port}"
-            )
-        time.sleep(0.5)
+            if _read_local_pid(profile) is None:
+                log_path = _local_log_path(profile)
+                tail = (
+                    "\n".join(log_path.read_text(errors="replace").splitlines()[-25:])
+                    if log_path.is_file()
+                    else "no log"
+                )
+                raise RuntimeError(
+                    f"Local inference service {profile.name} exited before port {profile.port} opened:\n{tail}"
+                )
+            if time.monotonic() >= deadline:
+                raise TimeoutError(
+                    f"Timed out waiting {wait_ready_s:.0f}s for local {profile.name} on port {profile.port}"
+                )
+            time.sleep(0.5)
+    else:
+        ssh = _ssh_cmd(profile.ssh_host)
+        remote_check_at = 0.0
+        while True:
+            now = time.monotonic()
+            if now >= remote_check_at:
+                remote_check_at = now + 2.0
+                u_state = _remote_unit_state(profile)
+                if u_state in ("failed", "inactive"):
+                    logs = subprocess.run(
+                        [
+                            *ssh,
+                            f"journalctl --user -u {shlex.quote(profile.unit_service)} -n 20 --no-pager",
+                        ],
+                        capture_output=True,
+                        text=True,
+                    ).stdout
+                    raise RuntimeError(
+                        f"Remote 4090 service {profile.unit_service} exited ({u_state}):\n{logs}"
+                    )
+                port_ready = (
+                    subprocess.run(
+                        [*ssh, f"ss -tln | grep -q ':{profile.port} '"],
+                        capture_output=True,
+                    ).returncode
+                    == 0
+                )
+                if port_ready and _tcp_port_open(profile.port):
+                    break
+            if now >= deadline:
+                raise TimeoutError(
+                    f"Timed out waiting {wait_ready_s:.0f}s for {profile.unit_service} on port {profile.port}"
+                )
+            time.sleep(0.5)
 
     metadata: dict[str, Any] = {}
     if warmup:
@@ -429,8 +546,9 @@ def start_profile(
             _launch_remote_unit(profile, repo_root)
             started_unit = True
         else:
-            print(f"[REUSE] Remote 4090 unit {profile.unit_service} already active", flush=True)
-        if not _tmux_session_alive(profile.tunnel_session):
+            label = "Local GPU" if profile.is_local else "Remote 4090"
+            print(f"[REUSE] {label} service {profile.name} already active", flush=True)
+        if not profile.is_local and not _tmux_session_alive(profile.tunnel_session):
             _launch_local_tunnel(profile)
             started_tunnel = True
         metadata = _wait_and_verify_profile(profile, warmup=warmup, wait_ready_s=wait_ready_s)
@@ -442,8 +560,9 @@ def start_profile(
         raise
 
     scheme = "http" if profile.protocol == "http" else "ws"
+    host_label = "local" if profile.is_local else profile.ssh_host
     print(
-        f"[READY] 4090 profile={profile.name} endpoint={scheme}://127.0.0.1:{profile.port}",
+        f"[READY] {host_label} profile={profile.name} endpoint={scheme}://127.0.0.1:{profile.port}",
         flush=True,
     )
     return {
@@ -457,26 +576,30 @@ def start_profile(
 
 
 def stop_profile(name: str) -> dict[str, Any]:
-    """Stop local SSH tunnel and remote 4090 systemd service to free VRAM immediately."""
+    """Stop inference service (and SSH tunnel when remote) to free GPU memory immediately."""
     profile = get_profile(name)
-    ssh = _ssh_cmd(profile.ssh_host)
-
     tunnel_killed = False
-    if _tmux_session_alive(profile.tunnel_session):
-        subprocess.run(["tmux", "kill-session", "-t", profile.tunnel_session], capture_output=True)
-        tunnel_killed = True
-
-    subprocess.run(
-        [*ssh, f"systemctl --user stop {shlex.quote(profile.unit_service)}"],
-        capture_output=True,
-    )
-    subprocess.run(
-        [*ssh, f"systemctl --user reset-failed {shlex.quote(profile.unit_service)}"],
-        capture_output=True,
-    )
+    if profile.is_local:
+        _stop_local_unit(profile)
+    else:
+        ssh = _ssh_cmd(profile.ssh_host)
+        if _tmux_session_alive(profile.tunnel_session):
+            subprocess.run(
+                ["tmux", "kill-session", "-t", profile.tunnel_session], capture_output=True
+            )
+            tunnel_killed = True
+        subprocess.run(
+            [*ssh, f"systemctl --user stop {shlex.quote(profile.unit_service)}"],
+            capture_output=True,
+        )
+        subprocess.run(
+            [*ssh, f"systemctl --user reset-failed {shlex.quote(profile.unit_service)}"],
+            capture_output=True,
+        )
     final_state = _remote_unit_state(profile)
+    host_label = "local" if profile.is_local else profile.ssh_host
     print(
-        f"[STOP] 4090 profile={profile.name} remote={final_state} tunnel_closed={tunnel_killed}",
+        f"[STOP] {host_label} profile={profile.name} state={final_state} tunnel_closed={tunnel_killed}",
         flush=True,
     )
     return {
@@ -555,20 +678,25 @@ class RemoteInferenceLease:
             }
 
         worker_res = ManagedResource.from_lifecycle(
-            f"remote-unit:{prof.unit_service}",
+            f"{'local' if prof.is_local else 'remote'}-unit:{prof.unit_service}",
             is_alive=lambda: _remote_unit_state(prof) == "active",
             start=lambda: _launch_remote_unit(prof, self.repo_root),
             stop=lambda: _stop_remote_unit(prof),
         )
-        tunnel_res = ManagedResource.from_lifecycle(
-            f"ssh-tunnel:{prof.tunnel_session}",
-            is_alive=lambda: _tmux_session_alive(prof.tunnel_session),
-            start=lambda: _launch_local_tunnel(prof),
-            stop=lambda: _stop_local_tunnel(prof),
-        )
+        resources: tuple[ManagedResource, ...]
+        if prof.is_local:
+            resources = (worker_res,)
+        else:
+            tunnel_res = ManagedResource.from_lifecycle(
+                f"ssh-tunnel:{prof.tunnel_session}",
+                is_alive=lambda: _tmux_session_alive(prof.tunnel_session),
+                start=lambda: _launch_local_tunnel(prof),
+                stop=lambda: _stop_local_tunnel(prof),
+            )
+            resources = (worker_res, tunnel_res)
         return ManagedInferenceLease(
             endpoint,
-            resources=(worker_res, tunnel_res),
+            resources=resources,
             verify=_verify_ready,
             on_cleanup_error=lambda errs: print(
                 f"[WARN] Failed to stop {self.profile_name}: {errs}", file=sys.stderr
@@ -647,12 +775,17 @@ def print_status(as_json: bool = False) -> int:
     if as_json:
         print(json.dumps(info, indent=2, ensure_ascii=False))
         return 0
-    print(f"4090 Host ({info['host']}): {info['gpu']}")
-    print(f"{'PROFILE':<10} {'PORT':<6} {'REMOTE_4090':<12} {'TUNNEL':<8} {'LOCAL_PORT':<10}")
+    print(f"GPU Host ({info['host']}): {info['gpu']}")
+    print(f"{'PROFILE':<10} {'PORT':<6} {'SERVICE':<12} {'TUNNEL':<8} {'LOCAL_PORT':<10}")
     for name, st in info["profiles"].items():
+        tunnel_col = (
+            "LOCAL"
+            if info["host"] in {"local", "localhost", "127.0.0.1"}
+            else ("UP" if st["tunnel_alive"] else "DOWN")
+        )
         print(
             f"{name:<10} {st['port']:<6} {st['remote_state']:<12} "
-            f"{'UP' if st['tunnel_alive'] else 'DOWN':<8} "
+            f"{tunnel_col:<8} "
             f"{'OPEN' if st['local_port_open'] else 'CLOSED':<10}"
         )
     return 0

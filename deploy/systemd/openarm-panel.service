@@ -10,6 +10,7 @@ Group=@GROUP@
 WorkingDirectory=@REPO_DIR@
 Environment=PYTHONUNBUFFERED=1
 Environment=MUJOCO_GL=egl
+Environment=OPENARM_INFER_SSH_HOST=@INFER_HOST@
 Environment=PATH=@HOME@/.local/bin:/usr/local/bin:/usr/bin:/bin
 LimitRTPRIO=90
 LimitMEMLOCK=infinity
