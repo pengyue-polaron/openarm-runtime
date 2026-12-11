@@ -33,8 +33,13 @@ def inspect_hardware(config: CollectionConfig) -> tuple[HardwareCheck, ...]:
                 )
             )
             continue
-        counters_ok = health.txerr == 0 and health.rxerr == 0
-        level = "PASS" if counters_ok else "FAIL"
+        bus_active = health.state == "ERROR-ACTIVE"
+        if bus_active and health.txerr < 16 and health.rxerr < 16:
+            level = "PASS"
+        elif bus_active and health.txerr < 96 and health.rxerr < 96:
+            level = "WARN"
+        else:
+            level = "FAIL"
         checks.append(
             HardwareCheck(
                 f"{endpoint.side}_{endpoint.role}_can",
