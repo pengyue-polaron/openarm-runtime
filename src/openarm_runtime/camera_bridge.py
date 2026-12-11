@@ -639,11 +639,15 @@ def _resolve_v4l2_device(
     if not by_path.is_dir():
         raise RuntimeError("V4L2 by-path directory is unavailable")
     suffix = f"-video-index{stream.video_index}"
-    matches = []
+    matches: list[Path] = []
+    seen_resolved: set[Path] = set()
     for link in by_path.iterdir():
         if not link.name.endswith(suffix):
             continue
         resolved = link.resolve(strict=True)
+        if resolved in seen_resolved:
+            continue
+        seen_resolved.add(resolved)
         if resolved.parent != dev_root or not resolved.name.startswith("video"):
             raise RuntimeError(
                 f"{stream.role} V4L2 identity resolves outside /dev/video*: {resolved}"
