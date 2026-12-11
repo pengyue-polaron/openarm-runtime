@@ -17,11 +17,9 @@ from collections.abc import Callable
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, Protocol
-from urllib.error import URLError
-from urllib.request import urlopen
 
 import numpy as np
-from embodied_ops.runtime import ArmSample, ArmSpec, RobotSnapshot
+from embodied_ops.runtime import ArmSample, ArmSpec, CameraFrame, HttpCameraReader, RobotSnapshot
 
 from .openarm_model import OpenArmKinematics, Side
 from .planner import PlannedTrajectory
@@ -213,6 +211,13 @@ class DryRunBackend:
             detail="dry-run complete",
         )
 
+    def camera_roles(self) -> tuple[str, ...]:
+        return ()
+
+    def latest_jpeg(self, role: str) -> CameraFrame | None:
+        _ = role
+        return None
+
     def capture_camera_jpeg(self, role: str) -> bytes | None:
         _ = role
         return None
@@ -369,6 +374,19 @@ class MuJoCoSimBackend:
             detail=f"sim executed ({len(self.twin.active_contacts())} active contacts)",
         )
 
+    def camera_roles(self) -> tuple[str, ...]:
+        return ("overview", "topdown", "agent", "wrist_left", "wrist_right")
+
+    def latest_jpeg(self, role: str) -> CameraFrame | None:
+        if role not in self.camera_roles():
+            return None
+        jpg = self.capture_camera_jpeg(role)
+        if jpg is None:
+            return None
+        seq = getattr(self, "_cam_seq", 0) + 1
+        self._cam_seq = seq
+        return CameraFrame(role=role, jpeg_bytes=jpg, seq=seq, monotonic_s=time.monotonic())
+
     def capture_camera_jpeg(self, role: str) -> bytes | None:
         cam_name = (
             role
@@ -420,6 +438,13 @@ class RealOap1Backend:
         self.policy_socket = Path(policy_socket)
         self.vl1s_socket = Path(vl1s_socket)
         self.camera_preview_url = camera_preview_url.rstrip("/")
+        self._http_camera_reader = HttpCameraReader(
+            self.camera_preview_url,
+            roles=("agent", "wrist_left", "wrist_right", "left_wrist", "right_wrist"),
+            role_aliases={"left_wrist": "wrist_left", "right_wrist": "wrist_right"},
+            timeout_s=1.5,
+        )
+        self._mirror_cam_seq = 0
         self._ft_reader = ft_reader
         self._mirror_twin = mirror_twin
         self._fresh_timeout_s = float(fresh_timeout_s)
@@ -468,7 +493,7 @@ class RealOap1Backend:
             self._rx_sock = None
             return
         self._rx_thread = threading.Thread(
-            target=self._rx_loop, name="vlai-real-vl1s-rx", daemon=True
+            target=self._rx_loop, name="openarm-real-vl1s-rx", daemon=True
         )
         self._rx_thread.start()
 
@@ -814,20 +839,32 @@ class RealOap1Backend:
             with self._lock:
                 self._streaming_traj = False
 
-    def capture_camera_jpeg(self, role: str) -> bytes | None:
+    def camera_roles(self) -> tuple[str, ...]:
+        base = self._http_camera_reader.camera_roles()
+        if self._mirror_twin is not None:
+            return (*base, "overview", "topdown")
+        return base
+
+    def latest_jpeg(self, role: str) -> CameraFrame | None:
         if role in ("overview", "topdown") and self._mirror_twin is not None:
             try:
-                return _rgb_to_jpeg(self._mirror_twin.render_camera(role, width=640, height=480))
+                jpg = _rgb_to_jpeg(self._mirror_twin.render_camera(role, width=640, height=480))
             except Exception:
                 return None
-        url = f"{self.camera_preview_url}/snapshot/{role}.jpg"
-        try:
-            with urlopen(url, timeout=1.5) as resp:
-                if resp.status == 200:
-                    return resp.read()
-        except (URLError, OSError):
-            pass
-        return None
+            if not jpg:
+                return None
+            self._mirror_cam_seq += 1
+            return CameraFrame(
+                role=role,
+                jpeg_bytes=jpg,
+                seq=self._mirror_cam_seq,
+                monotonic_s=time.monotonic(),
+            )
+        return self._http_camera_reader.latest_jpeg(role)
+
+    def capture_camera_jpeg(self, role: str) -> bytes | None:
+        frame = self.latest_jpeg(role)
+        return None if frame is None else frame.jpeg_bytes
 
     def close(self) -> None:
         self._stop_bg.set()

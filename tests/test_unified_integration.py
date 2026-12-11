@@ -76,7 +76,9 @@ def test_openarm_skill_server_http_legacy_canonical_and_mcp_parity() -> None:
         # 4. MCP stdio forwarding over HTTP uses exact same catalog and updates same state
         mcp = OpenArmMcpServer(skill_url=url, max_workers=1)
         try:
-            tools_resp = mcp.handle_request({"jsonrpc": "2.0", "id": 2, "method": "tools/list", "params": {}})
+            tools_resp = mcp.handle_request(
+                {"jsonrpc": "2.0", "id": 2, "method": "tools/list", "params": {}}
+            )
             assert tools_resp is not None
             assert len(tools_resp["result"]["tools"]) == len(catalog["skills"])
             set_resp = mcp.handle_request(
@@ -153,7 +155,11 @@ def test_remote_inference_lease_preserves_borrowed_worker(monkeypatch: pytest.Mo
     tunnel_alive = [False]
     events: list[str] = []
 
-    monkeypatch.setattr(remote_inference, "_remote_unit_state", lambda _p: "active" if worker_alive[0] else "inactive")
+    monkeypatch.setattr(
+        remote_inference,
+        "_remote_unit_state",
+        lambda _p: "active" if worker_alive[0] else "inactive",
+    )
     monkeypatch.setattr(remote_inference, "_tmux_session_alive", lambda _s: tunnel_alive[0])
     monkeypatch.setattr(
         remote_inference,
@@ -175,7 +181,9 @@ def test_remote_inference_lease_preserves_borrowed_worker(monkeypatch: pytest.Mo
         "_stop_local_tunnel",
         lambda _p: (tunnel_alive.__setitem__(0, False), events.append("stop:tunnel")),
     )
-    monkeypatch.setattr(remote_inference, "_wait_and_verify_profile", lambda _p, **_kw: {"model": "ok"})
+    monkeypatch.setattr(
+        remote_inference, "_wait_and_verify_profile", lambda _p, **_kw: {"model": "ok"}
+    )
 
     lease = remote_inference.RemoteInferenceLease("graspgen", warmup=True)
     with lease as info:
@@ -187,3 +195,82 @@ def test_remote_inference_lease_preserves_borrowed_worker(monkeypatch: pytest.Mo
     assert worker_alive[0] is True
     assert tunnel_alive[0] is False
     assert events == ["start:tunnel", "stop:tunnel"]
+
+
+def test_camera_preview_server_and_skill_camera_route() -> None:
+    import urllib.request
+    from dataclasses import replace as dc_replace
+    from types import SimpleNamespace
+
+    from embodied_ops.runtime import CameraFrame, CameraReader, HttpCameraReader
+
+    from openarm_runtime.camera_preview import CameraPreviewServer
+    from openarm_runtime.configuration import load_system_config
+
+    real_cfg = load_system_config(Path("configs/system/openarm.toml"))
+    real_cfg = dc_replace(
+        real_cfg,
+        camera_preview=dc_replace(real_cfg.camera_preview, bind="127.0.0.1", port=0, fps=20.0),
+    )
+
+    enabled_roles = [s.role for s in real_cfg.cameras.streams if s.enabled]
+    assert enabled_roles
+    now_ns = time.monotonic_ns()
+    fake_samples = {
+        role: SimpleNamespace(
+            image=role.encode("ascii"),
+            metadata=SimpleNamespace(source_sequence=5, monotonic_ns=now_ns),
+        )
+        for role in enabled_roles
+    }
+
+    class _FakeSource:
+        def latest(self):
+            return fake_samples
+
+    preview = CameraPreviewServer(
+        real_cfg,
+        _FakeSource(),
+        encoder=lambda payload, _q: b"\xff\xd8" + payload + b"\xff\xd9",
+    )
+    assert isinstance(preview, CameraReader)
+    preview.start()
+    try:
+        role0 = enabled_roles[0]
+        deadline = time.monotonic() + 2.0
+        while preview.latest_jpeg(role0) is None and time.monotonic() < deadline:
+            time.sleep(0.01)
+        frame = preview.latest_jpeg(role0)
+        assert isinstance(frame, CameraFrame)
+        assert frame.seq == 5
+
+        http_reader = HttpCameraReader(
+            f"http://127.0.0.1:{preview.bound_port}",
+            roles=tuple(enabled_roles),
+        )
+        fetched = http_reader.latest_jpeg(role0)
+        assert fetched is not None
+        assert fetched.jpeg_bytes == b"\xff\xd8" + role0.encode("ascii") + b"\xff\xd9"
+        assert fetched.seq == 5
+
+        # Inject HttpCameraReader into OpenArmSkillService and verify /api/camera/<role>.jpg
+        from openarm_runtime.control.skill_server import OpenArmSkillService
+
+        backend = DryRunBackend()
+        service = OpenArmSkillService(backend, camera_reader=http_reader)
+        srv = create_skill_http_server(service, host="127.0.0.1", port=0)
+        url = srv.start()
+        try:
+            with urllib.request.urlopen(f"{url}/api/camera/{role0}.jpg", timeout=2.0) as resp:
+                assert resp.status == 200
+                assert resp.read() == fetched.jpeg_bytes
+                assert resp.headers.get("X-Frame-Seq") == "5"
+            with urllib.request.urlopen(f"{url}/api/scene?camera={role0}", timeout=2.0) as resp:
+                scene = json.loads(resp.read().decode("utf-8"))
+            assert scene["image_available"] is True
+            assert scene["image_seq"] == 5
+        finally:
+            srv.close(timeout_s=2.0)
+            service.close()
+    finally:
+        preview.close()

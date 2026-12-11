@@ -13,16 +13,16 @@ import base64
 import math
 import signal
 import threading
+import time
 from dataclasses import replace
 from pathlib import Path
 from typing import Any
 
 import numpy as np
+from embodied_ops.runtime import CameraFrame, CameraReader
 from embodied_ops.skills import (
     CancellationToken,
     RouteBinding,
-    SkillBusyError,
-    SkillClosedError,
     SkillContext,
     SkillExecutionGate,
     SkillHttpServer,
@@ -42,6 +42,27 @@ DEFAULT_SKILL_PORT = 8780
 _MAX_BODY_BYTES = 2 * 1024 * 1024
 
 
+class _LegacyBackendCameraAdapter:
+    """Adapts a legacy backend implementing only ``capture_camera_jpeg()`` to ``CameraReader``."""
+
+    def __init__(self, backend: RobotBackend) -> None:
+        self._backend = backend
+        self._lock = threading.Lock()
+        self._seq: dict[str, int] = {}
+
+    def camera_roles(self) -> tuple[str, ...]:
+        return ("agent", "wrist_left", "wrist_right", "overview", "topdown")
+
+    def latest_jpeg(self, role: str) -> CameraFrame | None:
+        jpg = self._backend.capture_camera_jpeg(role)
+        if not jpg:
+            return None
+        with self._lock:
+            seq = self._seq.get(role, 0) + 1
+            self._seq[role] = seq
+        return CameraFrame(role=role, jpeg_bytes=jpg, seq=seq, monotonic_s=time.monotonic())
+
+
 class OpenArmSkillService:
     """Thread-safe guarded manipulation skill executor shared by HTTP and MCP."""
 
@@ -51,12 +72,19 @@ class OpenArmSkillService:
         *,
         kinematics: OpenArmKinematics | None = None,
         calibration: HandEyeCalibration | None = None,
+        camera_reader: CameraReader | None = None,
     ) -> None:
         self.backend = backend
         self.kinematics = kinematics or OpenArmKinematics()
         self.checker = SceneCollisionChecker(kinematics=self.kinematics)
         self.planner = OpenArmMotionPlanner(kinematics=self.kinematics, checker=self.checker)
         self.calibration = calibration or HandEyeCalibration.load()
+        if camera_reader is not None:
+            self.camera_reader: CameraReader = camera_reader
+        elif isinstance(backend, CameraReader):
+            self.camera_reader = backend
+        else:
+            self.camera_reader = _LegacyBackendCameraAdapter(backend)
         self.gate = SkillExecutionGate()
         self._station_lock = threading.Lock()
         self._last_action: dict[str, Any] = {"action": "idle", "ok": True}
@@ -123,12 +151,14 @@ class OpenArmSkillService:
         include_image_b64: bool = False,
     ) -> dict[str, Any]:
         st = self.get_state()
-        jpg = self.backend.capture_camera_jpeg(camera)
+        frame = self.camera_reader.latest_jpeg(camera)
+        jpg = None if frame is None else frame.jpeg_bytes
         payload: dict[str, Any] = {
             "ok": True,
             "camera": camera,
             "image_available": jpg is not None,
             "image_bytes": 0 if jpg is None else len(jpg),
+            "image_seq": None if frame is None else frame.seq,
             "station": self.checker.station.to_dict(),
             "obstacles": self.checker.list_obstacles(),
             "calibration": self.calibration.to_dict(),
@@ -259,9 +289,7 @@ class OpenArmSkillService:
                 }
                 self._last_action = {"action": action_name, "ok": False, "reason": "ABORTED"}
                 return out
-            res = self.backend.execute_trajectory(
-                traj, token.event, stop_on_contact_n=force_lim
-            )
+            res = self.backend.execute_trajectory(traj, token.event, stop_on_contact_n=force_lim)
             phase_results.append({"phase": name, **res.to_dict()})
             if not res.ok:
                 out = {
@@ -292,23 +320,11 @@ class OpenArmSkillService:
         token: CancellationToken | None = None,
     ) -> dict[str, Any]:
         """Admit through ``SkillExecutionGate`` (or reuse caller's admitted token)."""
-        if token is not None:
-            if token.is_cancelled:
-                return {
-                    "ok": False,
-                    "action": action_name,
-                    "reason": "CANCELLED",
-                    "detail": token.reason or "cancelled before execution",
-                }
-            return plan_and_exec(action_name, token)
-        try:
-            lease = self.gate.admit(action_name)
-        except SkillBusyError as exc:
-            return {"ok": False, "reason": "BUSY", "detail": str(exc)}
-        except SkillClosedError as exc:
-            return {"ok": False, "reason": "CLOSED", "detail": str(exc)}
-        with lease:
-            return plan_and_exec(action_name, lease.token)
+        return self.gate.run_exclusive(
+            action_name,
+            lambda tok: plan_and_exec(action_name, tok),
+            token=token,
+        )
 
     def plan_move_eef(self, params: dict[str, Any]) -> tuple[PlannedTrajectory, dict[str, Any]]:
         side = self._parse_side(str(params["side"]))
@@ -662,7 +678,10 @@ class OpenArmSkillService:
         collision_filter = bool(params.get("collision_filter", default_col_filter))
 
         intr_dict = None
-        if "agent" in self.calibration.cameras and self.calibration.cameras["agent"].intrinsics is not None:
+        if (
+            "agent" in self.calibration.cameras
+            and self.calibration.cameras["agent"].intrinsics is not None
+        ):
             ci = self.calibration.cameras["agent"].intrinsics
             intr_dict = {"fx": ci.fx, "fy": ci.fy, "cx": ci.cx, "cy": ci.cy}
 
@@ -707,7 +726,9 @@ class OpenArmSkillService:
 
         def _plan_best(
             st_cur: Any,
-        ) -> tuple[Side | None, MultiStagePlan | None, dict[str, Any] | None, dict[str, Any] | None, int]:
+        ) -> tuple[
+            Side | None, MultiStagePlan | None, dict[str, Any] | None, dict[str, Any] | None, int
+        ]:
             target_center = (
                 self._estimate_bbox_center_base(
                     frame, depth_bbox, q_left=st_cur.q_left, q_right=st_cur.q_right
@@ -732,7 +753,9 @@ class OpenArmSkillService:
                 plan_params["candidates"] = cands[:48]
                 gplan, summary = self.plan_grasp(plan_params)
                 last_sum = summary
-                if gplan.success and (best_p is None or gplan.selected_score > best_p.selected_score):
+                if gplan.success and (
+                    best_p is None or gplan.selected_score > best_p.selected_score
+                ):
                     best_s, best_p, best_sum = s_try, gplan, summary
             return best_s, best_p, best_sum, last_sum, len(cands)
 
@@ -754,7 +777,9 @@ class OpenArmSkillService:
                 return {
                     "ok": False,
                     "executed": False,
-                    "reason": (last_summary or {}).get("plan", {}).get("reason", "NO_FEASIBLE_GRASP"),
+                    "reason": (last_summary or {})
+                    .get("plan", {})
+                    .get("reason", "NO_FEASIBLE_GRASP"),
                     "inference": infer_meta,
                     "candidate_count": cand_n,
                     "top_candidate_cam": raw_candidates[0],
@@ -780,7 +805,9 @@ class OpenArmSkillService:
                 return {
                     "ok": False,
                     "executed": False,
-                    "reason": (last_summary or {}).get("plan", {}).get("reason", "NO_FEASIBLE_GRASP"),
+                    "reason": (last_summary or {})
+                    .get("plan", {})
+                    .get("reason", "NO_FEASIBLE_GRASP"),
                     "inference": infer_meta,
                     "candidate_count": cand_n,
                     "top_candidate_cam": raw_candidates[0],
@@ -802,7 +829,9 @@ class OpenArmSkillService:
         return self._run_exclusive("perceive_grasp", _do, token=token)
 
     @staticmethod
-    def _save_grasp_debug_overlay(frame: Any, candidates: list[dict[str, Any]], out_path: Path) -> None:
+    def _save_grasp_debug_overlay(
+        frame: Any, candidates: list[dict[str, Any]], out_path: Path
+    ) -> None:
         import cv2
 
         from .agent_rgbd import DEFAULT_RGB_TO_DEPTH_SHIFT_UV
@@ -1083,8 +1112,18 @@ class OpenArmSkillService:
                     "required": ["side"],
                     "properties": {
                         "side": side_schema,
-                        "q_rad": {"type": "array", "items": {"type": "number"}, "minItems": 7, "maxItems": 7},
-                        "q_deg": {"type": "array", "items": {"type": "number"}, "minItems": 7, "maxItems": 7},
+                        "q_rad": {
+                            "type": "array",
+                            "items": {"type": "number"},
+                            "minItems": 7,
+                            "maxItems": 7,
+                        },
+                        "q_deg": {
+                            "type": "array",
+                            "items": {"type": "number"},
+                            "minItems": 7,
+                            "maxItems": 7,
+                        },
                         "speed_scale": {"type": "number", "default": 0.85},
                     },
                 },
@@ -1145,8 +1184,17 @@ class OpenArmSkillService:
                 input_schema={
                     "type": "object",
                     "properties": {
-                        "side": {"type": "string", "enum": ["auto", "left", "right"], "default": "auto"},
-                        "bbox_xyxy": {"type": "array", "items": {"type": "integer"}, "minItems": 4, "maxItems": 4},
+                        "side": {
+                            "type": "string",
+                            "enum": ["auto", "left", "right"],
+                            "default": "auto",
+                        },
+                        "bbox_xyxy": {
+                            "type": "array",
+                            "items": {"type": "integer"},
+                            "minItems": 4,
+                            "maxItems": 4,
+                        },
                         "execute": {"type": "boolean", "default": False},
                         "desk_top_z": {"type": "number"},
                         "speed_scale": {"type": "number", "default": 0.70},
@@ -1280,9 +1328,7 @@ class OpenArmSkillService:
         self._registry = reg
         return reg
 
-    def _handle_manage_obstacles(
-        self, args: dict[str, Any], _ctx: SkillContext
-    ) -> dict[str, Any]:
+    def _handle_manage_obstacles(self, args: dict[str, Any], _ctx: SkillContext) -> dict[str, Any]:
         action = str(args.get("action", "list")).lower()
         if action == "list":
             return {"ok": True, "obstacles": self.checker.list_obstacles()}
@@ -1382,23 +1428,23 @@ def create_skill_http_server(
         RouteBinding("POST", "/api/station", "set_station"),
     )
 
-    def _custom_get(path: str, _qs: dict[str, list[str]], _body: bytes | None):
-        if path.startswith("/api/camera/") and path.endswith(".jpg"):
-            role = path[len("/api/camera/") : -len(".jpg")]
-            jpg = service.backend.capture_camera_jpeg(role)
-            if jpg is None:
-                err = json.dumps({"ok": False, "error": f"No frame for {role}"}).encode("utf-8")
-                return (404, "application/json; charset=utf-8", err)
-            return (200, "image/jpeg", jpg)
-        return None
-
     def _custom_delete(path: str, _qs: dict[str, list[str]], _body: bytes | None):
         if path.startswith("/api/obstacles/"):
             obs_id = path[len("/api/obstacles/") :]
-            res = registry.invoke("manage_obstacles", {"action": "remove", "obstacle_id": obs_id}, caller="http")
+            res = registry.invoke(
+                "manage_obstacles", {"action": "remove", "obstacle_id": obs_id}, caller="http"
+            )
             # Preserve legacy HTTP 200 status for DELETE /api/obstacles/<id> (even when ok=False).
-            http_status = 200 if res.status_code in (200, 409) and res.payload.get("removed_id") == obs_id else res.status_code
-            return (http_status, "application/json; charset=utf-8", json.dumps(res.to_dict()).encode("utf-8"))
+            http_status = (
+                200
+                if res.status_code in (200, 409) and res.payload.get("removed_id") == obs_id
+                else res.status_code
+            )
+            return (
+                http_status,
+                "application/json; charset=utf-8",
+                json.dumps(res.to_dict()).encode("utf-8"),
+            )
         return None
 
     def _health() -> dict[str, Any]:
@@ -1416,9 +1462,9 @@ def create_skill_http_server(
         host=host,
         port=port,
         routes=routes,
-        custom_get_handler=_custom_get,
         custom_delete_handler=_custom_delete,
         health_provider=_health,
+        camera_reader=lambda: service.camera_reader,
         max_body_bytes=_MAX_BODY_BYTES,
     )
 

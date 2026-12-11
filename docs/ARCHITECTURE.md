@@ -1,0 +1,78 @@
+# OpenArm Runtime Architecture
+
+`openarm-runtime` is the composition root for the 4-arm OpenArm v1.0 / v1.1
+bimanual station. It pairs a **150 Hz C++17 SocketCAN FD real-time core** with
+thin Python adapters built on the shared zero-dependency
+[`embodied-ops`](../external/embodied-ops/docs/ARCHITECTURE.md) (`>=0.11`) core.
+
+## Layered Overview
+
+```mermaid
+flowchart TD
+    Agent["LLM / VLM Agent · GraspGen · Policy Runner"]
+    MCP["openarm_runtime/control/mcp_bridge.py<br/>(thin wrapper over embodied_ops.skills.SkillMcpBridge)"]
+    HTTP["openarm_runtime/control/skill_server.py<br/>(SkillExecutionGate + SkillRegistry + SkillHttpServer)"]
+    Inf["openarm_runtime/remote_inference.py &amp; control/graspgen_client.py<br/>(ManagedInferenceLease + GraspGenHttpClient)"]
+    Backends["Swappable Backends (StateReader + CameraReader)<br/>DryRunBackend · MuJoCoSimBackend · RealOap1Backend"]
+    CamOwner["camera_service.py &amp; camera_bridge.py<br/>Single V4L2/RealSense Camera Owner"]
+    CamPrev["camera_preview.py (CameraPreviewServer :8088)<br/>embodied_ops.runtime.CameraPreviewHttpServer"]
+    CamIPC["camera_ipc.py<br/>Raw UDS /run/openarm/camera-bridge.sock (30 Hz recording)"]
+    CPP["cpp/openarm_unified_150hz (C++17 · SocketCAN FD)<br/>OAP1 command UDS · VL1S state UDS · KDL RNE/gravity/FT"]
+
+    Agent --> MCP --> HTTP
+    Agent --> HTTP
+    HTTP --> Inf
+    HTTP --> Backends
+    Backends -->|"Real: HttpCameraReader"| CamPrev
+    CamOwner --> CamPrev
+    CamOwner --> CamIPC
+    Backends -->|"OAP1 / VL1S UDS"| CPP
+```
+
+## Ownership vs. `embodied-ops`
+
+| Concern | Owned by `embodied-ops` (`>=0.11`) | Owned by `openarm-runtime` |
+| --- | --- | --- |
+| Multi-arm state & freshness | `ArmSpec`, `ArmSample`, `RobotSnapshot` (`validate_against_specs`, skew/freshness) | `openarm_arm_specs()` (left/right 7-DOF + gripper), `VL1S` UDS decoding, unit conversion |
+| Camera observation & preview | `CameraFrame`, `CameraReader`, `CameraPreviewHttpServer`, `HttpCameraReader` | `V4L2CameraSet` (`CameraDeviceReader`), raw UDS `camera-bridge.sock`, OpenCV JPEG encoding, MuJoCo twin camera rendering |
+| Guarded skills & MCP | `SkillExecutionGate` (`CancellationToken`, `stop_generation`, `run_exclusive`), `SkillRegistry`, `SkillHttpServer` (`/api/skills/*`, `/api/camera/{role}.jpg`), `SkillMcpBridge` | `mink` QP-IK, `SceneCollisionChecker` (pedestal/desk/obstacles), bimanual quintic planner, GraspGen candidate selection, hand-eye transforms |
+| Remote inference & GraspGen | `ManagedInferenceLease`, `GraspGenHttpClient`, `JointActionContract` | SSH/systemd GPU worker profiles, local SSH tunnels, 150 Hz `OAP1` policy runner |
+| Datasets & artifacts | `OutputDirectoryTransaction`, LeRobot v3 validation & v3-to-v2.1 format engine | 16-DOF bimanual / 8-DOF right-only schema, HKVL FT & scale fusion, collection policies |
+| Real-time control & Web 3D twin | Nothing | `cpp/openarm_unified_150hz`, MIT gains/KDL calibration, `:8766` Web Workspace & Real2Sim MuJoCo viewer |
+
+## Swappable Execution Backends
+
+Every control backend in [`src/openarm_runtime/control/backends.py`](../src/openarm_runtime/control/backends.py)
+implements both `embodied_ops.runtime.StateReader` and `CameraReader`:
+
+| Backend | Hardware Required | State & Motion | Camera Output |
+| --- | --- | --- | --- |
+| `dryrun` (`DryRunBackend`) | None | Instant kinematic state updates (ideal for offline tests & planning validation) | None (`camera_roles() == ()`, returns `None`) |
+| `sim` (`MuJoCoSimBackend`) | None (`[sim]` extra) | In-process 1:1 MuJoCo physics twin with optional `VL1S` mirror to Web Workspace | Rendered MuJoCo views (`overview`, `topdown`, `agent`, `wrist_left`, `wrist_right`) |
+| `real` (`RealOap1Backend`) | Orin NX + `openarm_unified_150hz --mode policy-exec` | Serialized 150 Hz `OAP1` commands + `VL1S` state listener + settle-phase STOP hold | Read-only `HttpCameraReader` targeting `CameraPreviewServer` (+ optional MuJoCo mirror `overview`/`topdown`) |
+
+## Camera Split: Raw IPC vs. HTTP Preview
+
+To guarantee **one exclusive owner per physical USB/RealSense camera** without
+starving 30 Hz LeRobot recording:
+1. **`camera_service.py` + `camera_bridge.py`** own the physical V4L2/RealSense
+   devices once and fan out frames in parallel to two consumers:
+2. **`camera_ipc.py`** serves copied uncompressed raw RGB frames over Unix
+   domain socket `/run/openarm/camera-bridge.sock` for 30 Hz data collection and
+   camera health checks.
+3. **`camera_preview.py`** (`CameraPreviewServer`, implementing `CameraReader`
+   over `embodied_ops.runtime.CameraPreviewHttpServer` on `:8088`) encodes
+   low-rate JPEGs and serves `/healthz`, `/{role}.mjpg`, and
+   `/snapshot/{role}.jpg` (with `X-Frame-Seq` and `X-Frame-Age-Ms`). Browsers
+   consume `:8088` directly, while the Python `RealOap1Backend` / skill server
+   reads `:8088` via `HttpCameraReader` without touching camera drivers.
+
+## Shared Skill Paradigm with Galaxea A1
+
+Both `openarm-runtime` and `galaxea-a1-runtime` run on `embodied_ops.skills`:
+- Identical discovery (`/api/skills/catalog`), invocation (`/api/skills/invoke`),
+  non-blocking stop fast-path (`/api/skills/stop`), camera snapshots
+  (`/api/camera/{role}.jpg`), and MCP stdio bridge (`SkillMcpBridge`).
+- **Robot-specific payloads stay explicit**: OpenArm skills take bimanual
+  `side` (`"left"` / `"right"`) and 7-joint vectors (`q_rad` / `q_deg`),
+  whereas Galaxea A1 skills address a single 6-DOF arm.

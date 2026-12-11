@@ -542,7 +542,7 @@ wheels = [
 
 [[package]]
 name = "embodied-ops"
-version = "0.11.0"
+version = "0.11.2"
 source = { editable = "external/embodied-ops" }
 
 [package.optional-dependencies]

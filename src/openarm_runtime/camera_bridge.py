@@ -38,7 +38,7 @@ class CameraCapture:
             raise ValueError("camera capture image is missing")
 
 
-class CameraReader(Protocol):
+class CameraDeviceReader(Protocol):
     def capture(self, *, timeout_s: float) -> CameraCapture: ...
 
     def latest(self) -> CameraCapture | None: ...
@@ -46,8 +46,13 @@ class CameraReader(Protocol):
     def close(self) -> None: ...
 
 
+# Backward-compatible alias; prefer ``CameraDeviceReader`` to distinguish from
+# ``embodied_ops.runtime.CameraReader`` (read-only encoded JPEG snapshots).
+CameraReader = CameraDeviceReader
+
+
 class CameraBackend(Protocol):
-    def open(self, stream: CameraConfig) -> CameraReader: ...
+    def open(self, stream: CameraConfig) -> CameraDeviceReader: ...
 
 
 @dataclass(frozen=True)

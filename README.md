@@ -16,7 +16,7 @@ Open-source **150 Hz** bimanual control, dynamics & F/T payload calibration, inl
 - **150 Hz C++17 SocketCAN FD Control**: 4 arms (32 Damiao MIT motors), `4.94 ms` p50 RTT, **0 CAN overruns**, calibrated KDL gravity / RNE / friction feedforward, **3.5× lower J1–J7 RMS**, **6× lower hover jitter**, and **98%** usable gripper stroke.
 - **Inline Wrist F/T Sensor Kit**: Custom CNC adapter STLs for **Hangkai HKVL-75B** (between `link7` and DM4310 gripper) + calibrated **340 g** KDL payload compensation + `1 Mbps` RS-485 driver, toggleable via `[ft_sensor].enabled`.
 - **1:1 MuJoCo Twin & Web Console**: Browser workspace (`:8766`) with live cameras, Real2Sim 3D twin, desk-safe startup homing / reverse park (`+70.3 mm` clearance), and 4-arm telemetry.
-- **Data, IK & Policy Stack**: Synchronized LeRobot v3.0 / v2.1 capture, `mink` QP-IK (7-DOF / 14-DOF), collision planner, GraspGen, 150 Hz VLA policy runner (`OAP1`), and HTTP/MCP Agent Skills.
+- **Data, IK & Policy Stack**: Synchronized LeRobot v3.0 capture (with v2.1 export), `mink` QP-IK (7-DOF / 14-DOF), collision planner, GraspGen, 150 Hz VLA policy runner (`OAP1`), and unified `embodied-ops` HTTP/MCP Agent Skills.
 
 ---
 
@@ -70,11 +70,21 @@ Live 4-arm OpenArm hardware on Jetson Orin NX (**3.5× lower J1–J7 RMS**: `1.4
 
 ## Quick Start
 
-For a new workstation, start from [`configs/examples/`](configs/examples/README.md) (set `[ft_sensor].enabled = false` to disable FT capture and right-arm 340 g payload comp).
+For a fresh clone on a workstation or Jetson Orin NX (C++ build requires `cmake`, `g++`, `pkg-config`, OpenArmCAN, `orocos-kdl`, `kdl_parser`, `urdfdom`/`urdfdom_headers`, `yaml-cpp`, and Eigen):
 
 ```bash
-# Build & offline checks
-just oss-build && just oss-check && just check
+git submodule update --init --recursive
+uv sync --dev                      # Add `--extra sim --extra camera --extra dataset` as needed
+just oss-build && just oss-check   # Build C++17 150 Hz controller & offline CTest
+uv run pytest -q                   # Hardware-free integration tests
+```
+
+For a new physical station, start from [`configs/examples/`](configs/examples/README.md) (set `[ft_sensor].enabled = false` to disable FT capture and right-arm 340 g payload comp).
+
+```bash
+# Hardware-free skill server & MCP (no CAN hardware or MuJoCo needed for dryrun)
+just skill-server dryrun           # Or `just skill-server sim` (requires `--extra sim`)
+just skill-mcp --skill-url http://127.0.0.1:8780
 
 # Hardware bring-up, 150 Hz teleop & Web console (:8766)
 just up
@@ -82,14 +92,15 @@ just teleop               # Desk-safe homing + Ctrl-C reverse park
 just panel                # Web workspace + 3D Real2Sim twin
 just stop                 # Graceful reverse park + motor disable
 
-# Data collection (LeRobot v3.0 / v2.1)
-just collect <exp> "<prompt>"
-just dataset-doctor <exp> && just export-v21 <exp>
+# Data collection (shipped config uses right-only cameras -> `data/datasets-right-only/`)
+just collect-right <exp> "<prompt>"
+just dataset-doctor-right <exp> && just export-v21-right <exp>
+# (For bimanual collection once `wrist_left` is enabled in `openarm.toml`, use `just collect`.)
 
-# Policy, MuJoCo digital twin & Agent Skills (:8780 / MCP)
-just policy-bimanual      # 150 Hz OAP1 policy runner (see `just infer-*` for remote GPU)
-just sim                  # 1:1 MuJoCo twin (`just sim-mirror` for live Real2Sim)
-just skill-server sim     # Or `just skill-server real --real-mirror` / `just skill-mcp`
+# Real policy & guarded skills (:8780 / MCP; start `just cameras start` for live :8088 snapshots)
+just policy-bimanual               # 150 Hz OAP1 policy runner (see `just infer-*` for remote GPU)
+just sim                           # 1:1 MuJoCo twin (`just sim-mirror` for live Real2Sim)
+just skill-server real             # Add `--real-mirror` (requires `--extra sim`) for 3D mirror views
 ```
 
 ---
@@ -98,6 +109,7 @@ just skill-server sim     # Or `just skill-server real --real-mirror` / `just sk
 
 | Path | Contents |
 |---|---|
+| [`docs/ARCHITECTURE.md`](docs/ARCHITECTURE.md) | Layered architecture, `embodied-ops` v0.11 ownership map, camera IPC vs. preview split, and skill/MCP parity |
 | [`hardware/openarm_ft_sensor/`](hardware/openarm_ft_sensor/README.md) | Hangkai HKVL-75B mounting guide, BOM, and CNC adapter STLs |
 | [`hardware/openarm_wrist_camera/`](hardware/openarm_wrist_camera/README.md) | Official OpenArm v1.1 RealSense D405 wrist camera mount (STL & STEP) |
 | [`docs/DYNAMICS_AND_CALIBRATION.md`](docs/DYNAMICS_AND_CALIBRATION.md) | 150 Hz SocketCAN FD, MIT gains, KDL gravity/RNE/friction & 340 g FT payload model |
