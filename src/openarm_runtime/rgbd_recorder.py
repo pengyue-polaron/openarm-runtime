@@ -75,7 +75,7 @@ def _percentile(sorted_values: Sequence[float], pct: float) -> float:
 
 
 def _probe_nvenc_usable(ffmpeg_bin: str) -> bool:
-    """Verify h264_nvenc actually initializes on this GPU (Jetson ffmpeg often lacks desktop NVENC)."""
+    """Verify h264_nvenc actually initializes on this GPU without requiring lavfi."""
 
     try:
         res = subprocess.run(
@@ -85,13 +85,21 @@ def _probe_nvenc_usable(ffmpeg_bin: str) -> bool:
                 "-loglevel",
                 "error",
                 "-f",
-                "lavfi",
+                "rawvideo",
+                "-pix_fmt",
+                "yuv420p",
+                "-s",
+                "256x256",
+                "-r",
+                "30",
                 "-i",
-                "color=c=black:s=64x64:d=0.04",
+                "/dev/zero",
                 "-frames:v",
-                "1",
+                "2",
                 "-c:v",
                 "h264_nvenc",
+                "-preset",
+                "p1",
                 "-f",
                 "null",
                 "-",
@@ -199,6 +207,11 @@ class _BoundedRgbWriter:
         self._run_opencv()
 
     def _run_ffmpeg(self, ffmpeg_bin: str, codec_args: list[str]) -> None:
+        try:
+            import cv2  # type: ignore[import-not-found]
+        except ModuleNotFoundError:
+            cv2 = None
+        in_pix_fmt = "yuv420p" if cv2 is not None else "rgb24"
         cmd = [
             ffmpeg_bin,
             "-y",
@@ -209,13 +222,13 @@ class _BoundedRgbWriter:
             "-vcodec",
             "rawvideo",
             "-pix_fmt",
-            "rgb24",
+            in_pix_fmt,
             "-s",
             f"{self._width}x{self._height}",
             "-r",
             str(self._fps),
             "-i",
-            "-",
+            "/dev/stdin",
             *codec_args,
             "-pix_fmt",
             "yuv420p",
@@ -228,7 +241,11 @@ class _BoundedRgbWriter:
                 frame = self._queue.get()
                 if frame is None:
                     break
-                proc.stdin.write(np.ascontiguousarray(frame).tobytes())
+                if cv2 is not None:
+                    payload = cv2.cvtColor(frame, cv2.COLOR_RGB2YUV_I420).tobytes()
+                else:
+                    payload = np.ascontiguousarray(frame).tobytes()
+                proc.stdin.write(payload)
                 self.written += 1
         except BaseException as exc:
             self._error = exc
