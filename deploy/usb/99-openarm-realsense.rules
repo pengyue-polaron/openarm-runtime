@@ -1,7 +1,11 @@
 # Disable USB autosuspend on Intel RealSense cameras and Genesys Logic 5G/10G hubs.
-ACTION=="add|change", SUBSYSTEM=="usb", ATTR{idVendor}=="8086", TEST=="power/control", ATTR{power/control}="on"
-ACTION=="add|change", SUBSYSTEM=="usb", ATTR{idVendor}=="05e3", TEST=="power/control", ATTR{power/control}="on"
+# Match add|bind|change so Jetson driver rebinds never revert power/control back to auto.
+ACTION=="add|bind|change", SUBSYSTEM=="usb", ATTR{idVendor}=="8086", TEST=="power/control", ATTR{power/control}="on"
+ACTION=="add|bind|change", SUBSYSTEM=="usb", ATTR{idVendor}=="05e3", TEST=="power/control", ATTR{power/control}="on"
 
 # Deterministic per-serial + interface symlinks under /dev/realsense/by-serial/
 # (includes ID_USB_INTERFACE_NUM so depth/IR/RGB UVC interfaces on the same camera never collide).
 SUBSYSTEM=="video4linux", ATTRS{idVendor}=="8086", ATTRS{serial}=="?*", ENV{ID_USB_INTERFACE_NUM}=="?*", ATTR{index}=="?*", SYMLINK+="realsense/by-serial/$attr{serial}-if$env{ID_USB_INTERFACE_NUM}-index$attr{index}"
+
+# Auto-retrigger CAN rename & 1M/5M FD bringup when PEAK PCAN-USB FD adapters are hotplugged.
+ACTION=="add", SUBSYSTEM=="net", DRIVERS=="peak_usb", TAG+="systemd", ENV{SYSTEMD_WANTS}+="openarm-can-rename.service"

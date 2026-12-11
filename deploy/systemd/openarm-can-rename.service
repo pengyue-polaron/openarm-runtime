@@ -1,11 +1,12 @@
 [Unit]
-Description=OpenArm stable PEAK USB CAN interface naming
+Description=Bring up and rename OpenArm PEAK USB CAN interfaces (1M/5M FD)
 After=systemd-modules-load.service systemd-udev-settle.service
 Wants=systemd-udev-settle.service
+Before=openarm-panel.service
 
 [Service]
 Type=oneshot
-ExecStart=/usr/local/sbin/openarm-can-rename @REPO_DIR@/configs/system/openarm.toml
+ExecStart=/usr/local/sbin/openarm-can-bringup @REPO_DIR@/configs/system/openarm.toml
 RemainAfterExit=yes
 
 [Install]

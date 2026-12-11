@@ -81,12 +81,16 @@ def main() -> None:
         extra = sorted(set(sources) - expected_parents)
         raise RuntimeError(f"PEAK USB identity mismatch: missing={missing}, extra={extra}")
 
-    # Free can0 if the Jetson onboard controller currently owns that name.
-    if Path("/sys/class/net/can0").exists() and driver("can0") == "mttcan":
-        if Path("/sys/class/net/canboard0").exists():
-            raise RuntimeError("cannot rename onboard CAN: canboard0 already exists")
-        run_ip("link", "set", "can0", "down")
-        run_ip("link", "set", "can0", "name", "canboard0")
+    # Free can0-can3 if Jetson onboard mttcan controllers currently own those names
+    # (Orin NX exposes can0; Jetson Thor exposes four onboard mttcan controllers can0-can3).
+    for idx in range(4):
+        iface = f"can{idx}"
+        if Path(f"/sys/class/net/{iface}").exists() and driver(iface) == "mttcan":
+            board_name = f"canboard{idx}"
+            if Path(f"/sys/class/net/{board_name}").exists():
+                raise RuntimeError(f"cannot rename onboard CAN: {board_name} already exists")
+            run_ip("link", "set", iface, "down")
+            run_ip("link", "set", iface, "name", board_name)
 
     # Move all PEAK interfaces through collision-free temporary names first.
     temporary: dict[str, str] = {}

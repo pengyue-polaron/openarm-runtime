@@ -9,6 +9,7 @@ and performs verified parallel 8/8 DISABLED shutdown with zero X-Air SDK linkage
 from __future__ import annotations
 
 import os
+import resource
 import signal
 import socket
 import subprocess
@@ -57,6 +58,22 @@ DEFAULT_OPENARM_CONFIG = Path(
     )
 )
 CONTROL_SOCKET_PATH = Path("/run/openarm/openarm-control.sock")
+
+
+def _has_unprivileged_rt(rt_priority: int) -> bool:
+    if os.geteuid() == 0:
+        return True
+    try:
+        soft_rt, _hard_rt = resource.getrlimit(resource.RLIMIT_RTPRIO)
+        return soft_rt >= max(1, rt_priority)
+    except (AttributeError, OSError, ValueError):
+        return False
+
+
+def _runtime_sudo_prefix(rt_priority: int) -> tuple[str, ...]:
+    if os.geteuid() == 0 or _has_unprivileged_rt(rt_priority):
+        return ()
+    return ("sudo", "-n")
 
 
 def _side_flag(sides: tuple[str, ...]) -> str:
@@ -111,13 +128,15 @@ class ManagedOpenArmRuntime:
         if no_right_ft is None:
             no_right_ft = not config.system.ft_sensor.enabled
         self._no_right_ft = no_right_ft
-        self._sudo = () if os.geteuid() == 0 else ("sudo", "-n")
+        self._sudo = _runtime_sudo_prefix(config.system.teleoperation.rt_priority)
         self._process: subprocess.Popen[str] | None = None
         self._output: deque[str] = deque(maxlen=60)
         self._pump: threading.Thread | None = None
 
     @staticmethod
     def authorize() -> None:
+        if _has_unprivileged_rt(20) and os.access("/run/openarm", os.W_OK | os.X_OK):
+            return
         if os.geteuid() != 0:
             try:
                 subprocess.run(
@@ -128,7 +147,8 @@ class ManagedOpenArmRuntime:
                 )
             except (OSError, subprocess.CalledProcessError) as exc:
                 raise RuntimeError(
-                    "managed OpenArm lifecycle requires working passwordless sudo"
+                    "managed OpenArm lifecycle requires either RT limits (limits.d/99-openarm-rt.conf "
+                    "+ writable /run/openarm) or working passwordless sudo"
                 ) from exc
 
     def _build_command(self) -> tuple[str, ...]:
@@ -170,12 +190,13 @@ class ManagedOpenArmRuntime:
                 (str(self._bringup_script), *_can_interfaces_for_sides(self._sides)),
                 check=True,
             )
-        # Ensure /run/openarm exists for VL1S + control socket
+        # Ensure /run/openarm exists and is writable for VL1S + control socket.
         run_dir = CONTROL_SOCKET_PATH.parent
-        subprocess.run(
-            (*self._sudo, "install", "-d", "-m", "0775", str(run_dir)),
-            check=True,
-        )
+        if not (run_dir.is_dir() and os.access(run_dir, os.W_OK | os.X_OK)):
+            subprocess.run(
+                (*self._sudo, "install", "-d", "-m", "0775", str(run_dir)),
+                check=True,
+            )
         console.step(f"Starting OpenArm OSS 150 Hz unified teleop · side={_side_flag(self._sides)}")
         self._process = subprocess.Popen(
             self._build_command(),

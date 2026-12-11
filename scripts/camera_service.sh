@@ -23,7 +23,13 @@ from openarm_runtime.configuration import load_system_config
 print(load_system_config(Path(sys.argv[1])).camera_preview.bridge_socket_path.parent)
 PY
     )"
-    sudo -n install -d -m 0755 -o "$(id -un)" -g "$(id -gn)" "${STATE_DIR}"
+    if [[ ! -d "${STATE_DIR}" || ! -w "${STATE_DIR}" ]]; then
+      if mkdir -p "${STATE_DIR}" 2>/dev/null && [[ -w "${STATE_DIR}" ]]; then
+        :
+      else
+        sudo -n install -d -m 0755 -o "$(id -un)" -g "$(id -gn)" "${STATE_DIR}"
+      fi
+    fi
     ;;
   stop|status|logs) ;;
   *)

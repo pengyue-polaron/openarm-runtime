@@ -899,18 +899,14 @@ def _build_state_payload(
 
 def _stop_openarm_cpp_hook(snapshot: dict[str, Any]) -> None:
     if str(snapshot.get("workflow", "")) in {"teleop", "control-real"}:
-        subprocess.run(
-            [
-                "sudo",
-                "-n",
-                "pkill",
-                "-INT",
-                "-f",
-                "^([^[:space:]]*/)?openarm_unified_150hz([[:space:]]|$)",
-            ],
-            check=False,
-            capture_output=True,
-        )
+        pattern = "^([^[:space:]]*/)?openarm_unified_150hz([[:space:]]|$)"
+        res = subprocess.run(["pkill", "-INT", "-f", pattern], check=False, capture_output=True)
+        if res.returncode != 0:
+            subprocess.run(
+                ["sudo", "-n", "pkill", "-INT", "-f", pattern],
+                check=False,
+                capture_output=True,
+            )
 
 
 def create_openarm_workspace_app(

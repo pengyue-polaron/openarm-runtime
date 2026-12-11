@@ -22,14 +22,18 @@ default:
 
 # Bring up 4-bus CAN FD (1M/5M, USB-ID verified) and probe 32/32 MIT+DISABLED.
 up:
-    sudo install -d -m 0777 /run/openarm
+    #!/usr/bin/env bash
+    set -euo pipefail
+    [[ -d /run/openarm && -w /run/openarm ]] || sudo install -d -m 0777 /run/openarm
     {{ openarm_bringup }}
-    sudo {{ openarm_bin }} --config {{ openarm_config }} --side both --mode teleop --probe-only
+    {{ openarm_bin }} --config {{ openarm_config }} --side both --mode teleop --probe-only
 
 # Passive read-only 4-arm status check (never enables motors).
 probe:
-    sudo install -d -m 0777 /run/openarm
-    sudo {{ openarm_bin }} --config {{ openarm_config }} --side both --mode teleop --probe-only
+    #!/usr/bin/env bash
+    set -euo pipefail
+    [[ -d /run/openarm && -w /run/openarm ]] || sudo install -d -m 0777 /run/openarm
+    {{ openarm_bin }} --config {{ openarm_config }} --side both --mode teleop --probe-only
 
 # Start 150 Hz bimanual teleop (desk-safe homing + graceful 4-stage park + 100 Hz VL1S).
 # Right-arm FT payload compensation automatically follows `[ft_sensor].enabled` in openarm.toml.
@@ -37,10 +41,14 @@ teleop side="both" *args:
     #!/usr/bin/env bash
     set -euo pipefail
     ft_flag="$({{ vpy }} -c 'from pathlib import Path; from openarm_runtime.configuration import load_system_config; print("" if load_system_config(Path("{{ system_config }}")).ft_sensor.enabled else "--no-right-ft")')"
-    sudo install -d -m 0777 /run/openarm
+    [[ -d /run/openarm && -w /run/openarm ]] || sudo install -d -m 0777 /run/openarm
     {{ openarm_bringup }}
+    run_prefix=()
+    if [[ "${EUID}" -ne 0 ]] && [[ "$(ulimit -r 2>/dev/null || echo 0)" -lt 20 ]] && sudo -n true 2>/dev/null; then
+        run_prefix=(sudo)
+    fi
     # shellcheck disable=SC2086
-    sudo {{ openarm_bin }} --config {{ openarm_config }} --side "{{ side }}" --mode teleop \
+    "${run_prefix[@]}" {{ openarm_bin }} --config {{ openarm_config }} --side "{{ side }}" --mode teleop \
         --home-first --park-on-exit ${ft_flag} \
         --vl1s-socket {{ vl1s_sock }} --control-socket {{ openarm_ctrl_sock }} \
         --rt-priority 20 {{ args }}
@@ -56,10 +64,14 @@ policy-bimanual *args:
     #!/usr/bin/env bash
     set -euo pipefail
     ft_flag="$({{ vpy }} -c 'from pathlib import Path; from openarm_runtime.configuration import load_system_config; print("" if load_system_config(Path("{{ system_config }}")).ft_sensor.enabled else "--no-right-ft")')"
-    sudo install -d -m 0777 /run/openarm
+    [[ -d /run/openarm && -w /run/openarm ]] || sudo install -d -m 0777 /run/openarm
     {{ openarm_bringup }}
+    run_prefix=()
+    if [[ "${EUID}" -ne 0 ]] && [[ "$(ulimit -r 2>/dev/null || echo 0)" -lt 20 ]] && sudo -n true 2>/dev/null; then
+        run_prefix=(sudo)
+    fi
     # shellcheck disable=SC2086
-    sudo {{ openarm_bin }} --config {{ openarm_config }} --side both --mode policy-exec \
+    "${run_prefix[@]}" {{ openarm_bin }} --config {{ openarm_config }} --side both --mode policy-exec \
         --home-first --park-on-exit ${ft_flag} \
         --policy-socket {{ openarm_policy_sock }} \
         --vl1s-socket {{ vl1s_sock }} --control-socket {{ openarm_ctrl_sock }} \
@@ -75,11 +87,13 @@ stop:
         echo "ALL STOPPED"
         exit 0
     fi
-    sudo kill -INT "${pids[@]}" 2>/dev/null || true
+    for pid in "${pids[@]}"; do
+        kill -INT "$pid" 2>/dev/null || sudo -n kill -INT "$pid" 2>/dev/null || true
+    done
     for _ in $(seq 1 30); do
         alive=0
         for pid in "${pids[@]}"; do
-            if sudo kill -0 "$pid" 2>/dev/null; then
+            if kill -0 "$pid" 2>/dev/null || sudo -n kill -0 "$pid" 2>/dev/null; then
                 alive=1
                 break
             fi

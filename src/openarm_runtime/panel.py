@@ -177,9 +177,11 @@ class L1OperatorPanelAdapter:
             repo_root = Path(__file__).resolve().parents[2]
             cmd_line = (
                 f"cd {shlex.quote(str(repo_root))} && "
-                "sudo install -d -m 0777 /run/openarm && "
+                "([[ -d /run/openarm && -w /run/openarm ]] || sudo install -d -m 0777 /run/openarm) && "
                 f"{DEFAULT_OPENARM_BRINGUP} && "
-                f"exec sudo stdbuf -oL -eL {DEFAULT_OPENARM_BIN} "
+                'RUN_PREFIX=""; '
+                f'if [[ "$EUID" -ne 0 ]] && [[ "$(ulimit -r 2>/dev/null || echo 0)" -lt {sys_cfg.teleoperation.rt_priority} ]] && sudo -n true 2>/dev/null; then RUN_PREFIX="sudo"; fi; '
+                f"exec $RUN_PREFIX stdbuf -oL -eL {DEFAULT_OPENARM_BIN} "
                 f"--config {DEFAULT_OPENARM_CONFIG} "
                 f"--side {side} --mode teleop "
                 f"--home-first --park-on-exit{ft_flag} "
@@ -220,9 +222,13 @@ class L1OperatorPanelAdapter:
             cmd_line = f"""
 set -euo pipefail
 cd {shlex.quote(str(repo_root))}
-sudo install -d -m 0777 /run/openarm
+[[ -d /run/openarm && -w /run/openarm ]] || sudo install -d -m 0777 /run/openarm
 {DEFAULT_OPENARM_BRINGUP}
-sudo stdbuf -oL -eL {DEFAULT_OPENARM_BIN} \
+RUN_PREFIX=()
+if [[ "$EUID" -ne 0 ]] && [[ "$(ulimit -r 2>/dev/null || echo 0)" -lt {sys_cfg.teleoperation.rt_priority} ]] && sudo -n true 2>/dev/null; then
+  RUN_PREFIX=(sudo)
+fi
+"${{RUN_PREFIX[@]}}" stdbuf -oL -eL {DEFAULT_OPENARM_BIN} \
   --config {DEFAULT_OPENARM_CONFIG} \
   --side both --mode policy-exec \
   --home-first --park-on-exit{ft_flag} \
@@ -235,7 +241,7 @@ SKILL_PID=""
 cleanup() {{
   trap - INT TERM
   if [ -n "$SKILL_PID" ]; then kill -TERM "$SKILL_PID" 2>/dev/null || true; fi
-  sudo -n pkill -INT -f "^{DEFAULT_OPENARM_BIN}([[:space:]]|$)" 2>/dev/null || true
+  pkill -INT -f "^{DEFAULT_OPENARM_BIN}([[:space:]]|$)" 2>/dev/null || sudo -n pkill -INT -f "^{DEFAULT_OPENARM_BIN}([[:space:]]|$)" 2>/dev/null || true
   wait "$OPENARM_WRAP_PID" 2>/dev/null || true
   if [ -n "$SKILL_PID" ]; then wait "$SKILL_PID" 2>/dev/null || true; fi
 }}

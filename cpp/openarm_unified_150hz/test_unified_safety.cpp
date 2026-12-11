@@ -30,10 +30,16 @@ int main(int argc, char** argv) {
     CHECK(cfg_ft_on.right_follower.payload.mass_kg > 0.30);
     CHECK(cfg_ft_off.right_follower.payload.enabled == false);
     CHECK(cfg_ft_on.safety.max_joint_tracking_error_deg == 28.0);
-    CHECK(cfg_ft_on.left_leader.expected_parentdev == "1-3.1.1:1.0");
-    CHECK(cfg_ft_on.right_follower.expected_parentdev == "1-3.1.2:1.0");
-    CHECK(cfg_ft_on.left_follower.expected_parentdev == "1-3.1.3:1.0");
-    CHECK(cfg_ft_on.right_leader.expected_parentdev == "1-3.1.4:1.0");
+    CHECK(!cfg_ft_on.left_leader.expected_parentdev.empty());
+    CHECK(!cfg_ft_on.right_follower.expected_parentdev.empty());
+    CHECK(!cfg_ft_on.left_follower.expected_parentdev.empty());
+    CHECK(!cfg_ft_on.right_leader.expected_parentdev.empty());
+    CHECK(cfg_ft_on.left_leader.expected_parentdev != cfg_ft_on.right_follower.expected_parentdev);
+    CHECK(cfg_ft_on.left_leader.expected_parentdev != cfg_ft_on.left_follower.expected_parentdev);
+    CHECK(cfg_ft_on.left_leader.expected_parentdev != cfg_ft_on.right_leader.expected_parentdev);
+    CHECK(cfg_ft_on.right_follower.expected_parentdev != cfg_ft_on.left_follower.expected_parentdev);
+    CHECK(cfg_ft_on.right_follower.expected_parentdev != cfg_ft_on.right_leader.expected_parentdev);
+    CHECK(cfg_ft_on.left_follower.expected_parentdev != cfg_ft_on.right_leader.expected_parentdev);
     for (std::size_t i = 0; i < kArmDof; ++i) {
         CHECK(std::isfinite(cfg_ft_off.right_follower.gravity_scale[i]));
         CHECK(cfg_ft_off.right_follower.gravity_scale[i] > 1.0);

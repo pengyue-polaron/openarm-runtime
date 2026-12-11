@@ -1,0 +1,38 @@
+#!/usr/bin/env bash
+# Root system service helper: rename PEAK PCAN-USB FD adapters to can0..can3
+# and bring them UP at 1M/5M CAN FD so unprivileged `openarm` processes can use SocketCAN
+# with zero sudo. Never bounces CAN interfaces while openarm_unified_150hz is running.
+set -euo pipefail
+
+SYS_CFG="${1:-/home/openarm/openarm-runtime/configs/system/openarm.toml}"
+RENAMER="/usr/local/sbin/openarm-can-rename"
+
+if [[ ! -x "${RENAMER}" ]]; then
+  echo "[ERROR] missing ${RENAMER}" >&2
+  exit 1
+fi
+if [[ ! -f "${SYS_CFG}" ]]; then
+  echo "[ERROR] missing ${SYS_CFG}" >&2
+  exit 1
+fi
+
+if pgrep -f "^([^[:space:]]*/)?openarm_unified_150hz([[:space:]]|$)" >/dev/null; then
+  echo "[CAN] openarm_unified_150hz is active; skipping CAN bounce."
+  exit 0
+fi
+
+"${RENAMER}" "${SYS_CFG}"
+
+for dev in can0 can1 can2 can3; do
+  if [[ ! -d "/sys/class/net/${dev}" ]]; then
+    echo "[ERROR] CAN interface missing after rename: ${dev}" >&2
+    exit 1
+  fi
+  ip link set "${dev}" down
+  ip link set "${dev}" type can bitrate 1000000 dbitrate 5000000 fd on restart-ms 100
+  ip link set "${dev}" txqueuelen 1000
+  ip link set "${dev}" up
+done
+
+sleep 0.1
+ip -br link show | grep -E '^can[0-3]\b' || true

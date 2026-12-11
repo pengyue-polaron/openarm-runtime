@@ -11,6 +11,8 @@ WorkingDirectory=@REPO_DIR@
 Environment=PYTHONUNBUFFERED=1
 Environment=MUJOCO_GL=egl
 Environment=PATH=@HOME@/.local/bin:/usr/local/bin:/usr/bin:/bin
+LimitRTPRIO=90
+LimitMEMLOCK=infinity
 ExecStart=@REPO_DIR@/.venv/bin/python -m openarm_runtime.cli panel
 Restart=on-failure
 RestartSec=2
