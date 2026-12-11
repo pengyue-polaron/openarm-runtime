@@ -8,6 +8,7 @@ from pathlib import Path
 from typing import Any
 
 from embodied_ops import (
+    CollectionTaskLibrary,
     TaskCatalog,
     load_task_catalog,
     register_task_prompt,
@@ -292,19 +293,48 @@ cleanup
                 f"camera:{action}",
                 (str(self.repo_root / "scripts/camera_service.sh"), action),
             )
+        if workflow == "collect":
+            if set(values) == {"config", "task_id"}:
+                selected_config = self._selected_collection_config(values["config"])
+                task_entry = CollectionTaskLibrary(self.repo_root).resolve_task(
+                    _text(values["task_id"], "task_id")
+                )
+                experiment_raw = task_entry["collection"]
+                task_raw = task_entry["prompt"]
+            elif set(values) == {"config", "experiment", "task"}:
+                selected_config = self._selected_collection_config(values["config"])
+                experiment_raw = values["experiment"]
+                task_raw = values["task"]
+            else:
+                raise ValueError("collect requires config and task_id (or experiment and task)")
+            if not selected_config.collection_ready:
+                blockers = ", ".join(selected_config.collection_blockers)
+                raise RuntimeError(f"live collection is unavailable: {blockers}")
+            experiment = validate_experiment_name(_text(experiment_raw, "experiment"))
+            task = normalize_task(task_raw)
+            return WorkflowLaunch(
+                workflow,
+                f"collect:{experiment}",
+                (
+                    str(self.repo_root / "scripts/collect.sh"),
+                    "--config",
+                    str(selected_config.path),
+                    "--task",
+                    task,
+                    experiment,
+                ),
+                input_actions=L1_COLLECTION_INTERACTION.input_actions,
+            )
         if workflow in {
             "hardware",
             "validate-collection",
             "reset",
             "dataset-doctor",
             "export-v21",
-            "collect",
         }:
             expected_keys = {"config"}
             if workflow in {"dataset-doctor", "export-v21"}:
                 expected_keys.add("experiment")
-            elif workflow == "collect":
-                expected_keys.update(("experiment", "task"))
             if set(values) != expected_keys:
                 joined = ", ".join(sorted(expected_keys))
                 raise ValueError(f"{workflow} requires exactly {joined}")
@@ -339,25 +369,6 @@ cleanup
                     str(selected_config.path),
                     experiment,
                 ),
-            )
-        if workflow == "collect":
-            if not selected_config.collection_ready:
-                blockers = ", ".join(selected_config.collection_blockers)
-                raise RuntimeError(f"live collection is unavailable: {blockers}")
-            experiment = validate_experiment_name(_text(values["experiment"], "experiment"))
-            task = normalize_task(values["task"])
-            return WorkflowLaunch(
-                workflow,
-                f"collect:{experiment}",
-                (
-                    str(self.repo_root / "scripts/collect.sh"),
-                    "--config",
-                    str(selected_config.path),
-                    "--task",
-                    task,
-                    experiment,
-                ),
-                input_actions=L1_COLLECTION_INTERACTION.input_actions,
             )
         raise ValueError(f"unknown operator workflow: {workflow!r}")
 
@@ -476,6 +487,13 @@ def _inference_workflow(prompt_catalogs: tuple[TaskCatalog, ...]) -> dict[str, A
                 "task",
                 "Task",
                 task_options,
+                required=False,
+            ),
+            select_field(
+                "mode",
+                "Mode",
+                [option("run", "Run"), option("dry-run", "Dry run")],
+                default="run",
                 required=False,
             ),
         ],

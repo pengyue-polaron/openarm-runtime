@@ -26,10 +26,12 @@ from typing import Any
 from urllib.parse import urlsplit
 
 from aiohttp import web
+from embodied_ops import CollectionTaskLibrary
 from embodied_ops.operator_panel import CapabilityUnavailable, OperatorPanelApplication
 from embodied_ops.operator_panel.contracts import PanelAdapter
 from embodied_ops.workspace import (
     CameraDescriptor,
+    CatalogTaskLibraryProvider,
     LocalWorkflowProvider,
     WorkspaceCapabilities,
     WorkspaceConfig,
@@ -574,22 +576,38 @@ class _DigitalTwinManager:
                 "min": [round(math.degrees(float(v)), 1) for v in lo],
                 "max": [round(math.degrees(float(v)), 1) for v in hi],
             }
+        joint_labels = [f"J{i + 1}" for i in range(7)]
         return {
             "available": True,
             "pose_source": source,
             **clr,
             "ik_backend": str(kin.ik_backend),
-            "left": {
-                "q_rad": [round(float(v), 5) for v in q_left],
-                "gripper_open_frac": round(float(g_left), 4),
-                "tcp": self._tcp_dict("left", q_left),
+            "camera_position": [1.05, 0.85, 0.95],
+            "camera_target": [0.15, 0.42, 0.0],
+            "arms": {
+                "left": {
+                    "label": "Left",
+                    "joints": joint_labels,
+                    "q_rad": [round(float(v), 5) for v in q_left],
+                    "limits_deg": limits_deg["left"],
+                    "gripper_open_frac": round(float(g_left), 4),
+                    "tcp": self._tcp_dict("left", q_left),
+                    "move_skill": "move_joints",
+                    "move_arg_key": "q_rad",
+                    "include_side": True,
+                },
+                "right": {
+                    "label": "Right",
+                    "joints": joint_labels,
+                    "q_rad": [round(float(v), 5) for v in q_right],
+                    "limits_deg": limits_deg["right"],
+                    "gripper_open_frac": round(float(g_right), 4),
+                    "tcp": self._tcp_dict("right", q_right),
+                    "move_skill": "move_joints",
+                    "move_arg_key": "q_rad",
+                    "include_side": True,
+                },
             },
-            "right": {
-                "q_rad": [round(float(v), 5) for v in q_right],
-                "gripper_open_frac": round(float(g_right), 4),
-                "tcp": self._tcp_dict("right", q_right),
-            },
-            "limits_deg": limits_deg,
             "link_poses": self._link_poses_dict(q_left, q_right, g_left, g_right),
             "error": None,
         }
@@ -604,9 +622,9 @@ class _DigitalTwinManager:
             raise RuntimeError(self._init_error or "Kinematics engine unavailable")
         from .control.openarm_model import PoseSE3
 
-        side = str(payload.get("side", "")).strip().lower()
+        side = str(payload.get("arm") or payload.get("side") or "").strip().lower()
         if side not in ("left", "right"):
-            raise ValueError("side must be 'left' or 'right'")
+            raise ValueError("arm must be 'left' or 'right'")
         pos = payload.get("position")
         if not isinstance(pos, list) or len(pos) != 3:
             raise ValueError("position must be [x, y, z]")
@@ -647,7 +665,7 @@ class _DigitalTwinManager:
         return {
             "ok": bool(res.success and not clr["collision"]),
             "converged": bool(res.success),
-            "side": side,
+            "arm": side,
             "q_rad": [round(v, 5) for v in q_sol],
             "tcp": tcp_sol,
             "pos_err_mm": round(float(res.pos_error_m) * 1000.0, 2),
@@ -665,14 +683,19 @@ class _DigitalTwinManager:
         if self._kin is None or self._checker is None:
             raise RuntimeError(self._init_error or "Kinematics engine unavailable")
         q_left_cur, q_right_cur, gl, gr, _src = self._resolve_bimanual_pose(hub, skill_proxy)
-        q_l = [float(v) for v in (payload.get("q_left_rad") or q_left_cur)]
-        q_r = [float(v) for v in (payload.get("q_right_rad") or q_right_cur)]
+        arms_in = payload.get("arms") if isinstance(payload.get("arms"), dict) else {}
+        q_l = [float(v) for v in (arms_in.get("left") or payload.get("q_left_rad") or q_left_cur)]
+        q_r = [
+            float(v) for v in (arms_in.get("right") or payload.get("q_right_rad") or q_right_cur)
+        ]
         if len(q_l) != 7 or len(q_r) != 7:
-            raise ValueError("q_left_rad and q_right_rad must have 7 values")
+            raise ValueError("left and right joint vectors must have 7 values")
         return {
             "ok": True,
-            "left_tcp": self._tcp_dict("left", q_l),
-            "right_tcp": self._tcp_dict("right", q_r),
+            "arms": {
+                "left": {"tcp": self._tcp_dict("left", q_l)},
+                "right": {"tcp": self._tcp_dict("right", q_r)},
+            },
             "clearance": self._clearance_dict(q_l, q_r),
             "link_poses": self._link_poses_dict(q_l, q_r, gl, gr),
         }
@@ -799,12 +822,71 @@ def _build_state_payload(
             },
         },
     ]
+    status_groups: list[dict[str, Any]] = []
+    for side, label in (("left", "Left Pair"), ("right", "Right Pair")):
+        info = teleop["sides"][side]
+        rms = info.get("arm_rms_deg")
+        status_groups.append(
+            {
+                "label": label,
+                "badges": [
+                    {
+                        "text": f"{info['rate_hz']:.0f} Hz" if info["online"] else "Idle",
+                        "tone": "ok" if info["online"] else "neutral",
+                    },
+                    {
+                        "text": f"RMS {rms:.1f}°" if rms is not None else "No telemetry",
+                        "tone": "ok" if info["online"] else "neutral",
+                    },
+                ],
+            }
+        )
+    if twin_state.get("available"):
+        status_groups.append(
+            {
+                "label": "Clearance",
+                "badges": [
+                    {
+                        "text": (
+                            "Collision"
+                            if twin_state["collision"]
+                            else (f"Desk {desk_mm:.0f} mm" if desk_mm is not None else "Clear")
+                        ),
+                        "tone": "error" if twin_state["collision"] else "ok",
+                    },
+                    {
+                        "text": (
+                            f"Self {self_mm:.0f} mm"
+                            if self_mm is not None
+                            else str(twin_state.get("pose_source") or "idle")
+                        ),
+                        "tone": "error" if twin_state["collision"] else "neutral",
+                    },
+                ],
+            }
+        )
+    status_groups.append(
+        {
+            "label": "Skill Server",
+            "badges": [
+                {
+                    "text": (
+                        f"Online ({skill_state.get('backend') or 'ready'})"
+                        if skill_state["online"]
+                        else "Offline"
+                    ),
+                    "tone": "ok" if skill_state["online"] else "neutral",
+                }
+            ],
+        }
+    )
+
     return {
         "backend": "openarm_oss",
+        "status_groups": status_groups,
         "robot_live": teleop["robot_live"],
         "control_enabled": True,
         "devices": teleop["devices"],
-        "sides": teleop["sides"],
         "cameras": cameras_out,
         "camera_health": cam_health,
         "twin": twin_state,
@@ -894,37 +976,20 @@ def create_openarm_workspace_app(
         else NoAuth()
     )
 
+    class _OpenArmTwin:
+        def solve_ik(self, payload: dict[str, Any]) -> dict[str, Any]:
+            return twin_mgr.solve_ik(hub, skill_proxy, payload)
+
+        def check_fk(self, payload: dict[str, Any]) -> dict[str, Any]:
+            return twin_mgr.check_fk(hub, skill_proxy, payload)
+
     def _extra_routes(web_app: web.Application, active_auth: AuthPolicy) -> None:
         async def _dismiss_alert(request: web.Request) -> web.Response:
             require_same_origin(request, strict=active_auth.strict_origin)
             await asyncio.to_thread(_clear_runtime_alert)
             return web.json_response({"ok": True}, headers={"Cache-Control": "no-store"})
 
-        async def _solve_ik(request: web.Request) -> web.Response:
-            require_same_origin(request, strict=active_auth.strict_origin)
-            try:
-                payload = await request.json()
-                result = await asyncio.to_thread(twin_mgr.solve_ik, hub, skill_proxy, payload)
-                return web.json_response(result, headers={"Cache-Control": "no-store"})
-            except ValueError as exc:
-                return web.json_response({"error": str(exc)}, status=400)
-            except RuntimeError as exc:
-                return web.json_response({"error": str(exc)}, status=409)
-
-        async def _check_fk(request: web.Request) -> web.Response:
-            require_same_origin(request, strict=active_auth.strict_origin)
-            try:
-                payload = await request.json()
-                result = await asyncio.to_thread(twin_mgr.check_fk, hub, skill_proxy, payload)
-                return web.json_response(result, headers={"Cache-Control": "no-store"})
-            except ValueError as exc:
-                return web.json_response({"error": str(exc)}, status=400)
-            except RuntimeError as exc:
-                return web.json_response({"error": str(exc)}, status=409)
-
         web_app.router.add_post("/api/alert/dismiss", _dismiss_alert)
-        web_app.router.add_post("/api/ik/solve", _solve_ik)
-        web_app.router.add_post("/api/fk/check", _check_fk)
 
     cfg = WorkspaceConfig(
         capabilities=WorkspaceCapabilities(
@@ -959,11 +1024,18 @@ def create_openarm_workspace_app(
             with contextlib.suppress(Exception):
                 panel_app.workflow.stop()
 
+    task_lib = CollectionTaskLibrary(adapter.repo_root)
     web_app = create_workspace_app(
         cfg,
         auth=auth,
-        workflow=LocalWorkflowProvider(panel_app, on_before_stop=_stop_openarm_cpp_hook),
+        workflow=LocalWorkflowProvider(
+            panel_app,
+            task_library=task_lib,
+            on_before_stop=_stop_openarm_cpp_hook,
+        ),
         telemetry=_OpenArmTelemetry(),
+        task_library=CatalogTaskLibraryProvider(task_lib),
+        twin=_OpenArmTwin(),
         extra_routes=_extra_routes,
         on_cleanup=_cleanup,
     )
