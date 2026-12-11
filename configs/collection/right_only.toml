@@ -1,8 +1,8 @@
 schema_version = 7
-system_config = "../system/vlai_l1.toml"
+system_config = "../system/openarm.toml"
 dataset_root = "../../data/datasets-right-only"
 derivative_root = "../../data/derivatives-right-only"
-repo_id_prefix = "pengyue-polaron/vlai-l1-right"
+repo_id_prefix = "pengyue-polaron/openarm-right"
 teleoperation_sides = ["right"]
 record_camera_roles = ["wrist_right", "agent"]
 fps = 30

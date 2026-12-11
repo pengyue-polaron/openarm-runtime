@@ -1,0 +1,12 @@
+[Unit]
+Description=OpenArm stable PEAK USB CAN interface naming
+After=systemd-modules-load.service systemd-udev-settle.service
+Wants=systemd-udev-settle.service
+
+[Service]
+Type=oneshot
+ExecStart=/usr/local/sbin/openarm-can-rename @REPO_DIR@/configs/system/openarm.toml
+RemainAfterExit=yes
+
+[Install]
+WantedBy=multi-user.target

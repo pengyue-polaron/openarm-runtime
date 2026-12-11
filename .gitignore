@@ -10,3 +10,5 @@ outputs/
 data/
 
 backups/
+cpp/build/
+cpp/install/

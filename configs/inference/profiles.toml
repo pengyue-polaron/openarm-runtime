@@ -1,0 +1,69 @@
+# Declarative remote GPU inference service profiles (RTX 4090 via SSH + systemd-run).
+# Override defaults via env vars: OPENARM_INFER_SSH_HOST, OPENARM_INFER_ROOT, OPENARM_GRASPGEN_DIR.
+
+[profiles.graspgen]
+port = 8816
+unit = "openarm-graspgen-live"
+tunnel_session = "openarm-graspgen-tunnel"
+remote_dir = "${OPENARM_GRASPGEN_DIR:-~/graspgen-service}"
+protocol = "http"
+serve_cmd = '''
+export GRASPGENX_CHECKPOINT_DIR="$PWD/weights/GraspGenXModel"
+export GRASPGENX_GRIPPER_CFG_DIR="$PWD/weights/gripper_descriptions"
+exec "$PWD/GraspGenX/.venv/bin/python" "$PWD/serve_graspgenx.py" --host 127.0.0.1 --port 8816
+'''
+
+[profiles.pi0]
+port = 8808
+unit = "openarm-pi0-live"
+tunnel_session = "openarm-pi0-tunnel"
+remote_dir = "${OPENARM_INFER_ROOT:-~/openarm-inference}/pi0"
+protocol = "ws"
+serve_cmd = '''
+source bin/env.sh
+exec "$VLAI_PYTHON" bin/serve_native.py --kind pi0 --checkpoint "$VLAI_INFERENCE_ROOT/checkpoints/pi0-29999" --port 8808
+'''
+
+[profiles.unified]
+port = 8809
+unit = "openarm-unified-live"
+tunnel_session = "openarm-unified-tunnel"
+remote_dir = "${OPENARM_INFER_ROOT:-~/openarm-inference}/unified"
+protocol = "ws"
+warmup_task = "push-distance-unified"
+serve_cmd = '''
+source bin/env.sh
+exec "$VLAI_PYTHON" bin/serve_native.py --kind unified --checkpoint "$VLAI_INFERENCE_ROOT/checkpoints/unified-29999" --port 8809 --history-capacity 16384
+'''
+
+[profiles.pour]
+port = 8810
+unit = "openarm-pour-unified-live"
+tunnel_session = "openarm-pour-unified-tunnel"
+remote_dir = "${OPENARM_INFER_ROOT:-~/openarm-inference}/pour"
+protocol = "ws"
+warmup_task = "pour-mass-unified"
+sync_files = [
+  ["scripts/inference/serve_native.py", "bin/serve_native.py"],
+  ["scripts/inference/pour_env.sh", "bin/env.sh"],
+  ["configs/inference/pour_unified/features.json", "bin/features.json"],
+]
+serve_cmd = '''
+source bin/env.sh
+exec "$VLAI_PYTHON" bin/serve_native.py --kind unified --task pour_sand --features bin/features.json --checkpoint "$VLAI_INFERENCE_ROOT/checkpoints/unified-pour-29999" --port 8810 --history-capacity 16384
+'''
+
+[profiles.wipe]
+port = 8814
+unit = "openarm-wipe-unified-live"
+tunnel_session = "openarm-wipe-unified-tunnel"
+remote_dir = "${OPENARM_INFER_ROOT:-~/openarm-inference}/wipe"
+protocol = "ws"
+warmup_task = "wipe-board-unified"
+sync_files = [
+  ["configs/inference/wipe_board_unified/features.json", "bin/features.json"],
+]
+serve_cmd = '''
+source "${OPENARM_INFER_ROOT:-$HOME/openarm-inference}/unified/bin/env.sh"
+exec "$VLAI_PYTHON" "${OPENARM_INFER_ROOT:-$HOME/openarm-inference}/unified/bin/serve_native.py" --kind unified --features bin/features.json --checkpoint "$PWD/checkpoint" --port 8814 --history-capacity 16384
+'''

@@ -5,7 +5,7 @@ from __future__ import annotations
 import argparse
 from pathlib import Path
 
-from vlai_l1_runtime.control.skill_server import build_skill_service
+from openarm_runtime.control.skill_server import build_skill_service
 
 
 def main() -> None:

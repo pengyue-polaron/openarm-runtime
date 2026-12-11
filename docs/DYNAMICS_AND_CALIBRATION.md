@@ -35,7 +35,7 @@ Damiao MIT motors clamp `kd` to `[0.0, 5.0]`. Gains are tuned per arm inside har
   - Calibrated mass: **`0.3404 kg`** (Hangkai HKVL-75B + two CNC 6061 aluminum adapters + fasteners)
   - Calibrated CoM in hand frame: **`[0.0094, -0.0140, 0.0703] m`**
   - Diagonal inertia: **`[0.0018, 0.0018, 0.0018] kg·m²`**
-  - **One-flag toggle**: Setting `[ft_sensor].enabled = false` in [`configs/system/vlai_l1.toml`](../configs/system/vlai_l1.toml) automatically disables both FT data capture and right-arm `extra_payload` compensation across `just teleop`, `just policy-bimanual`, and `just collect`.
+  - **One-flag toggle**: Setting `[ft_sensor].enabled = false` in [`configs/system/openarm.toml`](../configs/system/openarm.toml) automatically disables both FT data capture and right-arm `extra_payload` compensation across `just teleop`, `just policy-bimanual`, and `just collect`.
 
 <p align="center">
   <img src="assets/openarm_oss/fig1_baseline_vs_tuned.png" alt="Dynamics and tracking Before vs After" width="100%">

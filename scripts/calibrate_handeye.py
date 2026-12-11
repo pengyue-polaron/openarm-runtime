@@ -10,7 +10,6 @@ from __future__ import annotations
 
 import argparse
 import json
-import math
 import time
 import urllib.request
 from pathlib import Path
@@ -18,14 +17,14 @@ from pathlib import Path
 import cv2
 import numpy as np
 
-from vlai_l1_runtime.control.agent_rgbd import DEFAULT_D455_INTRINSICS, capture_agent_rgbd
-from vlai_l1_runtime.control.calibration import (
+from openarm_runtime.control.agent_rgbd import DEFAULT_D455_INTRINSICS, capture_agent_rgbd
+from openarm_runtime.control.calibration import (
     CameraExtrinsics,
     CameraIntrinsics,
     HandEyeCalibration,
     solve_eye_to_hand,
 )
-from vlai_l1_runtime.control.openarm_model import OpenArmKinematics
+from openarm_runtime.control.openarm_model import OpenArmKinematics
 
 SQUARES_X = 5
 SQUARES_Y = 7
@@ -64,7 +63,7 @@ def _http_json(url: str, payload: dict | None = None) -> dict:
 
 
 def run_calibration(side: str, serial: str, skill_url: str, out_json: Path) -> None:
-    aruco_dict, board = _make_board()
+    _aruco_dict, board = _make_board()
     detector = cv2.aruco.CharucoDetector(board)
     kin = OpenArmKinematics()
 
@@ -101,7 +100,7 @@ def run_calibration(side: str, serial: str, skill_url: str, out_json: Path) -> N
     for idx, q_deg in enumerate(sweep_deg):
         res = _http_json(f"{skill_url}/api/skill/move_joints", {"side": side, "q_deg": q_deg, "speed_scale": 0.65})
         if not res.get("ok"):
-            print(f"[SKIP] pose {idx}: {res.get("reason")}")
+            print(f"[SKIP] pose {idx}: {res.get('reason')}")
             continue
         time.sleep(0.35)
         st = _http_json(f"{skill_url}/api/state")

@@ -17,16 +17,15 @@ from typing import Any
 
 import numpy as np
 import torch
+import trimesh
 import uvicorn
 from fastapi import FastAPI, HTTPException
-from pydantic import BaseModel, Field
-
 from graspgenx import get_checkpoints_version_dir, get_gripper_descriptions_assets
 from graspgenx.grasp_server import GraspGenXSampler
 from graspgenx.samplers import run_planner_on_object
-import trimesh
 from graspgenx.utils.checkpoint_io import load_model_cfg
 from graspgenx.utils.collision_filter import filter_colliding_grasps
+from pydantic import BaseModel, Field
 
 
 def _mat_to_quat_wxyz(R: np.ndarray) -> list[float]:
@@ -171,7 +170,8 @@ def create_app(gripper_name: str, planner_name: str) -> FastAPI:
     sampler = GraspGenXSampler(model_cfg, gripper_name, assets_dir=assets)
 
     gripper_dir = os.path.join(assets, "x_grippers", gripper_name)
-    desc = json.load(open(os.path.join(gripper_dir, "config.json"), encoding="utf-8"))
+    with open(os.path.join(gripper_dir, "config.json"), encoding="utf-8") as f:
+        desc = json.load(f)
     fingertip_xyz = [float(v) for v in desc.get("fingertip", [0.0, 0.0, 0.1034])]
     surf_pts = None
     for mesh_name in ("coll_mesh.obj", "mesh.obj", "gripper.obj"):
@@ -251,7 +251,7 @@ def create_app(gripper_name: str, planner_name: str) -> FastAPI:
                 "candidates": [],
                 "num_raw": 0,
                 "num_collision_free": 0,
-                "object_points": int(len(obj_pc)),
+                "object_points": len(obj_pc),
                 "infer_ms": round((time.monotonic() - t0) * 1000.0, 1),
             }
 
@@ -288,10 +288,10 @@ def create_app(gripper_name: str, planner_name: str) -> FastAPI:
             "ok": True,
             "model": "GraspGen-X",
             "gripper": gripper_name,
-            "object_points": int(len(obj_pc)),
+            "object_points": len(obj_pc),
             "object_centroid_cam": [round(float(v), 4) for v in np.mean(obj_pc, axis=0)],
             "num_raw": int(num_raw),
-            "num_collision_free": int(len(grasps_np)),
+            "num_collision_free": len(grasps_np),
             "candidates": candidates,
             "infer_ms": round((time.monotonic() - t0) * 1000.0, 1),
         }

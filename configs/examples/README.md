@@ -4,12 +4,12 @@ This directory provides clean, hardware-agnostic templates for adapting **OpenAr
 
 | File | Purpose | Reference station file |
 |---|---|---|
-| [`station.example.toml`](station.example.toml) | CAN FD endpoints, cameras, optional HKVL-75B F/T sensor, optional scale, IPC & Web UI ports | [`configs/system/vlai_l1.toml`](../system/vlai_l1.toml) |
+| [`station.example.toml`](station.example.toml) | CAN FD endpoints, cameras, optional HKVL-75B F/T sensor, optional scale, IPC & Web UI ports | [`configs/system/openarm.toml`](../system/openarm.toml) |
 | [`collection.example.toml`](collection.example.toml) | Synchronized 30 Hz LeRobot v3.0/v2.1 dataset collection contract | [`configs/collection/default.toml`](../collection/default.toml) |
 
 ## Adapting to Your Station
 
-1. **Copy the templates** to `configs/system/` and `configs/collection/` (or edit the reference `vlai_l1.toml` directly on a single-station host).
+1. **Copy the templates** to `configs/system/` and `configs/collection/` (or edit the reference `openarm.toml` directly on a single-station host).
 2. **Bind USB CAN adapters by physical port**: Run `udevadm info -q path -n /sys/class/net/can0` (or inspect `/sys/class/net/can*/device`) to fill in each adapter's `parentdev` so CAN buses never swap after reboot.
 3. **Configure cameras**: Replace `<REALSENSE_SERIAL>` and `video_index` values with your attached RealSense D405 / D455 (or V4L2 UVC) cameras.
 4. **Toggle F/T sensor & payload compensation**:

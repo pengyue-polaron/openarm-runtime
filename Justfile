@@ -4,14 +4,16 @@ set quiet
 repo := justfile_directory()
 vpy := repo + "/.venv/bin/python"
 uv := env("UV_BIN", "uv")
-system_config := repo + "/configs/system/vlai_l1.toml"
-openarm_root := env("OPENARM_OSS_ROOT", env("HOME") + "/openarm-oss")
-openarm_bin := openarm_root + "/install/bin/openarm_unified_150hz"
-openarm_bringup := openarm_root + "/install/bin/bringup_can_150hz.sh"
+system_config := repo + "/configs/system/openarm.toml"
+cpp_src := repo + "/cpp/openarm_unified_150hz"
+cpp_build := repo + "/cpp/build/openarm_unified_150hz"
+cpp_prefix := repo + "/cpp/install"
+openarm_bin := env("OPENARM_BIN", cpp_prefix + "/bin/openarm_unified_150hz")
+openarm_bringup := env("OPENARM_BRINGUP", cpp_prefix + "/bin/bringup_can_150hz.sh")
 openarm_config := repo + "/configs/openarm/calibrated_openarm_params.json"
-vl1s_sock := "/run/vlai-l1/teleop-state.sock"
-openarm_ctrl_sock := "/run/vlai-l1/openarm-control.sock"
-openarm_policy_sock := "/run/vlai-l1/openarm-policy.sock"
+vl1s_sock := "/run/openarm/teleop-state.sock"
+openarm_ctrl_sock := "/run/openarm/openarm-control.sock"
+openarm_policy_sock := "/run/openarm/openarm-policy.sock"
 
 default:
     @just --list
@@ -20,22 +22,22 @@ default:
 
 # Bring up 4-bus CAN FD (1M/5M, USB-ID verified) and probe 32/32 MIT+DISABLED.
 up:
-    sudo install -d -m 0777 /run/vlai-l1
+    sudo install -d -m 0777 /run/openarm
     {{ openarm_bringup }}
     sudo {{ openarm_bin }} --config {{ openarm_config }} --side both --mode teleop --probe-only
 
 # Passive read-only 4-arm status check (never enables motors).
 probe:
-    sudo install -d -m 0777 /run/vlai-l1
+    sudo install -d -m 0777 /run/openarm
     sudo {{ openarm_bin }} --config {{ openarm_config }} --side both --mode teleop --probe-only
 
 # Start 150 Hz bimanual teleop (desk-safe homing + graceful 4-stage park + 100 Hz VL1S).
-# Right-arm FT payload compensation automatically follows `[ft_sensor].enabled` in vlai_l1.toml.
+# Right-arm FT payload compensation automatically follows `[ft_sensor].enabled` in openarm.toml.
 teleop side="both" *args:
     #!/usr/bin/env bash
     set -euo pipefail
-    ft_flag="$({{ vpy }} -c 'from pathlib import Path; from vlai_l1_runtime.configuration import load_system_config; print("" if load_system_config(Path("{{ system_config }}")).ft_sensor.enabled else "--no-right-ft")')"
-    sudo install -d -m 0777 /run/vlai-l1
+    ft_flag="$({{ vpy }} -c 'from pathlib import Path; from openarm_runtime.configuration import load_system_config; print("" if load_system_config(Path("{{ system_config }}")).ft_sensor.enabled else "--no-right-ft")')"
+    sudo install -d -m 0777 /run/openarm
     {{ openarm_bringup }}
     # shellcheck disable=SC2086
     sudo {{ openarm_bin }} --config {{ openarm_config }} --side "{{ side }}" --mode teleop \
@@ -53,8 +55,8 @@ teleop-right *args:
 policy-bimanual *args:
     #!/usr/bin/env bash
     set -euo pipefail
-    ft_flag="$({{ vpy }} -c 'from pathlib import Path; from vlai_l1_runtime.configuration import load_system_config; print("" if load_system_config(Path("{{ system_config }}")).ft_sensor.enabled else "--no-right-ft")')"
-    sudo install -d -m 0777 /run/vlai-l1
+    ft_flag="$({{ vpy }} -c 'from pathlib import Path; from openarm_runtime.configuration import load_system_config; print("" if load_system_config(Path("{{ system_config }}")).ft_sensor.enabled else "--no-right-ft")')"
+    sudo install -d -m 0777 /run/openarm
     {{ openarm_bringup }}
     # shellcheck disable=SC2086
     sudo {{ openarm_bin }} --config {{ openarm_config }} --side both --mode policy-exec \
@@ -96,22 +98,24 @@ stop:
 oss-build:
     #!/usr/bin/env bash
     set -euo pipefail
-    set +u
-    source /opt/ros/humble/setup.bash
-    set -u
-    cmake -S {{ openarm_root }}/src/openarm_unified_150hz \
-          -B {{ openarm_root }}/build/openarm_unified_150hz \
-          -DCMAKE_PREFIX_PATH="{{ openarm_root }}/install;/opt/ros/humble" \
-          -DCMAKE_INSTALL_PREFIX="{{ openarm_root }}/install" \
+    if [[ -f /opt/ros/humble/setup.bash ]]; then
+        set +u
+        source /opt/ros/humble/setup.bash
+        set -u
+    fi
+    cmake -S {{ cpp_src }} \
+          -B {{ cpp_build }} \
+          -DCMAKE_PREFIX_PATH="{{ cpp_prefix }};${OPENARM_OSS_ROOT:-$HOME/openarm-oss}/install;/opt/ros/humble" \
+          -DCMAKE_INSTALL_PREFIX="{{ cpp_prefix }}" \
           -DCMAKE_BUILD_TYPE=Release
-    cmake --build {{ openarm_root }}/build/openarm_unified_150hz -j"$(nproc)"
-    cmake --install {{ openarm_root }}/build/openarm_unified_150hz
+    cmake --build {{ cpp_build }} -j"$(nproc)"
+    cmake --install {{ cpp_build }}
 
 # Offline verification: C++ CTest, --check-only (FT on/off), and zero-X-Air ldd audit.
 oss-check:
     #!/usr/bin/env bash
     set -euo pipefail
-    ctest --test-dir {{ openarm_root }}/build/openarm_unified_150hz --output-on-failure
+    ctest --test-dir {{ cpp_build }} --output-on-failure
     {{ openarm_bin }} --config {{ openarm_config }} --side both --mode teleop --check-only
     {{ openarm_bin }} --config {{ openarm_config }} --side both --mode teleop --no-right-ft --check-only
     echo "=== ZERO-X-AIR LDD AUDIT ==="
@@ -124,27 +128,27 @@ oss-check:
 # === Sim2Real / Real2Sim Digital Twin & Agent Skill Server ===
 
 sim *args:
-    {{ vpy }} -m vlai_l1_runtime.cli sim {{ args }}
+    {{ vpy }} -m openarm_runtime.cli sim {{ args }}
 
 sim-mirror *args:
-    {{ vpy }} -m vlai_l1_runtime.cli sim-mirror {{ args }}
+    {{ vpy }} -m openarm_runtime.cli sim-mirror {{ args }}
 
 skill-server backend="sim" *args:
-    {{ vpy }} -m vlai_l1_runtime.cli skill-server --backend "{{ backend }}" {{ args }}
+    {{ vpy }} -m openarm_runtime.cli skill-server --backend "{{ backend }}" {{ args }}
 
 skill-mcp *args:
-    {{ vpy }} -m vlai_l1_runtime.cli skill-mcp {{ args }}
+    {{ vpy }} -m openarm_runtime.cli skill-mcp {{ args }}
 
 # === Remote 4090 Inference Lifecycle (Auto Start / Auto Stop) ===
 
 infer-status *args:
-    {{ vpy }} -m vlai_l1_runtime.cli infer status {{ args }}
+    {{ vpy }} -m openarm_runtime.cli infer status {{ args }}
 
 infer-start profile="unified" *args:
-    {{ vpy }} -m vlai_l1_runtime.cli infer start "{{ profile }}" {{ args }}
+    {{ vpy }} -m openarm_runtime.cli infer start "{{ profile }}" {{ args }}
 
 infer-stop profile="all":
-    {{ vpy }} -m vlai_l1_runtime.cli infer stop "{{ profile }}"
+    {{ vpy }} -m openarm_runtime.cli infer stop "{{ profile }}"
 
 # Capture live agent-only D455 RGB-D -> 4090 GraspGen-X -> Sim IK/collision check (no robot motion)
 graspgen-check *args:
@@ -155,34 +159,34 @@ calibrate-handeye *args:
     {{ vpy }} scripts/calibrate_handeye.py {{ args }}
 
 infer-run profile *cmd:
-    {{ vpy }} -m vlai_l1_runtime.cli infer run "{{ profile }}" -- {{ cmd }}
+    {{ vpy }} -m openarm_runtime.cli infer run "{{ profile }}" -- {{ cmd }}
 
 # === Web Workspace, Cameras & Data Collection ===
 
 panel:
-    {{ vpy }} -m vlai_l1_runtime.cli panel
+    {{ vpy }} -m openarm_runtime.cli panel
 
 panel-right:
-    {{ vpy }} -m vlai_l1_runtime.cli panel --side right
+    {{ vpy }} -m openarm_runtime.cli panel --side right
 
 cameras action="start":
     {{ repo }}/scripts/camera_service.sh "{{ action }}"
 
 camera-check samples="30" timeout="0.25":
     {{ repo }}/scripts/camera_service.sh start
-    {{ vpy }} -m vlai_l1_runtime.cli camera-check --config {{ system_config }} --samples "{{ samples }}" --timeout "{{ timeout }}"
+    {{ vpy }} -m openarm_runtime.cli camera-check --config {{ system_config }} --samples "{{ samples }}" --timeout "{{ timeout }}"
 
 hardware *args:
-    {{ vpy }} -m vlai_l1_runtime.cli hardware {{ args }}
+    {{ vpy }} -m openarm_runtime.cli hardware {{ args }}
 
 hardware-right *args:
-    {{ vpy }} -m vlai_l1_runtime.cli hardware --side right {{ args }}
+    {{ vpy }} -m openarm_runtime.cli hardware --side right {{ args }}
 
 reset:
-    {{ vpy }} -m vlai_l1_runtime.cli reset
+    {{ vpy }} -m openarm_runtime.cli reset
 
 reset-right:
-    {{ vpy }} -m vlai_l1_runtime.cli reset --side right
+    {{ vpy }} -m openarm_runtime.cli reset --side right
 
 collect experiment task:
     {{ repo }}/scripts/collect.sh --task "{{ task }}" "{{ experiment }}"
@@ -191,16 +195,16 @@ collect-right experiment task:
     {{ repo }}/scripts/collect.sh --side right --task "{{ task }}" "{{ experiment }}"
 
 dataset-doctor experiment *args:
-    {{ vpy }} -m vlai_l1_runtime.cli dataset doctor "{{ experiment }}" {{ args }}
+    {{ vpy }} -m openarm_runtime.cli dataset doctor "{{ experiment }}" {{ args }}
 
 dataset-doctor-right experiment *args:
-    {{ vpy }} -m vlai_l1_runtime.cli dataset doctor --side right "{{ experiment }}" {{ args }}
+    {{ vpy }} -m openarm_runtime.cli dataset doctor --side right "{{ experiment }}" {{ args }}
 
 export-v21 experiment *args:
-    {{ vpy }} -m vlai_l1_runtime.cli dataset export-v21 "{{ experiment }}" {{ args }}
+    {{ vpy }} -m openarm_runtime.cli dataset export-v21 "{{ experiment }}" {{ args }}
 
 export-v21-right experiment *args:
-    {{ vpy }} -m vlai_l1_runtime.cli dataset export-v21 --side right "{{ experiment }}" {{ args }}
+    {{ vpy }} -m openarm_runtime.cli dataset export-v21 --side right "{{ experiment }}" {{ args }}
 
 # === Code Quality ===
 

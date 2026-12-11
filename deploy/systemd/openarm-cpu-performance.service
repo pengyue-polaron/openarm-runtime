@@ -1,0 +1,12 @@
+[Unit]
+Description=OpenArm CPU performance governor
+After=nvpmodel.service
+
+[Service]
+Type=oneshot
+ExecStart=/usr/local/sbin/openarm-cpu-performance start
+ExecStop=/usr/local/sbin/openarm-cpu-performance stop
+RemainAfterExit=yes
+
+[Install]
+WantedBy=multi-user.target

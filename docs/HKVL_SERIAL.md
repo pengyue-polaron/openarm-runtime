@@ -7,7 +7,7 @@ script configures 8N1. Verify device settings if CRC decoding fails. Use the ded
 `/dev/serial/by-id/` path, and close other serial clients before capture.
 
 ```bash
-PYTHONPATH=src .venv/bin/python -m vlai_l1_runtime.hkvl_serial \
+PYTHONPATH=src .venv/bin/python -m openarm_runtime.hkvl_serial \
   --port /dev/ttyUSB0 --baudrate 1000000 \
   --output-prefix data/temporary/hkvl_trial --duration 10
 ```

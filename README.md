@@ -105,4 +105,4 @@ just skill-server sim     # Or `just skill-server real --real-mirror` / `just sk
 | [`docs/DATASETS.md`](docs/DATASETS.md) | LeRobot v3.0 / v2.1 dataset schema & validation |
 | [`configs/examples/`](configs/examples/README.md) | Portable station & collection config templates |
 | `configs/openarm/` · `configs/sim/` | `calibrated_openarm_params.json`, `openarm_v10.urdf`, MuJoCo station MJCF |
-| `src/vlai_l1_runtime/` | Runtime package (original module & `/run/vlai-l1/` socket names kept for compatibility) |
+| `src/openarm_runtime/` | Runtime package (original module & `/run/openarm/` socket names kept for compatibility) |

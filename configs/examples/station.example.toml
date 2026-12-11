@@ -107,7 +107,7 @@ startup_timeout_s = 3.0
 [teleoperation]
 provider = "openarm_oss"
 state_protocol_version = 1
-state_socket_path = "/run/vlai-l1/teleop-state.sock"
+state_socket_path = "/run/openarm/teleop-state.sock"
 max_side_skew_s = 0.05
 rt_priority = 20
 startup_timeout_s = 45.0
@@ -124,6 +124,6 @@ port = 8088
 fps = 10
 jpeg_quality = 80
 max_age_s = 0.5
-bridge_socket_path = "/run/vlai-l1/camera-bridge.sock"
+bridge_socket_path = "/run/openarm/camera-bridge.sock"
 startup_timeout_s = 5.0
 shutdown_timeout_s = 5.0

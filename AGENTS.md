@@ -1,6 +1,6 @@
-# VLAI L1 Runtime
+# OpenArm Runtime
 
-Jetson source root: /home/nvidia/vlai-l1-runtime.
+Repository root: `openarm-runtime`.
 This is the only default AI instruction document. Consult README.md or relevant
 code when needed; do not routinely load historical notes or archived guides.
 

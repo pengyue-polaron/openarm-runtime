@@ -1,7 +1,7 @@
 [project]
-name = "vlai-l1-runtime"
+name = "openarm-runtime"
 version = "0.1.0"
-description = "Hardware contracts and runtime composition for the VLAI L1"
+description = "Hardware contracts and runtime composition for the OpenArm"
 readme = "README.md"
 requires-python = ">=3.10"
 license = "Apache-2.0"
@@ -39,7 +39,7 @@ sim = [
 ]
 
 [project.scripts]
-vlai-l1 = "vlai_l1_runtime.cli:main"
+openarm-runtime = "openarm_runtime.cli:main"
 
 [build-system]
 requires = ["setuptools>=77"]
@@ -49,7 +49,7 @@ build-backend = "setuptools.build_meta"
 where = ["src"]
 
 [tool.setuptools.package-data]
-vlai_l1_runtime = ["py.typed"]
+openarm_runtime = ["py.typed"]
 
 [tool.uv.sources]
 embodied-ops = { path = "external/embodied-ops", editable = true }

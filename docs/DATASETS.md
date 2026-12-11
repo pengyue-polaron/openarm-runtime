@@ -60,8 +60,8 @@ just export-v21 EXPERIMENT --json
 ```
 
 For right-only CLI selection, use
-`vlai-l1 dataset doctor --side right EXPERIMENT` or
-`vlai-l1 dataset export-v21 --side right EXPERIMENT`.
+`openarm-runtime dataset doctor --side right EXPERIMENT` or
+`openarm-runtime dataset export-v21 --side right EXPERIMENT`.
 These operations inspect local artifacts without opening robot/camera devices.
 
 Doctor checks configuration/schema, feature/task consistency, contiguous frame

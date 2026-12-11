@@ -3,7 +3,7 @@ set -euo pipefail
 
 ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 PYTHON="${ROOT}/.venv/bin/python"
-CONFIG="${ROOT}/configs/system/vlai_l1.toml"
+CONFIG="${ROOT}/configs/system/openarm.toml"
 ACTION="${1:-start}"
 
 if [[ ! -x "${PYTHON}" ]]; then
@@ -18,7 +18,7 @@ case "${ACTION}" in
 import sys
 from pathlib import Path
 
-from vlai_l1_runtime.configuration import load_system_config
+from openarm_runtime.configuration import load_system_config
 
 print(load_system_config(Path(sys.argv[1])).camera_preview.bridge_socket_path.parent)
 PY
@@ -32,5 +32,5 @@ PY
     ;;
 esac
 
-exec "${PYTHON}" -m vlai_l1_runtime.cli camera-service \
+exec "${PYTHON}" -m openarm_runtime.cli camera-service \
   --config "${CONFIG}" "${ACTION}"

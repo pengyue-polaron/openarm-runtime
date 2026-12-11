@@ -61,7 +61,7 @@ Both binary STL exports are in millimetres and verified watertight. CNC-machined
 
 ## Runtime Configuration, Serial & Calibration
 
-- **Enable / disable in runtime**: Configured under `[ft_sensor]` in [`configs/system/vlai_l1.toml`](../../configs/system/vlai_l1.toml) (see [`configs/examples/station.example.toml`](../../configs/examples/station.example.toml) for a clean template). Setting `[ft_sensor].enabled = false` automatically turns off both FT recording and right-arm 340 g KDL payload compensation across `just teleop`, `just policy-bimanual`, and `just collect`.
+- **Enable / disable in runtime**: Configured under `[ft_sensor]` in [`configs/system/openarm.toml`](../../configs/system/openarm.toml) (see [`configs/examples/station.example.toml`](../../configs/examples/station.example.toml) for a clean template). Setting `[ft_sensor].enabled = false` automatically turns off both FT recording and right-arm 340 g KDL payload compensation across `just teleop`, `just policy-bimanual`, and `just collect`.
 - **Serial protocol & standalone capture**: See [`docs/HKVL_SERIAL.md`](../../docs/HKVL_SERIAL.md) for the 28-byte binary frame format (`53 54` + 6×float32 + CRC16/MODBUS) and standalone CLI test command.
 - **Kinematics & gravity compensation**:
   - The inline stack adds **+51.5 mm** (6.0 + 31.5 + 14.0 mm) along `link7` local Z relative to the stock OpenArm v1.0 URDF `link7 -> hand` offset (+100.1 mm → nominal +151.6 mm). Update TCP / D405 hand-eye calibration (`configs/calibration/hand_eye.json`) after mounting or removing the sensor.

@@ -1,0 +1,19 @@
+[Unit]
+Description=OpenArm OpenArm OSS Web Workspace (:8766)
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+User=@USER@
+Group=@GROUP@
+WorkingDirectory=@REPO_DIR@
+Environment=PYTHONUNBUFFERED=1
+Environment=MUJOCO_GL=egl
+Environment=PATH=@HOME@/.local/bin:/usr/local/bin:/usr/bin:/bin
+ExecStart=@REPO_DIR@/.venv/bin/python -m openarm_runtime.cli panel
+Restart=on-failure
+RestartSec=2
+
+[Install]
+WantedBy=multi-user.target
