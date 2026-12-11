@@ -111,6 +111,8 @@ class L1OperatorPanelAdapter:
         workflows = order_workflow_forms(
             [
                 *workflows,
+                _teleop_workflow(),
+                _skill_server_workflow(),
                 _inference_workflow(prompt_catalogs),
                 _validate_workflow(collection_options, config_reference),
             ]
@@ -195,78 +197,15 @@ class L1OperatorPanelAdapter:
                 f"teleop:{side}",
                 ("bash", "-euo", "pipefail", "-c", cmd_line),
             )
+        if workflow == "skill-server":
+            backend = str(values.get("backend", "sim")).strip().lower()
+            if backend not in {"sim", "real"}:
+                raise ValueError("skill-server backend must be sim or real")
+            return self._build_skill_server_launch("skill-server", backend)
         if workflow == "control-sim":
-            return WorkflowLaunch(
-                "control-sim",
-                "3d-control:sim",
-                (
-                    sys.executable,
-                    "-u",
-                    "-m",
-                    "openarm_runtime.cli",
-                    "skill-server",
-                    "--backend",
-                    "sim",
-                ),
-            )
+            return self._build_skill_server_launch("control-sim", "sim")
         if workflow == "control-real":
-            from .configuration import load_system_config
-            from .teleoperation.openarm_oss import (
-                DEFAULT_OPENARM_BIN,
-                DEFAULT_OPENARM_BRINGUP,
-                DEFAULT_OPENARM_CONFIG,
-            )
-
-            sys_cfg = load_system_config(self.collection_config.system.path)
-            ft_flag = "" if sys_cfg.ft_sensor.enabled else " --no-right-ft"
-            repo_root = Path(__file__).resolve().parents[2]
-            cmd_line = f"""
-set -euo pipefail
-cd {shlex.quote(str(repo_root))}
-[[ -d /run/openarm && -w /run/openarm ]] || sudo install -d -m 0777 /run/openarm
-{DEFAULT_OPENARM_BRINGUP}
-RUN_PREFIX=()
-if [[ "$EUID" -ne 0 ]] && [[ "$(ulimit -r 2>/dev/null || echo 0)" -lt {sys_cfg.teleoperation.rt_priority} ]] && sudo -n true 2>/dev/null; then
-  RUN_PREFIX=(sudo)
-fi
-"${{RUN_PREFIX[@]}}" stdbuf -oL -eL {DEFAULT_OPENARM_BIN} \
-  --config {DEFAULT_OPENARM_CONFIG} \
-  --side both --mode policy-exec \
-  --home-first --park-on-exit{ft_flag} \
-  --policy-socket /run/openarm/openarm-policy.sock \
-  --vl1s-socket {sys_cfg.teleoperation.state_socket_path} \
-  --control-socket /run/openarm/openarm-control.sock \
-  --rt-priority {sys_cfg.teleoperation.rt_priority} &
-OPENARM_WRAP_PID=$!
-SKILL_PID=""
-cleanup() {{
-  trap - INT TERM
-  if [ -n "$SKILL_PID" ]; then kill -TERM "$SKILL_PID" 2>/dev/null || true; fi
-  pkill -INT -f "^{DEFAULT_OPENARM_BIN}([[:space:]]|$)" 2>/dev/null || sudo -n pkill -INT -f "^{DEFAULT_OPENARM_BIN}([[:space:]]|$)" 2>/dev/null || true
-  wait "$OPENARM_WRAP_PID" 2>/dev/null || true
-  if [ -n "$SKILL_PID" ]; then wait "$SKILL_PID" 2>/dev/null || true; fi
-}}
-trap cleanup INT TERM
-for _ in $(seq 1 120); do
-  if ! kill -0 "$OPENARM_WRAP_PID" 2>/dev/null; then
-    echo "[FAIL] openarm_unified_150hz exited during startup" >&2
-    exit 1
-  fi
-  if [ -S /run/openarm/openarm-policy.sock ]; then
-    break
-  fi
-  sleep 0.2
-done
-{sys.executable} -u -m openarm_runtime.cli skill-server --backend real &
-SKILL_PID=$!
-wait -n "$OPENARM_WRAP_PID" "$SKILL_PID" || true
-cleanup
-"""
-            return WorkflowLaunch(
-                "control-real",
-                "3d-control:real",
-                ("bash", "-c", cmd_line),
-            )
+            return self._build_skill_server_launch("control-real", "real")
         if workflow == "inference":
             allowed_keys = {"weights", "task", "mode"}
             unknown = set(values) - allowed_keys
@@ -452,6 +391,79 @@ cleanup
                 experiment_options.append(option(experiment, experiment, depends_value=reference))
         return collection_options, experiment_options
 
+    def _build_skill_server_launch(self, workflow: str, backend: str) -> WorkflowLaunch:
+        if backend == "sim":
+            return WorkflowLaunch(
+                workflow,
+                f"{workflow}:sim",
+                (
+                    sys.executable,
+                    "-u",
+                    "-m",
+                    "openarm_runtime.cli",
+                    "skill-server",
+                    "--backend",
+                    "sim",
+                ),
+            )
+        from .configuration import load_system_config
+        from .teleoperation.openarm_oss import (
+            DEFAULT_OPENARM_BIN,
+            DEFAULT_OPENARM_BRINGUP,
+            DEFAULT_OPENARM_CONFIG,
+        )
+
+        sys_cfg = load_system_config(self.collection_config.system.path)
+        ft_flag = "" if sys_cfg.ft_sensor.enabled else " --no-right-ft"
+        repo_root = Path(__file__).resolve().parents[2]
+        cmd_line = f"""
+set -euo pipefail
+cd {shlex.quote(str(repo_root))}
+[[ -d /run/openarm && -w /run/openarm ]] || sudo install -d -m 0777 /run/openarm
+{DEFAULT_OPENARM_BRINGUP}
+RUN_PREFIX=()
+if [[ "$EUID" -ne 0 ]] && [[ "$(ulimit -r 2>/dev/null || echo 0)" -lt {sys_cfg.teleoperation.rt_priority} ]] && sudo -n true 2>/dev/null; then
+  RUN_PREFIX=(sudo)
+fi
+"${{RUN_PREFIX[@]}}" stdbuf -oL -eL {DEFAULT_OPENARM_BIN} \
+  --config {DEFAULT_OPENARM_CONFIG} \
+  --side both --mode policy-exec \
+  --home-first --park-on-exit{ft_flag} \
+  --policy-socket /run/openarm/openarm-policy.sock \
+  --vl1s-socket {sys_cfg.teleoperation.state_socket_path} \
+  --control-socket /run/openarm/openarm-control.sock \
+  --rt-priority {sys_cfg.teleoperation.rt_priority} &
+OPENARM_WRAP_PID=$!
+SKILL_PID=""
+cleanup() {{
+  trap - INT TERM
+  if [ -n "$SKILL_PID" ]; then kill -TERM "$SKILL_PID" 2>/dev/null || true; fi
+  pkill -INT -f "^{DEFAULT_OPENARM_BIN}([[:space:]]|$)" 2>/dev/null || sudo -n pkill -INT -f "^{DEFAULT_OPENARM_BIN}([[:space:]]|$)" 2>/dev/null || true
+  wait "$OPENARM_WRAP_PID" 2>/dev/null || true
+  if [ -n "$SKILL_PID" ]; then wait "$SKILL_PID" 2>/dev/null || true; fi
+}}
+trap cleanup INT TERM
+for _ in $(seq 1 120); do
+  if ! kill -0 "$OPENARM_WRAP_PID" 2>/dev/null; then
+    echo "[FAIL] openarm_unified_150hz exited during startup" >&2
+    exit 1
+  fi
+  if [ -S /run/openarm/openarm-policy.sock ]; then
+    break
+  fi
+  sleep 0.2
+done
+{sys.executable} -u -m openarm_runtime.cli skill-server --backend real &
+SKILL_PID=$!
+wait -n "$OPENARM_WRAP_PID" "$SKILL_PID" || true
+cleanup
+"""
+        return WorkflowLaunch(
+            workflow,
+            f"{workflow}:real",
+            ("bash", "-c", cmd_line),
+        )
+
     def _selected_collection_config(self, value: Any):
         reference = _text(value, "config")
         candidate = (self.repo_root / reference).resolve()
@@ -464,6 +476,53 @@ cleanup
         if config.repo_root != self.repo_root:
             raise ValueError("panel repo_root does not own the collection config")
         return config
+
+
+def _teleop_workflow() -> dict[str, Any]:
+    return {
+        "id": "teleop",
+        "label": "Teleop",
+        "eyebrow": "TELEOPERATION",
+        "title": "Run live teleoperation",
+        "description": "Home leader/follower pairs and start 150 Hz teleoperation without recording.",
+        "submit_label": "Start teleop",
+        "tone": "danger",
+        "confirm": "This moves the selected leader/follower arm pair(s). Confirm the workspace is clear?",
+        "fields": [
+            select_field(
+                "side",
+                "Arm pair",
+                [
+                    option("both", "Both arms"),
+                    option("left", "Left arm"),
+                    option("right", "Right arm"),
+                ],
+                default="both",
+            )
+        ],
+    }
+
+
+def _skill_server_workflow() -> dict[str, Any]:
+    return {
+        "id": "skill-server",
+        "label": "Skill Server",
+        "eyebrow": "CONTROL",
+        "title": "Start OpenArm Skill Server",
+        "description": "Start the HTTP Skill Server (sim or real policy-exec) for 3D View execution and Skills.",
+        "submit_label": "Start Skill Server",
+        "fields": [
+            select_field(
+                "backend",
+                "Backend",
+                [
+                    option("sim", "Sim (dry-run)"),
+                    option("real", "Real robot"),
+                ],
+                default="sim",
+            )
+        ],
+    }
 
 
 def _inference_workflow(prompt_catalogs: tuple[TaskCatalog, ...]) -> dict[str, Any]:

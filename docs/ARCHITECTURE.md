@@ -3,7 +3,7 @@
 `openarm-runtime` is the composition root for the 4-arm OpenArm v1.0 / v1.1
 bimanual station. It pairs a **150 Hz C++17 SocketCAN FD real-time core** with
 thin Python adapters built on the shared zero-dependency
-[`embodied-ops`](../external/embodied-ops/docs/ARCHITECTURE.md) (`>=0.13`) core.
+[`embodied-ops`](https://github.com/pengyue-polaron/embodied-ops) (`>=0.14.2`, installed from PyPI) core.
 
 ## Layered Overview
 
