@@ -5,7 +5,7 @@ from __future__ import annotations
 import argparse
 from typing import Any, TextIO
 
-from embodied_ops.skills import MCP_PROTOCOL_VERSION, SkillMcpBridge
+from embodied_ops.skills import MCP_PROTOCOL_VERSION, SkillMcpBridge, run_skill_mcp_stdio
 
 from .skill_server import OpenArmSkillService, build_skill_service
 
@@ -57,10 +57,17 @@ def serve_mcp_stdio(
     backend: str = "dryrun",
     skill_url: str | None = None,
 ) -> int:
-    service = None if skill_url else build_skill_service(backend)
+    if skill_url:
+        return run_skill_mcp_stdio(
+            default_url=skill_url,
+            server_name="openarm-robot-skills",
+            server_version="1.2.0",
+            argv=["--skill-url", skill_url],
+        )
+    service = build_skill_service(backend)
     server: OpenArmMcpServer | None = None
     try:
-        server = OpenArmMcpServer(service=service, skill_url=skill_url)
+        server = OpenArmMcpServer(service=service)
         server.serve_stdio()
     finally:
         if server is not None:

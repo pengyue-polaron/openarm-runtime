@@ -16,7 +16,7 @@ classifiers = [
     "Typing :: Typed",
 ]
 dependencies = [
-    "embodied-ops[lerobot-dataset,web]>=0.14.4,<0.15",
+    "embodied-ops[lerobot-dataset,web]>=0.15.0,<0.16",
 ]
 
 [project.optional-dependencies]

@@ -750,9 +750,10 @@ def run_with_profile(
     command: Sequence[str],
     *,
     warmup: bool = True,
+    always_stop: bool = False,
     repo_root: Path = _REPO_ROOT,
 ) -> int:
-    """Start 4090 profile, run `command`, and always stop the 4090 service + tunnel when done."""
+    """Start 4090 profile if needed, run `command`, and stop only owned resources on exit."""
     if not command:
         raise ValueError("infer-run requires a command to execute after '--'")
     child: subprocess.Popen[bytes] | None = None
@@ -763,7 +764,9 @@ def run_with_profile(
 
     prev_int = signal.getsignal(signal.SIGINT)
     prev_term = signal.getsignal(signal.SIGTERM)
-    with RemoteInferenceLease(profile_name, warmup=warmup, always_stop=True, repo_root=repo_root):
+    with RemoteInferenceLease(
+        profile_name, warmup=warmup, always_stop=always_stop, repo_root=repo_root
+    ):
         signal.signal(signal.SIGINT, _forward_sig)
         signal.signal(signal.SIGTERM, _forward_sig)
         try:

@@ -1,11 +1,13 @@
-# OpenArm Runtime
+<h1 align="center">OpenArm Runtime</h1>
 
-Open-source **150 Hz** bimanual control, dynamics & F/T payload calibration, inline wrist F/T sensor kit, 3D digital twin, and LeRobot / VLA runtime for **OpenArm v1.0 / v1.1** (zero closed-source SDK dependencies).
+<p align="center">
+  Native real-time bimanual control, dynamics calibration, open-source wrist hardware kits, and embodied-ops workflows for OpenArm.
+</p>
 
-<p>
+<p align="center">
   <a href="https://github.com/enactic/openarm_hardware"><img alt="OpenArm v1.0 / v1.1" src="https://img.shields.io/badge/OpenArm-v1.0_%2F_v1.1-1F4E79"></a>
   <img alt="C++17 · Python 3.12" src="https://img.shields.io/badge/Stack-C%2B%2B17_%C2%B7_Python_3.12-2C5E8A">
-  <img alt="SocketCAN FD 150 Hz" src="https://img.shields.io/badge/Bus-SocketCAN_FD_150_Hz-2E7D6B">
+  <img alt="SocketCAN FD" src="https://img.shields.io/badge/Bus-SocketCAN_FD-2E7D6B">
   <a href="https://huggingface.co/docs/lerobot/index"><img alt="LeRobotDataset v3.0 | v2.1" src="https://img.shields.io/badge/LeRobotDataset-v3.0_%7C_v2.1-4A5568"></a>
 </p>
 
@@ -13,16 +15,17 @@ Open-source **150 Hz** bimanual control, dynamics & F/T payload calibration, inl
   <img src="docs/assets/openarm_oss/openarm_station_hero.png" alt="OpenArm Runtime bimanual station" width="88%">
 </p>
 
-- **150 Hz C++17 SocketCAN FD Control**: 4 arms (32 Damiao MIT motors), `4.94 ms` p50 RTT, **0 CAN overruns**, calibrated KDL gravity / RNE / friction feedforward, fault-isolated soft-landing, **3.5× lower J1–J7 RMS**, **6× lower hover jitter**, and **98%** usable gripper stroke.
-- **Open-Source Wrist Hardware Kits**: Inline CNC **Hangkai HKVL-75B** F/T sensor adapters (`340 g` calibrated payload + `1 Mbps` RS-485), 4×M3 sandwiched fixed-31° **RealSense D405** mount (solid `26×26 mm` neck clearing the CNC gripper arch), and drop-in **Hybrid UMI Fin-Ray TPU 95A** compliant gripper jaws.
-- **Unified Web Workspace & 3D Twin**: Browser workspace (`:8766`, powered by PyPI `embodied-ops[web]`) with up to 7 live cameras, Real2Sim Three.js twin + IK/FK planner, one-click Skill Server & Teleop controls, and two-stage raw capture + background LeRobot v3.0 export.
-- **Data, IK & Policy Stack**: Two-stage raw recording + idle LeRobot v3.0 / v2.1 export, `mink` QP-IK (7-DOF / 14-DOF), collision planner, GraspGen, 150 Hz VLA policy runner (`OAP1`), and unified `embodied-ops` HTTP/MCP Agent Skills.
+## Overview
 
----
+`openarm-runtime` is the hardware control and operational runtime for bimanual OpenArm stations, built directly on [`embodied-ops`](https://github.com/pengyue-polaron/embodied-ops). It communicates directly with Damiao MIT motors over native C++17 SocketCAN FD with zero ROS dependencies and zero closed-source SDK requirements. All operational tooling above the actuator loop, including the unified Web Workspace, camera preview transport, LeRobot dataset export queue, and guarded HTTP and MCP skills, is shared through `embodied-ops`.
 
-## Wrist F/T Sensor, D405 Camera Mount & Fin-Ray Jaws
+## Hardware Setup
 
-Two CNC 6061 aluminum adapters mount a six-axis **Hangkai HKVL-75B** (`Ø75 × 31.5 mm`, ±200 N / ±8 N·m) inline between the OpenArm `link7` U-fork and DM4310 gripper (`+51.5 mm` axial, `0.34 kg` calibrated payload), with the **v2 Sandwiched Fixed-31° RealSense D405 Mount** clamped between the distal adapter and DM4310 by the same `4 × M3` bolts and drop-in **Hybrid UMI Fin-Ray TPU 95A** gripper jaws on the linear carriages.
+A standard station mounts two seven-degree-of-freedom OpenArm follower arms alongside two leader arms on a rigid pedestal, paired with RealSense workspace and wrist cameras. To support contact-rich manipulation and clean visual observation, this repository also provides open-source mechanical kits for the distal wrist:
+
+- **Inline Wrist F/T Sensor Kit**: Machined aluminum adapters mount a six-axis Hangkai HKVL-75B force-torque sensor inline between the wrist fork and gripper, with full payload compensation calibrated into the dynamics model.
+- **Sandwiched D405 Wrist Camera Mount**: A rigid fixed-angle flange clamps an Intel RealSense D405 directly between the distal adapter and gripper using the same four bolts, keeping the camera neck clear of the gripper arch.
+- **Hybrid UMI Fin-Ray Gripper Jaws**: Drop-in compliant TPU fingers mounted on rigid bases improve grasp conformity without sacrificing jaw alignment.
 
 <p align="center">
   <img src="docs/assets/openarm_oss/openarm_ft_sensor_installation.webp" alt="OpenArm wrist with inline Hangkai HKVL-75B F/T sensor and D405 camera" width="76%">
@@ -33,34 +36,41 @@ Two CNC 6061 aluminum adapters mount a six-axis **Hangkai HKVL-75B** (`Ø75 × 3
 </p>
 
 <p align="center">
-  <img src="docs/assets/openarm_oss/openarm_d405_sandwich_fixed31_showcase.webp" alt="OpenArm v2 sandwiched 2.5 mm flange fixed 31-degree D405 wrist camera mount" width="100%">
+  <img src="docs/assets/openarm_oss/openarm_d405_sandwich_fixed31_showcase.webp" alt="OpenArm v2 sandwiched fixed-angle D405 wrist camera mount" width="100%">
 </p>
 
 <p align="center">
-  <img src="docs/assets/openarm_oss/openarm_v1_finray_jaws_showcase.webp" alt="OpenArm v1 hybrid UMI Fin-Ray TPU 95A compliant gripper jaws" width="100%">
+  <img src="docs/assets/openarm_oss/openarm_v1_finray_jaws_showcase.webp" alt="OpenArm hybrid UMI Fin-Ray compliant gripper jaws" width="100%">
 </p>
 
-[F/T Assembly Guide & BOM](hardware/openarm_ft_sensor/README.md) · [D405 Wrist Camera Mounts](hardware/openarm_wrist_camera/README.md) · [Fin-Ray TPU Jaws](hardware/openarm_finray_jaws/README.md) · [HKVL Serial Protocol](docs/HKVL_SERIAL.md) · [OpenArm CAD](https://github.com/enactic/openarm_hardware) · [OpenArm URDF](https://github.com/enactic/openarm_description)
+Mechanical files and bills of materials: [F/T Assembly Guide](hardware/openarm_ft_sensor/README.md) · [D405 Wrist Camera Mounts](hardware/openarm_wrist_camera/README.md) · [Fin-Ray TPU Jaws](hardware/openarm_finray_jaws/README.md) · [HKVL Serial Protocol](docs/HKVL_SERIAL.md) · [OpenArm CAD](https://github.com/enactic/openarm_hardware) · [OpenArm URDF](https://github.com/enactic/openarm_description)
 
----
+## Core Capabilities
 
-## Control Benchmarks (Before vs. After)
+- **Native Bimanual Control and Teleoperation**: A single C++17 SocketCAN FD loop drives all four arms with calibrated KDL gravity, inverse dynamics, and friction feedforward, fault-isolated soft landing, and desk-safe startup and reverse park routines.
+- **Unified Web Workspace and 3D Twin**: Powered by `embodied-ops[web]`, the browser workspace brings together live camera views, a Real2Sim Three.js digital twin with interactive inverse kinematics, real-time joint signals, teleoperation and policy controls, and one-click Skill Server management.
+- **Two-Stage Data Collection**: Live teleoperation records lightweight raw episodes without stalling the control loop, then exports canonical LeRobotDataset v3.0 and v2.1 derivatives automatically while idle via `embodied_ops.export_queue`.
+- **Policy Inference, GraspGen, and Guarded Skills**: Run bimanual VLA policies over low-latency UDP, plan collision-free 7-DoF and 14-DoF trajectories with `mink` QP-IK, trigger GraspGen pick pipelines, and expose guarded skills over HTTP and MCP for AI agents.
 
-Live 4-arm OpenArm hardware on Jetson Orin NX (**3.5× lower J1–J7 RMS**: `1.46° → 0.42°`; **6.2× lower hover jitter**; **97.6% / 97.9%** gripper stroke). See [`docs/DYNAMICS_AND_CALIBRATION.md`](docs/DYNAMICS_AND_CALIBRATION.md).
+## Optimizations Over the Official Stack
+
+Factory control examples leave substantial performance on the table in tracking accuracy, hover stability, gripper range, and tabletop clearance. We replaced the baseline control loop with a tuned C++17 SocketCAN FD controller, identified per-joint dynamics and friction parameters on real hardware, calibrated the full gripper travel, and designed a staged homing and reverse-park sequence that clears the desk reliably.
+
+| Metric | Official Baseline | OpenArm Runtime |
+| --- | --- | --- |
+| Control loop & bus timing | Uncalibrated baseline | 150 Hz SocketCAN FD, 4.94 ms p50 RTT, 0 overruns |
+| J1–J7 tracking RMS error | 1.46° | **0.42°** (3.5× lower) |
+| Hover stability jitter | Baseline | **6.2× lower** |
+| Usable gripper stroke | Partial travel | **97.6% left / 97.9% right** |
+| Desk-safe homing clearance | Manual positioning | **+70.3 mm** mesh clearance with staged reverse park |
 
 <p align="center">
-  <img src="docs/assets/openarm_oss/fig1_baseline_vs_tuned.png" alt="Dynamics and tracking Before vs After" width="100%">
+  <img src="docs/assets/openarm_oss/fig1_baseline_vs_tuned.png" alt="Dynamics and tracking comparison before and after calibration" width="100%">
 </p>
 
 <p align="center">
-  <img src="docs/assets/openarm_oss/fig2_stability_and_gripper.png" alt="Hover stability and gripper calibration Before vs After" width="100%">
+  <img src="docs/assets/openarm_oss/fig2_stability_and_gripper.png" alt="Hover stability and gripper calibration before and after tuning" width="100%">
 </p>
-
----
-
-## Workspace & Desk-Safe Homing
-
-`50.0 cm` pedestal (`z_desk = +24.6 cm`), **`137 L / 136 L`** collision-free reach (**`43 L`** bimanual overlap), and 3-stage desk-safe startup / reverse park (`+70.3 mm` mesh clearance).
 
 <p align="center">
   <img src="docs/assets/openarm_oss/openarm_workspace_3d.png" alt="3D bimanual reachable workspace" width="100%">
@@ -74,64 +84,59 @@ Live 4-arm OpenArm hardware on Jetson Orin NX (**3.5× lower J1–J7 RMS**: `1.4
   <img src="docs/assets/openarm_oss/openarm_homing.gif" alt="Desk-safe startup homing and reverse park" width="76%">
 </p>
 
----
+Full calibration methodology and hardware measurements are documented in [`docs/DYNAMICS_AND_CALIBRATION.md`](docs/DYNAMICS_AND_CALIBRATION.md).
 
-## Quick Start
+## Dependencies and Quick Start
 
-For a fresh clone on a workstation, Jetson Thor, or Jetson Orin NX (**Python 3.12+**, zero Git submodules; `embodied-ops` is installed from PyPI; C++17 build requires `cmake`, `g++`, `pkg-config`, `OpenArmCAN`, `orocos-kdl`, `kdl_parser`, `urdfdom`/`urdfdom_headers`, `yaml-cpp`, and `Eigen`):
+`openarm-runtime` targets Python 3.12+ on Linux workstations, Jetson Thor, or Jetson Orin NX with zero Git submodules. Building the native C++17 controller requires `cmake`, `g++`, `pkg-config`, `OpenArmCAN`, `orocos-kdl`, `kdl_parser`, `urdfdom`, `urdfdom_headers`, `yaml-cpp`, and `Eigen`.
+
+| Layer | Dependency | Source | Responsibility |
+| --- | --- | --- | --- |
+| Operational core & Web UI | [`embodied-ops[lerobot-dataset,web]`](https://github.com/pengyue-polaron/embodied-ops) `>=0.15.0` | PyPI | Unified Web Workspace, guarded HTTP and MCP skills, camera preview transport, background export worker, and LeRobot v3/v2.1 mechanics |
+| Optional `[camera]` | `opencv-python-headless`, `numpy`, `zstandard` | PyPI | Live V4L2 and RealSense capture owner and MJPEG preview |
+| Optional `[dataset]` | `lerobot[dataset]`, `torch+cpu`, `torchvision+cpu`, `pandas` | PyPI + PyTorch CPU | Raw episode conversion into canonical LeRobotDataset v3.0 |
+| Optional `[sim]` | `mujoco`, `mink`, `daqp` | PyPI | MuJoCo digital twin, live Real2Sim mirror, and QP-IK planner |
+| Real-time controller | `OpenArmCAN`, `orocos-kdl`, `Eigen`, `yaml-cpp` | System packages | Real-time SocketCAN FD control, gravity and RNE feedforward, and F/T payload compensation |
+
+### Install and Build
 
 ```bash
-uv sync --frozen                   # Add `--extra camera --extra dataset --extra sim` as needed
-just oss-build && just oss-check   # Build C++17 150 Hz controller & offline CTest
+uv sync --frozen                   # Add --extra camera --extra dataset --extra sim as needed
+just oss-build && just oss-check   # Build the C++17 controller and run offline checks
 ```
 
-### Dependencies & Package Boundaries
+For a new physical station, start from [`configs/examples/`](configs/examples/README.md).
 
-| Layer | Dependency | Source | Role |
-|---|---|---|---|
-| Core runtime & Web UI | [`embodied-ops[lerobot-dataset,web]`](https://github.com/pengyue-polaron/embodied-ops) (`>=0.14.4`) | PyPI | Unified Web Workspace (`:8766`), guarded HTTP/MCP skills, `ThreadedCameraPreviewServer`, `IdleExportWorker`, `AtomicLeRobotEpisode`, LeRobot v3/v2.1 validation & conversion |
-| Optional `[camera]` | `opencv-python-headless`, `numpy`, `zstandard` | PyPI | Live V4L2/RealSense capture owner & `:8088` MJPEG preview |
-| Optional `[dataset]` | `lerobot[dataset]`, `torch+cpu`, `torchvision+cpu`, `pandas` | PyPI + PyTorch CPU | Two-stage raw recording → canonical LeRobotDataset v3.0 export |
-| Optional `[sim]` | `mujoco`, `mink`, `daqp` | PyPI | 1:1 MuJoCo twin, 3D Real2Sim mirror, and 7/14-DOF QP-IK |
-| Real-time C++17 core | `OpenArmCAN`, `orocos-kdl`, `kdl_parser`, `urdfdom`, `yaml-cpp`, `Eigen` | System packages | `150 Hz` SocketCAN FD control, KDL gravity/RNE/friction & FT payload compensation |
-
-For a new physical station, start from [`configs/examples/`](configs/examples/README.md) (set `[ft_sensor].enabled = false` to disable FT capture and right-arm 340 g payload comp).
+### Common Workflows
 
 ```bash
-# Hardware-free skill server & MCP (no CAN hardware or MuJoCo needed for dryrun)
-just skill-server dryrun           # Or `just skill-server sim` (requires `--extra sim`)
+# Hardware-free skill server and MCP bridge
+just skill-server dryrun
 just skill-mcp --skill-url http://127.0.0.1:8780
 
-# Hardware bring-up, 150 Hz teleop & Web console (:8766)
+# Hardware bring-up, teleoperation, and Web Workspace
 just up
-just teleop               # Desk-safe homing + Ctrl-C reverse park
-just panel                # Web workspace + 3D Real2Sim twin
-just stop                 # Graceful reverse park + motor disable
+just teleop               # Desk-safe ready posture and graceful reverse park on exit
+just panel                # Launch the unified Web Workspace and 3D digital twin
+just stop                 # Reverse park and disable motors
 
-# Data collection (shipped config uses right-only cameras -> `data/datasets-right-only/`)
+# Data collection and dataset validation
 just collect-right <exp> "<prompt>"
 just dataset-doctor-right <exp> && just export-v21-right <exp>
-# (For bimanual collection once `wrist_left` is enabled in `openarm.toml`, use `just collect`.)
 
-# Real policy & guarded skills (:8780 / MCP; start `just cameras start` for live :8088 snapshots)
-just policy-bimanual               # 150 Hz OAP1 policy runner (see `just infer-*` for remote GPU)
-just sim                           # 1:1 MuJoCo twin (`just sim-mirror` for live Real2Sim)
-just skill-server real             # Add `--real-mirror` (requires `--extra sim`) for 3D mirror views
+# Policy inference, simulation, and live agent skills
+just policy-bimanual
+just sim
+just skill-server real
 ```
 
----
-
-## Documentation & Layout
+### Repository Map
 
 | Path | Contents |
-|---|---|
-| [`docs/ARCHITECTURE.md`](docs/ARCHITECTURE.md) | Layered architecture, `embodied-ops` v0.14 ownership map, camera IPC vs. preview split, and skill/MCP parity |
-| [`hardware/openarm_ft_sensor/`](hardware/openarm_ft_sensor/README.md) | Hangkai HKVL-75B mounting guide, BOM, and CNC adapter STLs |
-| [`hardware/openarm_wrist_camera/`](hardware/openarm_wrist_camera/README.md) | RealSense D405 wrist camera mounts (fixed 31° sandwiched STL + official OpenArm v1.1 STL/STEP) |
-| [`hardware/openarm_finray_jaws/`](hardware/openarm_finray_jaws/README.md) | Drop-in hybrid UMI Fin-Ray TPU 95A compliant gripper jaws (rigid bases + symmetric TPU fingers) |
-| [`docs/DYNAMICS_AND_CALIBRATION.md`](docs/DYNAMICS_AND_CALIBRATION.md) | 150 Hz SocketCAN FD, MIT gains, KDL gravity/RNE/friction & 340 g FT payload model |
-| [`docs/HKVL_SERIAL.md`](docs/HKVL_SERIAL.md) | HKVL-75B `1 Mbps` USB–RS-485 binary frame format & CLI capture |
-| [`docs/DATASETS.md`](docs/DATASETS.md) | LeRobot v3.0 / v2.1 dataset schema & validation |
-| [`configs/examples/`](configs/examples/README.md) | Portable station & collection config templates |
-| `configs/openarm/` · `configs/sim/` | `calibrated_openarm_params.json`, `openarm_v10.urdf`, MuJoCo station MJCF |
-| `src/openarm_runtime/` | Runtime package (original module & `/run/openarm/` socket names kept for compatibility) |
+| --- | --- |
+| `src/openarm_runtime/` | Python runtime package, Web Workspace integration, skills, IK, and collection |
+| `configs/openarm/`, `configs/sim/` | Calibrated dynamics parameters, URDF, and MuJoCo station models |
+| `hardware/` | Inline F/T adapter STLs, D405 wrist camera mounts, and Fin-Ray jaw designs |
+| [`docs/ARCHITECTURE.md`](docs/ARCHITECTURE.md) | Layered architecture and `embodied-ops` ownership boundary |
+| [`docs/DYNAMICS_AND_CALIBRATION.md`](docs/DYNAMICS_AND_CALIBRATION.md) | Control loop tuning, friction identification, and payload modeling |
+| [`docs/DATASETS.md`](docs/DATASETS.md) | LeRobot dataset schema and validation |

@@ -37,6 +37,7 @@ from embodied_ops.workspace import (
     WorkspaceCapabilities,
     WorkspaceConfig,
     create_workspace_app,
+    probe_http_json,
 )
 from embodied_ops.workspace.auth import AuthPolicy, NoAuth, PasswordCookieAuth, require_same_origin
 
@@ -446,26 +447,25 @@ class _SkillServerProxy:
         with self._lock:
             if not force and (now - self._last_check_mono) < 1.0:
                 return dict(self._cached_status)
-        try:
-            code, data = self._get_json("/health", timeout_s=0.35)
-            online = code == 200 and bool(data.get("ok"))
+        data = probe_http_json(f"{self.url}/health", timeout_s=0.35)
+        if data is not None and bool(data.get("ok")):
             gate = data.get("gate") if isinstance(data.get("gate"), dict) else {}
             result = {
-                "online": online,
+                "online": True,
                 "url": self.url,
                 "backend": data.get("backend"),
                 "live": bool(data.get("live", False)),
                 "busy": bool(gate.get("busy", data.get("busy", False))),
-                "error": None if online else f"HTTP {code}",
+                "error": None,
             }
-        except Exception as exc:
+        else:
             result = {
                 "online": False,
                 "url": self.url,
                 "backend": None,
                 "live": False,
                 "busy": False,
-                "error": str(exc),
+                "error": "Skill server offline",
             }
         with self._lock:
             self._last_check_mono = now
