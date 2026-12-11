@@ -650,4 +650,42 @@ struct StopSignalTracker {
     }
 };
 
+// Pure-math command for fault-isolated gentle viscous-damped gravity fade-out:
+// Zero position stiffness (kp=0, so corrupted/missing encoders can never kick),
+// smooth quintic fade of gravity compensation from 1.0 -> 0.0 over duration_s,
+// viscous damping kd on J1..J7 to brake descent smoothly, and zero torque on Gripper J8.
+struct FaultFadeCommand {
+    std::array<double, kTotalDof> kp{};
+    std::array<double, kTotalDof> kd{};
+    std::array<double, kTotalDof> tau{};
+    double gravity_scale = 0.0;
+};
+
+inline FaultFadeCommand compute_fault_fade_command(
+    const std::array<double, kArmDof>& gravity_nm,
+    double elapsed_s,
+    double duration_s,
+    bool is_leader) {
+    constexpr std::array<double, kArmDof> kFollowerFadeKd = {4.5, 4.5, 4.0, 4.5, 1.2, 1.2, 1.0};
+    constexpr std::array<double, kArmDof> kLeaderFadeKd = {2.4, 2.4, 2.0, 2.4, 0.5, 0.5, 0.4};
+    const double dur = std::max(0.2, duration_s);
+    const double u = std::clamp(elapsed_s / dur, 0.0, 1.0);
+    const double alpha = 1.0 - quintic_blend(u);
+    // Keep gentle viscous damping active until the very end, fading out in the final 15%.
+    const double kd_scale = (u < 0.85) ? 1.0 : std::clamp((1.0 - u) / 0.15, 0.0, 1.0);
+    FaultFadeCommand cmd{};
+    cmd.gravity_scale = alpha;
+    const auto& base_kd = is_leader ? kLeaderFadeKd : kFollowerFadeKd;
+    for (std::size_t i = 0; i < kArmDof; ++i) {
+        cmd.kp[i] = 0.0;
+        cmd.kd[i] = base_kd[i] * kd_scale;
+        const double g_i = std::isfinite(gravity_nm[i]) ? gravity_nm[i] : 0.0;
+        cmd.tau[i] = std::clamp(alpha * g_i, -kMaxSafeTauNm[i], kMaxSafeTauNm[i]);
+    }
+    cmd.kp[7] = 0.0;
+    cmd.kd[7] = 0.0;
+    cmd.tau[7] = 0.0;
+    return cmd;
+}
+
 }  // namespace openarm_unified

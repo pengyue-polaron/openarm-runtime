@@ -1076,6 +1076,255 @@ bool run_staggered_pose_phase(std::vector<std::unique_ptr<ManagedArm>>& arms,
     return !should_abort() && fault_reason.empty();
 }
 
+constexpr const char* kRuntimeAlertPath = "/run/openarm/runtime_alert.json";
+
+std::string json_escape(const std::string& in) {
+    std::string out;
+    out.reserve(in.size() + 8);
+    for (char c : in) {
+        switch (c) {
+            case '"': out += "\\\""; break;
+            case '\\': out += "\\\\"; break;
+            case '\n': out += "\\n"; break;
+            case '\r': out += "\\r"; break;
+            case '\t': out += "\\t"; break;
+            default: out += c; break;
+        }
+    }
+    return out;
+}
+
+void clear_runtime_alert() noexcept {
+    std::remove(kRuntimeAlertPath);
+}
+
+std::string pretty_arm_label(const ManagedArm& m) {
+    const std::string side = (m.side == "left") ? "Left" : "Right";
+    const std::string role = (m.role == ArmRole::kLeader) ? "Leader" : "Follower";
+    return side + " " + role;
+}
+
+std::vector<std::string> diagnose_fault_joints(const ManagedArm& m) {
+    std::vector<std::string> bad;
+    const auto cur = read_axis_stats(*m.hw);
+    static constexpr const char* kNames[kTotalDof] = {
+        "J1", "J2", "J3", "J4", "J5", "J6", "J7", "Gripper (J8)"};
+    for (std::size_t i = 0; i < kTotalDof; ++i) {
+        const bool silent = (cur[i].responses <= m.baseline.responses[i]);
+        const bool malformed = (cur[i].malformed_frames > m.baseline.malformed_frames[i]);
+        const bool err = (cur[i].error_code != 1 && cur[i].error_code != 0);
+        if (silent || malformed || err) {
+            bad.emplace_back(kNames[i]);
+        }
+    }
+    return bad;
+}
+
+void write_runtime_alert(const ManagedArm* fault_arm,
+                         const std::vector<std::string>& fault_joints,
+                         const std::string& reason) noexcept {
+    try {
+        std::string title = "Runtime safety stop";
+        std::string message = "Controlled soft-landing completed; arms safely disabled.";
+        std::string detail = reason;
+        std::string arm_name = fault_arm ? fault_arm->name : "";
+        std::string side = fault_arm ? fault_arm->side : "";
+        std::string can_if = fault_arm ? fault_arm->can_if : "";
+
+        if (fault_arm) {
+            const std::string label = pretty_arm_label(*fault_arm);
+            if (!fault_joints.empty()) {
+                std::string jlist;
+                for (std::size_t i = 0; i < fault_joints.size(); ++i) {
+                    if (i > 0) jlist += ", ";
+                    jlist += fault_joints[i];
+                }
+                title = label + " · " + jlist + " connection lost";
+                message = label + " (" + can_if + ") gently lowered with damped gravity fade-out; "
+                          "healthy arms parked smoothly.";
+                detail = "Check & reseat " + jlist + " CAN plug on " + label +
+                         " before restarting. [" + reason + "]";
+            } else {
+                title = label + " (" + can_if + ") fault detected";
+                message = label + " gently lowered with damped gravity fade-out; "
+                          "healthy arms parked smoothly.";
+                detail = "Inspect " + label + " wrist/gripper CAN cables on " + can_if +
+                         " before restarting. [" + reason + "]";
+            }
+        }
+
+        const std::string tmp_path = std::string(kRuntimeAlertPath) + ".tmp";
+        std::ofstream ofs(tmp_path, std::ios::trunc);
+        if (!ofs) return;
+        ofs << "{"
+            << "\"active\":true,"
+            << "\"severity\":\"warning\","
+            << "\"title\":\"" << json_escape(title) << "\","
+            << "\"message\":\"" << json_escape(message) << "\","
+            << "\"detail\":\"" << json_escape(detail) << "\","
+            << "\"arm\":\"" << json_escape(arm_name) << "\","
+            << "\"side\":\"" << json_escape(side) << "\","
+            << "\"can\":\"" << json_escape(can_if) << "\","
+            << "\"fault_joints\":[";
+        for (std::size_t i = 0; i < fault_joints.size(); ++i) {
+            if (i > 0) ofs << ",";
+            ofs << "\"" << json_escape(fault_joints[i]) << "\"";
+        }
+        ofs << "],"
+            << "\"reason\":\"" << json_escape(reason) << "\""
+            << "}\n";
+        ofs.flush();
+        ofs.close();
+        std::rename(tmp_path.c_str(), kRuntimeAlertPath);
+    } catch (...) {
+    }
+}
+
+// Fault-isolated graceful descent:
+// - Healthy arms execute their desk-safe reverse Park trajectory cleanly (NEVER dropped!).
+// - The faulted arm runs a best-effort non-fatal 2.5 s damped gravity fade-out (kp=0, kd=safe_damp,
+//   tau=alpha(t)*g(q)) so remaining healthy joints float softly down instead of slamming.
+// - A deliberate user Ctrl+C during descent (stop_count >= abort_on_count) immediately aborts to disable_all().
+void run_fault_graceful_descent(std::vector<std::unique_ptr<ManagedArm>>& arms,
+                                std::size_t fault_arm_idx,
+                                const UnifiedConfig& cfg,
+                                const FourBusScheduleNs& sched,
+                                int abort_on_count) {
+    constexpr double kFaultFadeDurationS = 2.5;
+    constexpr int64_t kMaxSlotLatenessNs = 800000LL;
+    constexpr std::array<double, kTotalDof> kLeaderParkKp = {90.0, 90.0, 80.0, 90.0, 20.0, 24.0, 20.0, 10.0};
+    constexpr std::array<double, kTotalDof> kLeaderParkKd = {2.8, 2.8, 2.4, 2.8, 0.5, 0.6, 0.5, 0.2};
+    const std::array<double, kTotalDof> zero8{};
+
+    const std::size_t n = arms.size();
+    std::vector<bool> use_fade(n, false);
+    std::vector<PlannedArmTrajectory> plans(n);
+    double total_s = kFaultFadeDurationS;
+
+    for (std::size_t idx = 0; idx < n; ++idx) {
+        auto& m = arms[idx];
+        m->in_flight = false;
+        m->consec_missed = 0;
+        if (idx == fault_arm_idx) {
+            use_fade[idx] = true;
+            // Clear latched BusStatus once so best-effort damped fade frames can still reach healthy J1..J7
+            // if the fault was a transient single-motor (e.g. gripper J8) disconnect!
+            m->hw->clear_bus_status();
+            continue;
+        }
+        try {
+            if (!m->latest.valid) {
+                use_fade[idx] = true;
+            } else {
+                plans[idx] = build_and_verify_pose_trajectory(*m, cfg.poses, m->latest.q, /*is_park_phase=*/true);
+                total_s = std::max(total_s, plans[idx].move_total_s + 0.15);
+            }
+        } catch (...) {
+            use_fade[idx] = true;
+        }
+    }
+
+    const int64_t t0_ns = monotonic_now_ns() + 2000000LL;
+    const int64_t t_end_ns = t0_ns + static_cast<int64_t>(total_s * 1e9);
+    for (auto& m : arms) {
+        m->next_send_ns = t0_ns + m->phase_offset_ns;
+    }
+
+    std::cout << "\n[FAULT SOFT-LAND] Healthy arms parking smoothly while faulted arm fades softly over "
+              << std::fixed << std::setprecision(1) << kFaultFadeDurationS
+              << "s (Ctrl+C for instant E-stop)...\n";
+
+    while (monotonic_now_ns() < t_end_ns) {
+        if (g_stop_tracker.count() >= abort_on_count) {
+            std::cout << "[FAULT SOFT-LAND ABORTED] User E-stop -> instant parallel disable!\n";
+            return;
+        }
+
+        // 1) Non-blocking drain (updates live q for any responding joints, downgrades any newly-faulted healthy arm)
+        for (std::size_t idx = 0; idx < n; ++idx) {
+            auto& m = arms[idx];
+            try {
+                m->hw->recv_all(0);
+            } catch (...) {
+                use_fade[idx] = true;
+                continue;
+            }
+            const auto cur = read_axis_stats(*m->hw);
+            // Update individual fresh finite joint positions even on a degraded/faulted arm!
+            for (std::size_t j = 0; j < kTotalDof; ++j) {
+                if (cur[j].responses > m->baseline.responses[j] && std::isfinite(cur[j].q)) {
+                    m->latest.q[j] = cur[j].q;
+                    if (std::isfinite(cur[j].dq)) m->latest.dq[j] = cur[j].dq;
+                }
+            }
+            if (!use_fade[idx] && !m->hw->get_bus_status().healthy()) {
+                use_fade[idx] = true;
+                m->hw->clear_bus_status();
+            }
+        }
+
+        // 2) Fire staggered 150 Hz slots
+        int64_t next_wake_ns = monotonic_now_ns() + 150000LL;
+        for (std::size_t idx = 0; idx < n; ++idx) {
+            auto& m = arms[idx];
+            const int64_t now_ns = monotonic_now_ns();
+            const SlotAction act =
+                evaluate_slot_schedule(now_ns, m->next_send_ns, sched.period_ns, kMaxSlotLatenessNs);
+            if (act == SlotAction::kFire) {
+                const double t_s = std::max(0.0, static_cast<double>(now_ns - t0_ns) / 1e9);
+                try {
+                    m->hw->recv_all(0);
+                    m->baseline = capture_baseline(*m->hw);
+                    if (use_fade[idx]) {
+                        std::array<double, kArmDof> q7{};
+                        for (std::size_t j = 0; j < kArmDof; ++j) q7[j] = m->latest.q[j];
+                        const auto& g_scale = (m->role == ArmRole::kLeader)
+                                                  ? m->leader_cfg.gravity_scale
+                                                  : m->follower_cfg.gravity_scale;
+                        const auto g = m->kdl.gravity(q7, g_scale);
+                        const auto fade = compute_fault_fade_command(
+                            g, t_s, kFaultFadeDurationS, m->role == ArmRole::kLeader);
+                        send_mit_checked(*m->hw, m->name, fade.kp, fade.kd, zero8, zero8, fade.tau);
+                    } else {
+                        std::array<double, kTotalDof> q_cmd{}, dq_cmd{};
+                        eval_multi_waypoint_quintic(plans[idx].waypoints, plans[idx].seg_durations_s,
+                                                    t_s, q_cmd, dq_cmd);
+                        std::array<double, kArmDof> q7{};
+                        for (std::size_t j = 0; j < kArmDof; ++j) q7[j] = q_cmd[j];
+                        std::array<double, kTotalDof> kp{}, kd{}, tau{};
+                        if (m->role == ArmRole::kLeader) {
+                            const auto g = m->kdl.gravity(q7, m->leader_cfg.gravity_scale);
+                            kp = kLeaderParkKp;
+                            kd = kLeaderParkKd;
+                            for (std::size_t j = 0; j < kArmDof; ++j) tau[j] = g[j];
+                            tau[7] = 0.0;
+                        } else {
+                            const auto g = m->kdl.gravity(q7, m->follower_cfg.gravity_scale);
+                            for (std::size_t j = 0; j < kArmDof; ++j) {
+                                kp[j] = m->follower_cfg.kp[j] * 0.65;
+                                kd[j] = m->follower_cfg.kd[j];
+                                tau[j] = g[j];
+                            }
+                            kp[7] = m->follower_cfg.kp[7];
+                            kd[7] = m->follower_cfg.kd[7];
+                            tau[7] = 0.0;
+                        }
+                        send_mit_checked(*m->hw, m->name, kp, kd, q_cmd, dq_cmd, tau);
+                    }
+                } catch (...) {
+                    // Best-effort during fault descent: never abort healthy arms because faulted bus threw.
+                    use_fade[idx] = true;
+                }
+            }
+            if (m->next_send_ns < next_wake_ns) next_wake_ns = m->next_send_ns;
+        }
+        if (next_wake_ns > monotonic_now_ns()) {
+            sleep_until_ns(next_wake_ns);
+        }
+    }
+    std::cout << "[FAULT SOFT-LAND OK] All arms smoothly lowered; disabling motors.\n";
+}
+
 }  // namespace
 
 int main(int argc, char** argv) {
@@ -1347,6 +1596,8 @@ int main(int argc, char** argv) {
 
         throw_if_stop_requested("pre_loop");
         std::string fault_reason;
+        std::size_t fault_arm_idx = arms.size();
+        std::vector<std::string> fault_joints;
         SafetyConfig live_safety = cfg.safety;
 
         if (home_first) {
@@ -1359,9 +1610,12 @@ int main(int argc, char** argv) {
                 return 1;
             }
             std::cout << "[HOME OK] All arms at READY pose & leaders floating smoothly.\n";
+            clear_runtime_alert();
             for (auto& m : arms) m->policy_hold_q = m->latest.q;
             // All 4 arms are already aligned at ready_deg -> brief 0.3s seamless handoff into teleop.
             live_safety.soft_align_duration_s = std::min(live_safety.soft_align_duration_s, 0.3);
+        } else {
+            clear_runtime_alert();
         }
 
         const int64_t t_start_ns = monotonic_now_ns() + 2000000LL;
@@ -1434,6 +1688,8 @@ int main(int argc, char** argv) {
                     m->consec_missed += 1;
                     if (m->consec_missed >= 8) {
                         fault_reason = m->name + " 8 consecutive incomplete/late 8-axis replies";
+                        fault_arm_idx = arm_idx;
+                        fault_joints = diagnose_fault_joints(*m);
                         g_stop_tracker.record_signal(monotonic_now_ns(), 0);
                         break;
                     }
@@ -1465,6 +1721,8 @@ int main(int argc, char** argv) {
                         if (!check_tracking_envelope(m->last_q_cmd, m->latest.q, tcp_cmd, tcp_meas,
                                                      cfg.safety, &ee_mm, &env_reason)) {
                             fault_reason = m->name + " " + env_reason;
+                            fault_arm_idx = arm_idx;
+                            fault_joints = diagnose_fault_joints(*m);
                             g_stop_tracker.record_signal(monotonic_now_ns(), 0);
                             break;
                         }
@@ -1499,6 +1757,8 @@ int main(int argc, char** argv) {
                     }
                 } else if (st == FrameCheckStatus::kMalformedOrFault) {
                     fault_reason = m->name + " bus/motor fault: " + rx_reason;
+                    fault_arm_idx = arm_idx;
+                    fault_joints = diagnose_fault_joints(*m);
                     g_stop_tracker.record_signal(monotonic_now_ns(), 0);
                     break;
                 }
@@ -1507,7 +1767,8 @@ int main(int argc, char** argv) {
 
             // 2) Fire scheduled 150 Hz phase slots (fresh clock per arm, skip expired slots without bursting!)
             int64_t next_wake_ns = monotonic_now_ns() + 150000LL;
-            for (auto& m : arms) {
+            for (std::size_t arm_idx = 0; arm_idx < arms.size(); ++arm_idx) {
+                auto& m = arms[arm_idx];
                 const int64_t now_ns = monotonic_now_ns();
                 const SlotAction act =
                     evaluate_slot_schedule(now_ns, m->next_send_ns, sched.period_ns, kMaxSlotLatenessNs);
@@ -1562,6 +1823,8 @@ int main(int argc, char** argv) {
                                 elapsed_s, age_s, *src, m->latest.q, m->follower_filter, use_policy_law);
                             if (step.fault) {
                                 fault_reason = m->name + ": " + step.fault_reason;
+                                fault_arm_idx = arm_idx;
+                                fault_joints = diagnose_fault_joints(*m);
                                 g_stop_tracker.record_signal(monotonic_now_ns(), 0);
                                 break;
                             }
@@ -1599,14 +1862,21 @@ int main(int argc, char** argv) {
             }
         }
 
-        // Optional graceful park ONLY on clean exit / 1st Ctrl+C with zero faults (2nd Ctrl+C = instant E-stop!).
-        if (park_on_exit && fault_reason.empty() && g_stop_tracker.count() <= 1) {
+        // Fault-isolated graceful descent OR clean reverse park (deliberate 2nd Ctrl+C = instant E-stop!).
+        if (!fault_reason.empty()) {
+            const ManagedArm* fault_arm = (fault_arm_idx < arms.size()) ? arms[fault_arm_idx].get() : nullptr;
+            write_runtime_alert(fault_arm, fault_joints, fault_reason);
+            const int abort_on_count = g_stop_tracker.count() + 1;
+            run_fault_graceful_descent(arms, fault_arm_idx, cfg, sched, abort_on_count);
+        } else if (park_on_exit && g_stop_tracker.count() <= 1) {
             std::cout << "\n[PARK] Smoothly parking all arms to park_deg (Ctrl+C again for instant E-stop)...\n";
             std::string park_fault;
             if (run_staggered_pose_phase(arms, cfg, sched, true, park_fault)) {
                 std::cout << "[PARK OK] All arms smoothly parked.\n";
             } else if (!park_fault.empty()) {
                 fault_reason = park_fault;
+                write_runtime_alert(nullptr, {}, fault_reason);
+                run_fault_graceful_descent(arms, arms.size(), cfg, sched, g_stop_tracker.count() + 1);
             } else {
                 std::cout << "[PARK ABORTED] 2nd Ctrl+C received -> instant parallel disable!\n";
             }

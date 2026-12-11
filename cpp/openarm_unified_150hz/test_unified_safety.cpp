@@ -337,6 +337,26 @@ int main(int argc, char** argv) {
         std::cout << "[PASS] 13. Graceful multi-stage Park (Lift->Ready->Fold->Roll->Park) from low tabletop poses\n";
     }
 
-    std::cout << "\nALL 13 OFFLINE SAFETY, SCHEDULER, HOMING, DEBOUNCE & PARK TESTS PASSED!\n";
+    // 14. Fault-isolated damped gravity fade-out math (kp=0, smooth 1->0 quintic fade, J8=0)
+    {
+        const std::array<double, kArmDof> g_test = {3.0, -5.0, 1.2, 6.0, 0.4, -0.5, 0.2};
+        const auto c0 = compute_fault_fade_command(g_test, 0.0, 2.5, false);
+        const auto cm = compute_fault_fade_command(g_test, 1.25, 2.5, false);
+        const auto c1 = compute_fault_fade_command(g_test, 2.5, 2.5, false);
+        CHECK(std::abs(c0.gravity_scale - 1.0) < 1e-9);
+        CHECK(std::abs(cm.gravity_scale - 0.5) < 1e-9);
+        CHECK(std::abs(c1.gravity_scale) < 1e-9);
+        for (std::size_t i = 0; i < kTotalDof; ++i) {
+            CHECK(c0.kp[i] == 0.0 && cm.kp[i] == 0.0 && c1.kp[i] == 0.0);
+        }
+        CHECK(c0.kd[7] == 0.0 && c0.tau[7] == 0.0);
+        CHECK(c0.kd[3] > 3.0 && cm.kd[3] > 3.0 && c1.kd[3] == 0.0);
+        CHECK(std::abs(c0.tau[3] - 6.0) < 1e-9);
+        CHECK(std::abs(cm.tau[3] - 3.0) < 1e-9);
+        CHECK(std::abs(c1.tau[3]) < 1e-9);
+        std::cout << "[PASS] 14. Fault-isolated damped gravity fade-out (kp=0, quintic 1->0, gripper=0)\n";
+    }
+
+    std::cout << "\nALL 14 OFFLINE SAFETY, SCHEDULER, HOMING, DEBOUNCE, PARK & FAULT-DESCENT TESTS PASSED!\n";
     return 0;
 }
