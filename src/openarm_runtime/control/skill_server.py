@@ -10,18 +10,25 @@ plan and execute manipulation safely across Sim and Real backends.
 from __future__ import annotations
 
 import base64
-import json
 import math
 import signal
 import threading
 from dataclasses import replace
-from http import HTTPStatus
-from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from typing import Any
-from urllib.parse import parse_qs, urlsplit
 
 import numpy as np
+from embodied_ops.skills import (
+    CancellationToken,
+    RouteBinding,
+    SkillBusyError,
+    SkillClosedError,
+    SkillContext,
+    SkillExecutionGate,
+    SkillHttpServer,
+    SkillRegistry,
+    SkillSpec,
+)
 
 from .backends import DryRunBackend, MuJoCoSimBackend, RealOap1Backend, RobotBackend
 from .calibration import HandEyeCalibration
@@ -50,22 +57,28 @@ class OpenArmSkillService:
         self.checker = SceneCollisionChecker(kinematics=self.kinematics)
         self.planner = OpenArmMotionPlanner(kinematics=self.kinematics, checker=self.checker)
         self.calibration = calibration or HandEyeCalibration.load()
-        self._exec_lock = threading.Lock()
-        self._state_lock = threading.Lock()
-        self._stop_event = threading.Event()
-        self._busy = False
+        self.gate = SkillExecutionGate()
+        self._station_lock = threading.Lock()
         self._last_action: dict[str, Any] = {"action": "idle", "ok": True}
+        self._registry: SkillRegistry | None = None
+
+    @property
+    def _busy(self) -> bool:
+        return self.gate.is_busy
 
     def close(self) -> None:
-        self._stop_event.set()
-        with self._exec_lock:
-            self.backend.close()
+        self.gate.begin_close("service_close")
+        self.gate.wait_until_idle(timeout_s=5.0)
+        self.backend.close()
 
-    def stop(self) -> dict[str, Any]:
-        with self._state_lock:
-            self._stop_event.set()
-            was_busy = self._busy
-        return {"ok": True, "reason": "STOP_SIGNALLED", "busy": was_busy}
+    def stop(self, reason: str = "stop_requested") -> dict[str, Any]:
+        outcome = self.gate.cancel_active(reason)
+        return {
+            "ok": True,
+            "reason": "STOP_SIGNALLED",
+            "busy": outcome.was_active,
+            **outcome.to_dict(),
+        }
 
     def get_state(self) -> dict[str, Any]:
         st = self.backend.get_state()
@@ -173,7 +186,7 @@ class OpenArmSkillService:
                 raise ValueError("Invalid desk bounds: min must be strictly less than max")
             if candidate.desk_thickness <= 0.0:
                 raise ValueError(f"desk_thickness must be positive, got {candidate.desk_thickness}")
-            with self._exec_lock:
+            with self._station_lock:
                 self.checker.station = candidate
         return {"ok": True, "station": self.checker.station.to_dict()}
 
@@ -230,12 +243,24 @@ class OpenArmSkillService:
         self,
         action_name: str,
         phases: list[tuple[str, PlannedTrajectory, float | None]],
+        token: CancellationToken,
     ) -> dict[str, Any]:
-        """Run guarded phases; caller MUST hold `self._exec_lock`."""
+        """Run guarded phases using the invocation's dedicated CancellationToken."""
         phase_results = []
         for name, traj, force_lim in phases:
+            if token.is_cancelled:
+                out = {
+                    "ok": False,
+                    "action": action_name,
+                    "reason": "ABORTED",
+                    "detail": f"Phase {name!r} cancelled before start ({token.reason})",
+                    "phases": phase_results,
+                    "state": self.get_state(),
+                }
+                self._last_action = {"action": action_name, "ok": False, "reason": "ABORTED"}
+                return out
             res = self.backend.execute_trajectory(
-                traj, self._stop_event, stop_on_contact_n=force_lim
+                traj, token.event, stop_on_contact_n=force_lim
             )
             phase_results.append({"phase": name, **res.to_dict()})
             if not res.ok:
@@ -263,19 +288,27 @@ class OpenArmSkillService:
         self,
         action_name: str,
         plan_and_exec: Any,
+        *,
+        token: CancellationToken | None = None,
     ) -> dict[str, Any]:
-        """Serialize state read -> plan -> execute under `_exec_lock` to avoid stale-start races."""
-        if not self._exec_lock.acquire(blocking=False):
-            return {"ok": False, "reason": "BUSY", "detail": "Another robot action is executing"}
-        with self._state_lock:
-            self._stop_event.clear()
-            self._busy = True
+        """Admit through ``SkillExecutionGate`` (or reuse caller's admitted token)."""
+        if token is not None:
+            if token.is_cancelled:
+                return {
+                    "ok": False,
+                    "action": action_name,
+                    "reason": "CANCELLED",
+                    "detail": token.reason or "cancelled before execution",
+                }
+            return plan_and_exec(action_name, token)
         try:
-            return plan_and_exec(action_name)
-        finally:
-            with self._state_lock:
-                self._busy = False
-            self._exec_lock.release()
+            lease = self.gate.admit(action_name)
+        except SkillBusyError as exc:
+            return {"ok": False, "reason": "BUSY", "detail": str(exc)}
+        except SkillClosedError as exc:
+            return {"ok": False, "reason": "CLOSED", "detail": str(exc)}
+        with lease:
+            return plan_and_exec(action_name, lease.token)
 
     def plan_move_eef(self, params: dict[str, Any]) -> tuple[PlannedTrajectory, dict[str, Any]]:
         side = self._parse_side(str(params["side"]))
@@ -307,14 +340,17 @@ class OpenArmSkillService:
             "plan": plan.to_summary_dict(),
         }
 
-    def move_eef(self, params: dict[str, Any]) -> dict[str, Any]:
-        def _do(name: str) -> dict[str, Any]:
+    def move_eef(
+        self, params: dict[str, Any], *, token: CancellationToken | None = None
+    ) -> dict[str, Any]:
+        def _do(name: str, tok: CancellationToken) -> dict[str, Any]:
+            tok.raise_if_cancelled()
             plan, summary = self.plan_move_eef(params)
             if not plan.success:
                 return {**summary, "executed": False, "reason": plan.reason}
             force_lim = params.get("stop_on_contact_n")
             exec_res = self._execute_phases_locked(
-                name, [("move_eef", plan, None if force_lim is None else float(force_lim))]
+                name, [("move_eef", plan, None if force_lim is None else float(force_lim))], tok
             )
             return {
                 **exec_res,
@@ -322,10 +358,13 @@ class OpenArmSkillService:
                 "plan": summary["plan"],
             }
 
-        return self._run_exclusive("move_eef", _do)
+        return self._run_exclusive("move_eef", _do, token=token)
 
-    def move_bimanual_eef(self, params: dict[str, Any]) -> dict[str, Any]:
-        def _do(name: str) -> dict[str, Any]:
+    def move_bimanual_eef(
+        self, params: dict[str, Any], *, token: CancellationToken | None = None
+    ) -> dict[str, Any]:
+        def _do(name: str, tok: CancellationToken) -> dict[str, Any]:
+            tok.raise_if_cancelled()
             st = self.backend.get_state()
             left_spec = params["left"]
             right_spec = params["right"]
@@ -367,7 +406,7 @@ class OpenArmSkillService:
                     "reason": plan.reason,
                     "plan": plan.to_summary_dict(),
                 }
-            exec_res = self._execute_phases_locked(name, [("move_bimanual_eef", plan, None)])
+            exec_res = self._execute_phases_locked(name, [("move_bimanual_eef", plan, None)], tok)
             return {
                 **exec_res,
                 "left_pose_base": left_pose.to_dict(),
@@ -375,9 +414,11 @@ class OpenArmSkillService:
                 "plan": plan.to_summary_dict(),
             }
 
-        return self._run_exclusive("move_bimanual_eef", _do)
+        return self._run_exclusive("move_bimanual_eef", _do, token=token)
 
-    def move_joints(self, params: dict[str, Any]) -> dict[str, Any]:
+    def move_joints(
+        self, params: dict[str, Any], *, token: CancellationToken | None = None
+    ) -> dict[str, Any]:
         side = self._parse_side(str(params["side"]))
         if "q_deg" in params:
             q_goal = np.deg2rad(params["q_deg"])
@@ -386,7 +427,8 @@ class OpenArmSkillService:
         else:
             raise ValueError("move_joints requires 'q_deg' or 'q_rad'")
 
-        def _do(name: str) -> dict[str, Any]:
+        def _do(name: str, tok: CancellationToken) -> dict[str, Any]:
+            tok.raise_if_cancelled()
             st = self.backend.get_state()
             plan = self.planner.plan_joint_move(
                 side,
@@ -404,9 +446,9 @@ class OpenArmSkillService:
                     "reason": plan.reason,
                     "plan": plan.to_summary_dict(),
                 }
-            return self._execute_phases_locked(name, [("move_joints", plan, None)])
+            return self._execute_phases_locked(name, [("move_joints", plan, None)], tok)
 
-        return self._run_exclusive("move_joints", _do)
+        return self._run_exclusive("move_joints", _do, token=token)
 
     def plan_grasp(self, params: dict[str, Any]) -> tuple[MultiStagePlan, dict[str, Any]]:
         side = self._parse_side(str(params["side"]))
@@ -473,17 +515,20 @@ class OpenArmSkillService:
         )
         return gplan, {"ok": gplan.success, "plan": gplan.to_summary_dict()}
 
-    def execute_grasp(self, params: dict[str, Any]) -> dict[str, Any]:
-        def _do(name: str) -> dict[str, Any]:
+    def execute_grasp(
+        self, params: dict[str, Any], *, token: CancellationToken | None = None
+    ) -> dict[str, Any]:
+        def _do(name: str, tok: CancellationToken) -> dict[str, Any]:
+            tok.raise_if_cancelled()
             gplan, summary = self.plan_grasp(params)
             if not gplan.success:
                 return {**summary, "executed": False, "reason": gplan.reason}
             exec_res = self._execute_phases_locked(
-                name, [(p.name, p.trajectory, p.stop_on_contact_n) for p in gplan.phases]
+                name, [(p.name, p.trajectory, p.stop_on_contact_n) for p in gplan.phases], tok
             )
             return {**exec_res, "plan": summary["plan"]}
 
-        return self._run_exclusive("execute_grasp", _do)
+        return self._run_exclusive("execute_grasp", _do, token=token)
 
     def _prepare_openarm_grasp_candidates(
         self,
@@ -577,14 +622,30 @@ class OpenArmSkillService:
             "agent", pt_cam, kinematics=self.kinematics, q_left=q_left, q_right=q_right
         )
 
-    def perceive_and_grasp(self, params: dict[str, Any]) -> dict[str, Any]:
+    def perceive_and_grasp(
+        self, params: dict[str, Any], *, token: CancellationToken | None = None
+    ) -> dict[str, Any]:
         """Capture agent-only D455 RGB-D -> 4090 GraspGen-X -> IK/collision plan (and optional execute)."""
+        execute = bool(params.get("execute", False))
+        if execute and token is None:
+            return self._run_exclusive(
+                "perceive_grasp",
+                lambda _name, tok: self._perceive_and_grasp_impl(params, tok),
+            )
+        return self._perceive_and_grasp_impl(params, token)
+
+    def _perceive_and_grasp_impl(
+        self, params: dict[str, Any], token: CancellationToken | None
+    ) -> dict[str, Any]:
         from .agent_rgbd import (
             DEFAULT_RGB_TO_DEPTH_SHIFT_UV,
             capture_agent_rgbd,
             rgb_bbox_to_depth_bbox,
         )
         from .graspgen_client import GraspGenClient
+
+        if token is not None:
+            token.raise_if_cancelled()
 
         serial = str(params.get("serial", "251643060089"))
         graspgen_url = str(params.get("graspgen_url", "http://127.0.0.1:8816"))
@@ -606,6 +667,8 @@ class OpenArmSkillService:
             intr_dict = {"fx": ci.fx, "fy": ci.fy, "cx": ci.cx, "cy": ci.cy}
 
         frame = capture_agent_rgbd(serial=serial, with_rgb=bool(debug_img), intrinsics=intr_dict)
+        if token is not None:
+            token.raise_if_cancelled()
         h, w = frame.depth_mm.shape
         if bbox_xyxy is None:
             depth_bbox = None
@@ -623,6 +686,8 @@ class OpenArmSkillService:
             collision_filter=collision_filter,
             camera_role="agent",
         )
+        if token is not None:
+            token.raise_if_cancelled()
         raw_candidates = infer.get("candidates") or []
         if debug_img and frame.rgb is not None and raw_candidates:
             self._save_grasp_debug_overlay(frame, raw_candidates[:5], Path(str(debug_img)))
@@ -672,7 +737,9 @@ class OpenArmSkillService:
             return best_s, best_p, best_sum, last_sum, len(cands)
 
         if not execute:
-            prev_station = self.checker.station
+            # Plan-only: use invocation-scoped station copy without mutating shared collision state.
+            with self._station_lock:
+                prev_station = self.checker.station
             try:
                 if desk_top_z is not None:
                     self.update_station({"desk_top_z": desk_top_z})
@@ -681,7 +748,7 @@ class OpenArmSkillService:
                 )
             finally:
                 if desk_top_z is not None:
-                    with self._exec_lock:
+                    with self._station_lock:
                         self.checker.station = prev_station
             if best_plan is None or best_summary is None or best_side is None:
                 return {
@@ -702,10 +769,10 @@ class OpenArmSkillService:
                 "plan": best_summary["plan"],
             }
 
-        if desk_top_z is not None:
-            self.update_station({"desk_top_z": desk_top_z})
-
-        def _do(name: str) -> dict[str, Any]:
+        def _do(name: str, tok: CancellationToken) -> dict[str, Any]:
+            tok.raise_if_cancelled()
+            if desk_top_z is not None:
+                self.update_station({"desk_top_z": desk_top_z})
             best_side, best_plan, best_summary, last_summary, cand_n = _plan_best(
                 self.backend.get_state()
             )
@@ -720,7 +787,7 @@ class OpenArmSkillService:
                     "plan": (last_summary or {}).get("plan"),
                 }
             exec_res = self._execute_phases_locked(
-                name, [(p.name, p.trajectory, p.stop_on_contact_n) for p in best_plan.phases]
+                name, [(p.name, p.trajectory, p.stop_on_contact_n) for p in best_plan.phases], tok
             )
             st_after = self.backend.get_state()
             grip_frac = st_after.gripper_left if best_side == "left" else st_after.gripper_right
@@ -732,7 +799,7 @@ class OpenArmSkillService:
             exec_res["inference"] = infer_meta
             return exec_res
 
-        return self._run_exclusive("perceive_grasp", _do)
+        return self._run_exclusive("perceive_grasp", _do, token=token)
 
     @staticmethod
     def _save_grasp_debug_overlay(frame: Any, candidates: list[dict[str, Any]], out_path: Path) -> None:
@@ -783,10 +850,13 @@ class OpenArmSkillService:
         out_path.parent.mkdir(parents=True, exist_ok=True)
         cv2.imwrite(str(out_path), img)
 
-    def place(self, params: dict[str, Any]) -> dict[str, Any]:
+    def place(
+        self, params: dict[str, Any], *, token: CancellationToken | None = None
+    ) -> dict[str, Any]:
         side = self._parse_side(str(params["side"]))
 
-        def _do(name: str) -> dict[str, Any]:
+        def _do(name: str, tok: CancellationToken) -> dict[str, Any]:
+            tok.raise_if_cancelled()
             st = self.backend.get_state()
             target = self._build_target_pose(
                 side,
@@ -820,13 +890,15 @@ class OpenArmSkillService:
                     "plan": pplan.to_summary_dict(),
                 }
             exec_res = self._execute_phases_locked(
-                name, [(p.name, p.trajectory, p.stop_on_contact_n) for p in pplan.phases]
+                name, [(p.name, p.trajectory, p.stop_on_contact_n) for p in pplan.phases], tok
             )
             return {**exec_res, "plan": pplan.to_summary_dict()}
 
-        return self._run_exclusive("place", _do)
+        return self._run_exclusive("place", _do, token=token)
 
-    def set_gripper(self, params: dict[str, Any]) -> dict[str, Any]:
+    def set_gripper(
+        self, params: dict[str, Any], *, token: CancellationToken | None = None
+    ) -> dict[str, Any]:
         side = self._parse_side(str(params["side"]))
         if "width_m" in params and params["width_m"] is not None:
             frac = self.kinematics.width_m_to_open_frac(float(params["width_m"]))
@@ -835,7 +907,8 @@ class OpenArmSkillService:
         else:
             raise ValueError("set_gripper requires 'open_frac' (0..1) or 'width_m'")
 
-        def _do(name: str) -> dict[str, Any]:
+        def _do(name: str, tok: CancellationToken) -> dict[str, Any]:
+            tok.raise_if_cancelled()
             st = self.backend.get_state()
             gl_end = frac if side == "left" else st.gripper_left
             gr_end = frac if side == "right" else st.gripper_right
@@ -848,12 +921,15 @@ class OpenArmSkillService:
                 min_segment_s=float(params.get("duration_s", 0.45)),
             )
             traj = PlannedTrajectory(True, "OK", "gripper", samples=samples, duration_s=dur)
-            return self._execute_phases_locked(name, [("set_gripper", traj, None)])
+            return self._execute_phases_locked(name, [("set_gripper", traj, None)], tok)
 
-        return self._run_exclusive("set_gripper", _do)
+        return self._run_exclusive("set_gripper", _do, token=token)
 
-    def go_ready(self, *, speed_scale: float = 0.8) -> dict[str, Any]:
-        def _do(name: str) -> dict[str, Any]:
+    def go_ready(
+        self, *, speed_scale: float = 0.8, token: CancellationToken | None = None
+    ) -> dict[str, Any]:
+        def _do(name: str, tok: CancellationToken) -> dict[str, Any]:
+            tok.raise_if_cancelled()
             st = self.backend.get_state()
             traj = self.planner.plan_calibrated_homing(
                 st.q_left,
@@ -870,12 +946,15 @@ class OpenArmSkillService:
                     "reason": traj.reason,
                     "plan": traj.to_summary_dict(),
                 }
-            return self._execute_phases_locked(name, [("go_ready", traj, None)])
+            return self._execute_phases_locked(name, [("go_ready", traj, None)], tok)
 
-        return self._run_exclusive("go_ready", _do)
+        return self._run_exclusive("go_ready", _do, token=token)
 
-    def go_park(self, *, speed_scale: float = 0.8) -> dict[str, Any]:
-        def _do(name: str) -> dict[str, Any]:
+    def go_park(
+        self, *, speed_scale: float = 0.8, token: CancellationToken | None = None
+    ) -> dict[str, Any]:
+        def _do(name: str, tok: CancellationToken) -> dict[str, Any]:
+            tok.raise_if_cancelled()
             st = self.backend.get_state()
             traj = self.planner.plan_calibrated_homing(
                 st.q_left,
@@ -892,9 +971,329 @@ class OpenArmSkillService:
                     "reason": traj.reason,
                     "plan": traj.to_summary_dict(),
                 }
-            return self._execute_phases_locked(name, [("go_park", traj, None)])
+            return self._execute_phases_locked(name, [("go_park", traj, None)], tok)
 
-        return self._run_exclusive("go_park", _do)
+        return self._run_exclusive("go_park", _do, token=token)
+
+    def build_registry(self) -> SkillRegistry:
+        """Build (and cache) the single-source ``embodied_ops.skills.SkillRegistry``."""
+        if self._registry is not None:
+            return self._registry
+        reg = SkillRegistry(robot_id="openarm", gate=self.gate)
+        side_schema = {"type": "string", "enum": ["left", "right"]}
+        pos_schema = {"type": "array", "items": {"type": "number"}, "minItems": 3, "maxItems": 3}
+        quat_schema = {"type": "array", "items": {"type": "number"}, "minItems": 4, "maxItems": 4}
+
+        reg.register(
+            SkillSpec(
+                name="get_state",
+                description="Read bimanual OpenArm joint angles, TCP poses, gripper widths, desk/self/obstacle clearances, and active contacts.",
+                access="read",
+            ),
+            lambda _a, _c: self.get_state(),
+        )
+        reg.register(
+            SkillSpec(
+                name="observe_scene",
+                description="Observe the station layout, active obstacles, camera extrinsics, and optionally capture a camera snapshot.",
+                input_schema={
+                    "type": "object",
+                    "properties": {
+                        "camera": {"type": "string", "default": "agent"},
+                        "include_image_b64": {"type": "boolean", "default": False},
+                    },
+                },
+                access="read",
+            ),
+            lambda a, _c: self.observe_scene(
+                camera=str(a.get("camera", "agent")),
+                include_image_b64=bool(a.get("include_image_b64", False)),
+            ),
+        )
+        reg.register(
+            SkillSpec(
+                name="plan_move_eef",
+                description="Dry-run 7-DOF IK and collision-free motion planning to a target end-effector pose without moving the robot.",
+                input_schema={
+                    "type": "object",
+                    "required": ["side", "position"],
+                    "properties": {
+                        "side": side_schema,
+                        "position": pos_schema,
+                        "quat_wxyz": quat_schema,
+                        "yaw_rad": {"type": "number", "default": 0.0},
+                        "pitch_tilt_rad": {"type": "number", "default": 0.25},
+                        "linear": {"type": "boolean", "default": False},
+                        "position_only": {"type": "boolean", "default": False},
+                        "frame": {"type": "string", "default": "base"},
+                    },
+                },
+                access="read",
+            ),
+            lambda a, _c: self.plan_move_eef(a)[1],
+        )
+        reg.register(
+            SkillSpec(
+                name="move_eef",
+                description="Plan, collision-verify, and execute a guarded end-effector motion for the left or right OpenArm.",
+                input_schema={
+                    "type": "object",
+                    "required": ["side", "position"],
+                    "properties": {
+                        "side": side_schema,
+                        "position": pos_schema,
+                        "quat_wxyz": quat_schema,
+                        "yaw_rad": {"type": "number", "default": 0.0},
+                        "pitch_tilt_rad": {"type": "number", "default": 0.25},
+                        "linear": {"type": "boolean", "default": False},
+                        "speed_scale": {"type": "number", "default": 0.85},
+                        "frame": {"type": "string", "default": "base"},
+                        "stop_on_contact_n": {"type": "number"},
+                    },
+                },
+                access="mutate",
+            ),
+            lambda a, c: self.move_eef(a, token=c.token),
+        )
+        reg.register(
+            SkillSpec(
+                name="move_bimanual_eef",
+                description="Simultaneously move both OpenArm end-effectors via coupled 14-DOF IK with live desk and self-collision avoidance.",
+                input_schema={
+                    "type": "object",
+                    "required": ["left", "right"],
+                    "properties": {
+                        "left": {"type": "object", "required": ["position"]},
+                        "right": {"type": "object", "required": ["position"]},
+                        "position_only": {"type": "boolean", "default": False},
+                        "speed_scale": {"type": "number", "default": 0.80},
+                        "frame": {"type": "string", "default": "base"},
+                    },
+                },
+                access="mutate",
+            ),
+            lambda a, c: self.move_bimanual_eef(a, token=c.token),
+        )
+        reg.register(
+            SkillSpec(
+                name="move_joints",
+                description="Plan and execute a collision-verified 7-DOF joint-space move for left or right arm.",
+                input_schema={
+                    "type": "object",
+                    "required": ["side"],
+                    "properties": {
+                        "side": side_schema,
+                        "q_rad": {"type": "array", "items": {"type": "number"}, "minItems": 7, "maxItems": 7},
+                        "q_deg": {"type": "array", "items": {"type": "number"}, "minItems": 7, "maxItems": 7},
+                        "speed_scale": {"type": "number", "default": 0.85},
+                    },
+                },
+                access="mutate",
+            ),
+            lambda a, c: self.move_joints(a, token=c.token),
+        )
+        reg.register(
+            SkillSpec(
+                name="plan_grasp",
+                description="Rank and collision-verify GraspGen 6-DoF grasp candidates without moving the robot.",
+                input_schema={
+                    "type": "object",
+                    "required": ["side"],
+                    "properties": {
+                        "side": side_schema,
+                        "candidates": {"type": "array", "items": {"type": "object"}},
+                        "position": pos_schema,
+                        "quat_wxyz": quat_schema,
+                        "width_m": {"type": "number", "default": 0.06},
+                        "pregrasp_offset_m": {"type": "number", "default": 0.08},
+                        "lift_height_m": {"type": "number", "default": 0.10},
+                        "target_obstacle_id": {"type": "string"},
+                    },
+                },
+                access="read",
+            ),
+            lambda a, _c: self.plan_grasp(a)[1],
+        )
+        reg.register(
+            SkillSpec(
+                name="execute_grasp",
+                description="Rank GraspGen candidates and execute the top collision-free multi-stage grasp.",
+                input_schema={
+                    "type": "object",
+                    "required": ["side"],
+                    "properties": {
+                        "side": side_schema,
+                        "candidates": {"type": "array", "items": {"type": "object"}},
+                        "position": pos_schema,
+                        "quat_wxyz": quat_schema,
+                        "width_m": {"type": "number", "default": 0.06},
+                        "pregrasp_offset_m": {"type": "number", "default": 0.08},
+                        "lift_height_m": {"type": "number", "default": 0.10},
+                        "close_open_frac": {"type": "number", "default": 0.0},
+                        "speed_scale": {"type": "number", "default": 0.80},
+                        "contact_force_limit_n": {"type": "number"},
+                    },
+                },
+                access="mutate",
+            ),
+            lambda a, c: self.execute_grasp(a, token=c.token),
+        )
+        reg.register(
+            SkillSpec(
+                name="perceive_grasp",
+                description="Capture agent RGB-D, query GraspGen-X, and plan (or execute) a collision-free grasp.",
+                input_schema={
+                    "type": "object",
+                    "properties": {
+                        "side": {"type": "string", "enum": ["auto", "left", "right"], "default": "auto"},
+                        "bbox_xyxy": {"type": "array", "items": {"type": "integer"}, "minItems": 4, "maxItems": 4},
+                        "execute": {"type": "boolean", "default": False},
+                        "desk_top_z": {"type": "number"},
+                        "speed_scale": {"type": "number", "default": 0.70},
+                    },
+                },
+                access="mutate",
+            ),
+            lambda a, c: self.perceive_and_grasp(a, token=c.token),
+        )
+        reg.register(
+            SkillSpec(
+                name="place",
+                description="Execute a guarded multi-stage place sequence (preplace -> descend -> release -> retract).",
+                input_schema={
+                    "type": "object",
+                    "required": ["side", "position"],
+                    "properties": {
+                        "side": side_schema,
+                        "position": pos_schema,
+                        "quat_wxyz": quat_schema,
+                        "preplace_height_m": {"type": "number", "default": 0.10},
+                        "release_open_frac": {"type": "number", "default": 0.85},
+                        "speed_scale": {"type": "number", "default": 0.80},
+                    },
+                },
+                access="mutate",
+            ),
+            lambda a, c: self.place(a, token=c.token),
+        )
+        reg.register(
+            SkillSpec(
+                name="set_gripper",
+                description="Open or close the left or right gripper via open_frac (0..1) or width_m.",
+                input_schema={
+                    "type": "object",
+                    "required": ["side"],
+                    "properties": {
+                        "side": side_schema,
+                        "open_frac": {"type": "number"},
+                        "width_m": {"type": "number"},
+                        "duration_s": {"type": "number", "default": 0.45},
+                    },
+                },
+                access="mutate",
+            ),
+            lambda a, c: self.set_gripper(a, token=c.token),
+        )
+        reg.register(
+            SkillSpec(
+                name="go_ready",
+                description="Move both OpenArm arms through the calibrated desk-safe homing trajectory to READY.",
+                input_schema={
+                    "type": "object",
+                    "properties": {"speed_scale": {"type": "number", "default": 0.8}},
+                },
+                access="mutate",
+            ),
+            lambda a, c: self.go_ready(speed_scale=float(a.get("speed_scale", 0.8)), token=c.token),
+        )
+        reg.register(
+            SkillSpec(
+                name="go_park",
+                description="Return both OpenArm arms through the calibrated reverse desk-safe trajectory to PARK.",
+                input_schema={
+                    "type": "object",
+                    "properties": {"speed_scale": {"type": "number", "default": 0.8}},
+                },
+                access="mutate",
+            ),
+            lambda a, c: self.go_park(speed_scale=float(a.get("speed_scale", 0.8)), token=c.token),
+        )
+        reg.register(
+            SkillSpec(
+                name="get_obstacles",
+                description="List dynamic collision obstacles in the OpenArm station.",
+                access="read",
+            ),
+            lambda _a, _c: {"ok": True, "obstacles": self.checker.list_obstacles()},
+        )
+        reg.register(
+            SkillSpec(
+                name="manage_obstacles",
+                description="Add, remove, list, or clear dynamic collision obstacles in the OpenArm station.",
+                input_schema={
+                    "type": "object",
+                    "required": ["action"],
+                    "properties": {
+                        "action": {"type": "string", "enum": ["list", "add", "remove", "clear"]},
+                        "obstacle": {"type": "object"},
+                        "obstacle_id": {"type": "string"},
+                    },
+                },
+                access="mutate",
+            ),
+            self._handle_manage_obstacles,
+        )
+        reg.register(
+            SkillSpec(
+                name="get_station",
+                description="Read physical station bounds (desk_top_z, safety_margin_m).",
+                access="read",
+            ),
+            lambda _a, _c: self.get_station(),
+        )
+        reg.register(
+            SkillSpec(
+                name="set_station",
+                description="Atomically update physical station bounds (e.g., desk_top_z, safety_margin_m).",
+                input_schema={"type": "object", "properties": {"desk_top_z": {"type": "number"}}},
+                access="mutate",
+                mcp_name="robot_set_station",
+            ),
+            lambda a, _c: self.update_station(a) if a else self.get_station(),
+        )
+        reg.register(
+            SkillSpec(
+                name="calibration",
+                description="Read hand-eye camera extrinsics and intrinsics.",
+                access="read",
+            ),
+            lambda _a, _c: {"ok": True, "cameras": self.calibration.to_dict()},
+        )
+        reg.register(
+            SkillSpec(
+                name="stop",
+                description="Immediately signal cancellation of any executing or preparing skill.",
+                access="control",
+            ),
+            lambda a, _c: self.stop(str(a.get("reason", "stop_requested"))),
+        )
+        self._registry = reg
+        return reg
+
+    def _handle_manage_obstacles(
+        self, args: dict[str, Any], _ctx: SkillContext
+    ) -> dict[str, Any]:
+        action = str(args.get("action", "list")).lower()
+        if action == "list":
+            return {"ok": True, "obstacles": self.checker.list_obstacles()}
+        if action == "add":
+            obs_spec = args.get("obstacle") or args
+            return self.add_obstacle(obs_spec)
+        if action == "remove":
+            return self.remove_obstacle(str(args["obstacle_id"]))
+        if action == "clear":
+            return self.clear_obstacles()
+        raise ValueError(f"Unsupported manage_obstacles action: {action!r}")
 
 
 def build_skill_service(
@@ -936,139 +1335,92 @@ def create_skill_http_server(
     *,
     host: str = DEFAULT_SKILL_HOST,
     port: int = DEFAULT_SKILL_PORT,
-) -> ThreadingHTTPServer:
-    """Create lightweight HTTP JSON server wrapping `OpenArmSkillService`."""
+) -> SkillHttpServer:
+    """Create unified ``embodied_ops.skills.SkillHttpServer`` preserving all OpenArm routes."""
+    import json
 
-    class SkillHandler(BaseHTTPRequestHandler):
-        server_version = "OpenArmSkillServer/1"
+    registry = service.build_registry()
 
-        def _send_json(self, status: HTTPStatus, payload: dict[str, Any]) -> None:
-            body = json.dumps(payload, ensure_ascii=False).encode("utf-8")
-            self.send_response(int(status))
-            self.send_header("Content-Type", "application/json; charset=utf-8")
-            self.send_header("Content-Length", str(len(body)))
-            self.end_headers()
-            self.wfile.write(body)
+    routes = (
+        RouteBinding("GET", "/api/state", "get_state"),
+        RouteBinding(
+            "GET",
+            "/api/scene",
+            "observe_scene",
+            arg_builder=lambda _b, qs: {
+                "camera": qs.get("camera", ["agent"])[0],
+                "include_image_b64": qs.get("include_image", ["0"])[0] in ("1", "true", "yes"),
+            },
+        ),
+        RouteBinding("GET", "/api/obstacles", "get_obstacles"),
+        RouteBinding("GET", "/api/calibration", "calibration"),
+        RouteBinding("GET", "/api/station", "get_station"),
+        RouteBinding("POST", "/api/plan/move_eef", "plan_move_eef"),
+        RouteBinding("POST", "/api/skill/move_eef", "move_eef"),
+        RouteBinding("POST", "/api/skill/move_bimanual_eef", "move_bimanual_eef"),
+        RouteBinding("POST", "/api/skill/move_joints", "move_joints"),
+        RouteBinding("POST", "/api/plan/grasp", "plan_grasp"),
+        RouteBinding("POST", "/api/skill/grasp", "execute_grasp"),
+        RouteBinding("POST", "/api/skill/perceive_grasp", "perceive_grasp"),
+        RouteBinding("POST", "/api/skill/place", "place"),
+        RouteBinding("POST", "/api/skill/gripper", "set_gripper"),
+        RouteBinding("POST", "/api/skill/ready", "go_ready"),
+        RouteBinding("POST", "/api/skill/park", "go_park"),
+        RouteBinding("POST", "/api/skill/stop", "stop"),
+        RouteBinding(
+            "POST",
+            "/api/obstacles",
+            "manage_obstacles",
+            arg_builder=lambda b, _q: {"action": "add", "obstacle": b},
+        ),
+        RouteBinding(
+            "POST",
+            "/api/obstacles/clear",
+            "manage_obstacles",
+            arg_builder=lambda _b, _q: {"action": "clear"},
+        ),
+        RouteBinding("POST", "/api/station", "set_station"),
+    )
 
-        def _read_json(self) -> dict[str, Any]:
-            length = int(self.headers.get("Content-Length", "0"))
-            if length <= 0:
-                return {}
-            if length > _MAX_BODY_BYTES:
-                raise ValueError("Request body exceeds 2 MB limit")
-            raw = self.rfile.read(length)
-            data = json.loads(raw.decode("utf-8"))
-            if not isinstance(data, dict):
-                raise ValueError("JSON body must be an object")
-            return data
+    def _custom_get(path: str, _qs: dict[str, list[str]], _body: bytes | None):
+        if path.startswith("/api/camera/") and path.endswith(".jpg"):
+            role = path[len("/api/camera/") : -len(".jpg")]
+            jpg = service.backend.capture_camera_jpeg(role)
+            if jpg is None:
+                err = json.dumps({"ok": False, "error": f"No frame for {role}"}).encode("utf-8")
+                return (404, "application/json; charset=utf-8", err)
+            return (200, "image/jpeg", jpg)
+        return None
 
-        def do_GET(self) -> None:
-            parsed = urlsplit(self.path)
-            path = parsed.path
-            qs = parse_qs(parsed.query)
-            try:
-                if path in ("/health", "/healthz"):
-                    st = service.backend.get_state()
-                    self._send_json(
-                        HTTPStatus.OK, {"ok": True, "backend": st.backend, "live": st.live}
-                    )
-                elif path == "/api/state":
-                    self._send_json(HTTPStatus.OK, service.get_state())
-                elif path == "/api/scene":
-                    cam = qs.get("camera", ["agent"])[0]
-                    inc = qs.get("include_image", ["0"])[0] in ("1", "true", "yes")
-                    self._send_json(
-                        HTTPStatus.OK, service.observe_scene(camera=cam, include_image_b64=inc)
-                    )
-                elif path == "/api/obstacles":
-                    self._send_json(
-                        HTTPStatus.OK, {"ok": True, "obstacles": service.checker.list_obstacles()}
-                    )
-                elif path == "/api/calibration":
-                    self._send_json(
-                        HTTPStatus.OK, {"ok": True, "cameras": service.calibration.to_dict()}
-                    )
-                elif path == "/api/station":
-                    self._send_json(HTTPStatus.OK, service.get_station())
-                elif path.startswith("/api/camera/") and path.endswith(".jpg"):
-                    role = path[len("/api/camera/") : -len(".jpg")]
-                    jpg = service.backend.capture_camera_jpeg(role)
-                    if jpg is None:
-                        self._send_json(
-                            HTTPStatus.NOT_FOUND, {"ok": False, "error": f"No frame for {role}"}
-                        )
-                        return
-                    self.send_response(int(HTTPStatus.OK))
-                    self.send_header("Content-Type", "image/jpeg")
-                    self.send_header("Content-Length", str(len(jpg)))
-                    self.end_headers()
-                    self.wfile.write(jpg)
-                else:
-                    self._send_json(
-                        HTTPStatus.NOT_FOUND, {"ok": False, "error": f"Unknown path {path}"}
-                    )
-            except Exception as exc:
-                self._send_json(HTTPStatus.BAD_REQUEST, {"ok": False, "error": str(exc)})
+    def _custom_delete(path: str, _qs: dict[str, list[str]], _body: bytes | None):
+        if path.startswith("/api/obstacles/"):
+            obs_id = path[len("/api/obstacles/") :]
+            res = registry.invoke("manage_obstacles", {"action": "remove", "obstacle_id": obs_id}, caller="http")
+            # Preserve legacy HTTP 200 status for DELETE /api/obstacles/<id> (even when ok=False).
+            http_status = 200 if res.status_code in (200, 409) and res.payload.get("removed_id") == obs_id else res.status_code
+            return (http_status, "application/json; charset=utf-8", json.dumps(res.to_dict()).encode("utf-8"))
+        return None
 
-        def do_POST(self) -> None:
-            path = urlsplit(self.path).path
-            try:
-                body = self._read_json()
-                if path == "/api/plan/move_eef":
-                    _, res = service.plan_move_eef(body)
-                elif path == "/api/skill/move_eef":
-                    res = service.move_eef(body)
-                elif path == "/api/skill/move_bimanual_eef":
-                    res = service.move_bimanual_eef(body)
-                elif path == "/api/skill/move_joints":
-                    res = service.move_joints(body)
-                elif path == "/api/plan/grasp":
-                    _, res = service.plan_grasp(body)
-                elif path == "/api/skill/grasp":
-                    res = service.execute_grasp(body)
-                elif path == "/api/skill/perceive_grasp":
-                    res = service.perceive_and_grasp(body)
-                elif path == "/api/skill/place":
-                    res = service.place(body)
-                elif path == "/api/skill/gripper":
-                    res = service.set_gripper(body)
-                elif path == "/api/skill/ready":
-                    res = service.go_ready(speed_scale=float(body.get("speed_scale", 0.8)))
-                elif path == "/api/skill/park":
-                    res = service.go_park(speed_scale=float(body.get("speed_scale", 0.8)))
-                elif path == "/api/skill/stop":
-                    res = service.stop()
-                elif path == "/api/obstacles":
-                    res = service.add_obstacle(body)
-                elif path == "/api/obstacles/clear":
-                    res = service.clear_obstacles()
-                elif path == "/api/station":
-                    res = service.update_station(body)
-                else:
-                    self._send_json(
-                        HTTPStatus.NOT_FOUND, {"ok": False, "error": f"Unknown path {path}"}
-                    )
-                    return
-                self._send_json(HTTPStatus.OK, res)
-            except Exception as exc:
-                self._send_json(HTTPStatus.BAD_REQUEST, {"ok": False, "error": str(exc)})
+    def _health() -> dict[str, Any]:
+        st = service.backend.get_state()
+        return {
+            "ok": True,
+            "robot_id": "openarm",
+            "backend": st.backend,
+            "live": st.live,
+            "gate": service.gate.snapshot(),
+        }
 
-        def do_DELETE(self) -> None:
-            path = urlsplit(self.path).path
-            if path.startswith("/api/obstacles/"):
-                obs_id = path[len("/api/obstacles/") :]
-                self._send_json(HTTPStatus.OK, service.remove_obstacle(obs_id))
-            else:
-                self._send_json(
-                    HTTPStatus.NOT_FOUND, {"ok": False, "error": f"Unknown path {path}"}
-                )
-
-        def log_message(self, format: str, *args: Any) -> None:
-            return
-
-    server = ThreadingHTTPServer((host, port), SkillHandler)
-    server.daemon_threads = True
-    return server
+    return SkillHttpServer(
+        registry,
+        host=host,
+        port=port,
+        routes=routes,
+        custom_get_handler=_custom_get,
+        custom_delete_handler=_custom_delete,
+        health_provider=_health,
+        max_body_bytes=_MAX_BODY_BYTES,
+    )
 
 
 def serve_skill_server(
@@ -1099,8 +1451,8 @@ def serve_skill_server(
     )
 
     def _on_term(_signum: int, _frame: Any) -> None:
-        service.stop()
-        threading.Thread(target=server.shutdown, daemon=True).start()
+        service.stop("sigterm")
+        server.request_stop()
 
     prev_term = signal.getsignal(signal.SIGTERM)
     if threading.current_thread() is threading.main_thread():
@@ -1112,6 +1464,6 @@ def serve_skill_server(
     finally:
         if threading.current_thread() is threading.main_thread():
             signal.signal(signal.SIGTERM, prev_term)
-        server.server_close()
+        server.close(timeout_s=5.0)
         service.close()
     return 0

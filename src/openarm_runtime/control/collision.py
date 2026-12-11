@@ -133,12 +133,16 @@ class CollisionReport:
     hit_obstacle_id: str | None = None
 
     def to_dict(self) -> dict[str, Any]:
+        def _opt_round(val: float) -> float | None:
+            f = float(val)
+            return round(f, 5) if math.isfinite(f) else None
+
         return {
             "collision": self.collision,
             "reason": self.reason,
-            "min_desk_clearance_m": round(float(self.min_desk_clearance_m), 5),
-            "min_self_clearance_m": round(float(self.min_self_clearance_m), 5),
-            "min_obstacle_clearance_m": round(float(self.min_obstacle_clearance_m), 5),
+            "min_desk_clearance_m": _opt_round(self.min_desk_clearance_m),
+            "min_self_clearance_m": _opt_round(self.min_self_clearance_m),
+            "min_obstacle_clearance_m": _opt_round(self.min_obstacle_clearance_m),
             "detail": self.detail,
             "hit_obstacle_id": self.hit_obstacle_id,
         }

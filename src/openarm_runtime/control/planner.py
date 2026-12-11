@@ -88,6 +88,10 @@ class PlannedTrajectory:
     target_q_rad: np.ndarray | None = None
 
     def to_summary_dict(self) -> dict[str, Any]:
+        def _opt_round(val: float) -> float | None:
+            f = float(val)
+            return round(f, 5) if math.isfinite(f) else None
+
         return {
             "success": self.success,
             "reason": self.reason,
@@ -95,9 +99,9 @@ class PlannedTrajectory:
             "duration_s": round(float(self.duration_s), 4),
             "sample_count": len(self.samples),
             "waypoint_count": len(self.waypoints_q),
-            "min_desk_clearance_m": round(float(self.min_desk_clearance_m), 5),
-            "min_self_clearance_m": round(float(self.min_self_clearance_m), 5),
-            "min_obstacle_clearance_m": round(float(self.min_obstacle_clearance_m), 5),
+            "min_desk_clearance_m": _opt_round(self.min_desk_clearance_m),
+            "min_self_clearance_m": _opt_round(self.min_self_clearance_m),
+            "min_obstacle_clearance_m": _opt_round(self.min_obstacle_clearance_m),
             "detail": self.detail,
             "target_q_deg": (
                 None

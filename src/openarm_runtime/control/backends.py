@@ -21,6 +21,7 @@ from urllib.error import URLError
 from urllib.request import urlopen
 
 import numpy as np
+from embodied_ops.runtime import ArmSample, ArmSpec, RobotSnapshot
 
 from .openarm_model import OpenArmKinematics, Side
 from .planner import PlannedTrajectory
@@ -74,8 +75,30 @@ class ExecutionResult:
         }
 
 
+def openarm_arm_specs(kinematics: OpenArmKinematics) -> tuple[ArmSpec, ArmSpec]:
+    """Build canonical ``embodied_ops.runtime.ArmSpec`` descriptors for bimanual OpenArm."""
+    specs: list[ArmSpec] = []
+    for side in ("left", "right"):
+        lo, hi = kinematics.joint_limits(side)
+        specs.append(
+            ArmSpec(
+                arm_id=side,
+                joint_names=tuple(f"{side}_joint{i + 1}" for i in range(7)),
+                lower_limits_rad=tuple(float(v) for v in lo),
+                upper_limits_rad=tuple(float(v) for v in hi),
+                has_gripper=True,
+                gripper_binary=False,
+            )
+        )
+    return (specs[0], specs[1])
+
+
 class RobotBackend(Protocol):
     name: str
+
+    def arm_specs(self) -> tuple[ArmSpec, ...]: ...
+
+    def snapshot(self) -> RobotSnapshot: ...
 
     def get_state(self) -> RobotStateSnapshot: ...
 
@@ -125,6 +148,28 @@ class DryRunBackend:
         self._qr = self.kinematics.ready_rad["right"].copy()
         self._gl = self.kinematics.ready_gripper_open_frac
         self._gr = self.kinematics.ready_gripper_open_frac
+        self._seq = 1
+        self._mono_s = time.monotonic()
+
+    def arm_specs(self) -> tuple[ArmSpec, ...]:
+        return openarm_arm_specs(self.kinematics)
+
+    def snapshot(self) -> RobotSnapshot:
+        with self._lock:
+            now = self._mono_s
+            seq = self._seq
+            ql = tuple(float(v) for v in self._ql)
+            qr = tuple(float(v) for v in self._qr)
+            gl, gr = float(self._gl), float(self._gr)
+        return RobotSnapshot(
+            robot_id="openarm",
+            mode=self.name,
+            arms={
+                "left": ArmSample("left", ql, gl, seq=seq, monotonic_s=now),
+                "right": ArmSample("right", qr, gr, seq=seq, monotonic_s=now),
+            },
+            live=True,
+        )
 
     def get_state(self) -> RobotStateSnapshot:
         with self._lock:
@@ -157,6 +202,8 @@ class DryRunBackend:
             self._qr = last.q_right.copy()
             self._gl = float(last.gripper_left)
             self._gr = float(last.gripper_right)
+            self._seq += 1
+            self._mono_s = time.monotonic()
         return ExecutionResult(
             ok=True,
             reason="OK",
@@ -210,6 +257,35 @@ class MuJoCoSimBackend:
             pkt = encode_vl1s_packet(side, self._seq[side], q8, q8)
             with contextlib.suppress(OSError):
                 self._tx_sock.sendto(pkt, str(self._web_vl1s))
+
+    def arm_specs(self) -> tuple[ArmSpec, ...]:
+        return openarm_arm_specs(self.kinematics)
+
+    def snapshot(self) -> RobotSnapshot:
+        st = self.twin.get_state()
+        now = time.monotonic()
+        return RobotSnapshot(
+            robot_id="openarm",
+            mode=self.name,
+            arms={
+                "left": ArmSample(
+                    "left",
+                    tuple(float(v) for v in st["left"]["q_rad"]),
+                    float(st["left"]["gripper_open_frac"]),
+                    seq=int(self._seq["left"]),
+                    monotonic_s=now,
+                ),
+                "right": ArmSample(
+                    "right",
+                    tuple(float(v) for v in st["right"]["q_rad"]),
+                    float(st["right"]["gripper_open_frac"]),
+                    seq=int(self._seq["right"]),
+                    monotonic_s=now,
+                ),
+            },
+            live=True,
+            contacts=tuple(st.get("contacts", ())),
+        )
 
     def get_state(self) -> RobotStateSnapshot:
         st = self.twin.get_state()
@@ -354,7 +430,9 @@ class RealOap1Backend:
         self._client.__enter__()
 
         self._lock = threading.Lock()
+        self._tx_lock = threading.Lock()
         self._stop_bg = threading.Event()
+        self._max_side_skew_s = 0.05
         self._ql = self.kinematics.ready_rad["left"].copy()
         self._qr = self.kinematics.ready_rad["right"].copy()
         self._gl = self.kinematics.ready_gripper_open_frac
@@ -412,8 +490,9 @@ class RealOap1Backend:
             dec = decode_wire_packet(payload, _VL1S_MAGIC)
             if dec is None:
                 continue
-            side, seq, _mono, _leader, follower = dec
+            side, seq, mono_ns, _leader, follower = dec
             now = time.monotonic()
+            acq_s = (mono_ns * 1e-9) if mono_ns > 0 else now
             g_frac = self.kinematics.j8_rad_to_gripper_open_frac(side, follower[7])
             with self._lock:
                 if seq <= self._last_rx_seq[side]:
@@ -425,7 +504,7 @@ class RealOap1Backend:
                 else:
                     self._qr = np.asarray(follower[:7], dtype=np.float64)
                     self._gr = g_frac
-                self._last_rx[side] = now
+                self._last_rx[side] = acq_s
                 ql_c, qr_c, gl_c, gr_c = self._ql.copy(), self._qr.copy(), self._gl, self._gr
             if self._mirror_twin is not None:
                 self._mirror_twin.set_bimanual_state(ql_c, qr_c, gl_c, gr_c)
@@ -443,40 +522,77 @@ class RealOap1Backend:
         gr_rad = self.kinematics.gripper_open_frac_to_j8_rad("right", g_right)
         dql = [0.0] * 8 if dq_left is None else [*list(dq_left), 0.0]
         dqr = [0.0] * 8 if dq_right is None else [*list(dq_right), 0.0]
-        self._client.send_bimanual(
-            [*list(q_left), gl_rad],
-            [*list(q_right), gr_rad],
-            left_dq_rad_s=dql,
-            right_dq_rad_s=dqr,
-        )
+        with self._tx_lock:
+            self._client.send_bimanual(
+                [*list(q_left), gl_rad],
+                [*list(q_right), gr_rad],
+                left_dq_rad_s=dql,
+                right_dq_rad_s=dqr,
+            )
 
     def _keepalive_loop(self) -> None:
         """Keep OAP1 alive at 150 Hz with dq=0 between skills so C++ watchdog stays happy."""
         dt = 1.0 / 150.0
         while not self._stop_bg.is_set():
             t0 = time.monotonic()
-            send_args = None
-            with self._lock:
-                if self._hold_active and not self._streaming_traj and self._is_live_locked(t0):
-                    send_args = (
-                        self._hold_ql.copy(),
-                        self._hold_gl,
-                        self._hold_qr.copy(),
-                        self._hold_gr,
-                    )
-            if send_args is not None and self.policy_socket.exists():
-                with contextlib.suppress(OSError):
-                    self._send_oap1_pair(*send_args)
+            # Serialize hold check + send under _tx_lock so an old hold packet can never
+            # interleave after a trajectory thread starts streaming.
+            with self._tx_lock:
+                send_args = None
+                with self._lock:
+                    if self._hold_active and not self._streaming_traj and self._is_live_locked(t0):
+                        send_args = (
+                            self._hold_ql.copy(),
+                            self._hold_gl,
+                            self._hold_qr.copy(),
+                            self._hold_gr,
+                        )
+                if send_args is not None and self.policy_socket.exists():
+                    gl_rad = self.kinematics.gripper_open_frac_to_j8_rad("left", send_args[1])
+                    gr_rad = self.kinematics.gripper_open_frac_to_j8_rad("right", send_args[3])
+                    with contextlib.suppress(OSError):
+                        self._client.send_bimanual(
+                            [*list(send_args[0]), gl_rad],
+                            [*list(send_args[2]), gr_rad],
+                            left_dq_rad_s=[0.0] * 8,
+                            right_dq_rad_s=[0.0] * 8,
+                        )
             rem = dt - (time.monotonic() - t0)
             if rem > 0.0:
                 time.sleep(rem)
 
     def _is_live_locked(self, now: float) -> bool:
+        age_l = now - self._last_rx["left"]
+        age_r = now - self._last_rx["right"]
         return (
             self._last_rx["left"] > 0.0
             and self._last_rx["right"] > 0.0
-            and (now - self._last_rx["left"]) <= self._fresh_timeout_s
-            and (now - self._last_rx["right"]) <= self._fresh_timeout_s
+            and 0.0 <= age_l <= self._fresh_timeout_s
+            and 0.0 <= age_r <= self._fresh_timeout_s
+            and abs(self._last_rx["left"] - self._last_rx["right"]) <= self._max_side_skew_s
+        )
+
+    def arm_specs(self) -> tuple[ArmSpec, ...]:
+        return openarm_arm_specs(self.kinematics)
+
+    def snapshot(self) -> RobotSnapshot:
+        now = time.monotonic()
+        ft = self._ft_reader() if self._ft_reader is not None else None
+        with self._lock:
+            live = self._is_live_locked(now)
+            ql = tuple(float(v) for v in self._ql)
+            qr = tuple(float(v) for v in self._qr)
+            gl, gr = float(self._gl), float(self._gr)
+            seq_l, seq_r = int(self._last_rx_seq["left"]), int(self._last_rx_seq["right"])
+            t_l, t_r = float(self._last_rx["left"]), float(self._last_rx["right"])
+        return RobotSnapshot(
+            robot_id="openarm",
+            mode=self.name,
+            arms={
+                "left": ArmSample("left", ql, gl, seq=seq_l, monotonic_s=t_l),
+                "right": ArmSample("right", qr, gr, seq=seq_r, monotonic_s=t_r, ft_wrench_n=ft),
+            },
+            live=live,
         )
 
     def get_state(self) -> RobotStateSnapshot:
@@ -645,22 +761,47 @@ class RealOap1Backend:
                 if rem > 0.0:
                     time.sleep(rem)
 
-            # Latch final commanded pose into 150 Hz background hold with dq=0 and settle 60 ms
+            # Keep trajectory ownership through settling so STOP/telemetry drop aborts cleanly.
             last = samples[-1]
+            for settle_idx in range(9):
+                now = time.monotonic()
+                with self._lock:
+                    still_live = self._is_live_locked(now)
+                if not still_live:
+                    self._latch_hold_from_measured()
+                    return ExecutionResult(
+                        False,
+                        "NOT_LIVE",
+                        total,
+                        total,
+                        now - t_start,
+                        "VL1S telemetry dropped during settle",
+                    )
+                if stop_event.is_set():
+                    self._latch_hold_from_measured()
+                    with contextlib.suppress(OSError):
+                        self._send_oap1_pair(
+                            self._hold_ql, self._hold_gl, self._hold_qr, self._hold_gr
+                        )
+                    return ExecutionResult(
+                        False,
+                        "ABORTED",
+                        total,
+                        total,
+                        now - t_start,
+                        f"aborted during settle step {settle_idx}; holding measured pose",
+                    )
+                with contextlib.suppress(OSError):
+                    self._send_oap1_pair(
+                        last.q_left, last.gripper_left, last.q_right, last.gripper_right
+                    )
+                time.sleep(dt)
             with self._lock:
                 self._hold_ql = last.q_left.copy()
                 self._hold_qr = last.q_right.copy()
                 self._hold_gl = float(last.gripper_left)
                 self._hold_gr = float(last.gripper_right)
                 self._streaming_traj = False
-            for _ in range(9):
-                if stop_event.is_set():
-                    break
-                with contextlib.suppress(OSError):
-                    self._send_oap1_pair(
-                        last.q_left, last.gripper_left, last.q_right, last.gripper_right
-                    )
-                time.sleep(dt)
             return ExecutionResult(
                 True,
                 "OK",

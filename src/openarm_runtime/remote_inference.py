@@ -26,6 +26,12 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
 
+from embodied_ops.inference import (
+    InferenceEndpoint,
+    ManagedInferenceLease,
+    ManagedResource,
+)
+
 DEFAULT_SSH_HOST = os.environ.get("OPENARM_INFER_SSH_HOST", os.environ.get("VLAI_INFER_SSH_HOST", "work-pc"))
 DEFAULT_MEMORY_MAX = "30G"
 _REPO_ROOT = Path(__file__).resolve().parents[2]
@@ -227,6 +233,178 @@ def _verify_ws_handshake(port: int, *, timeout_s: float = 15.0) -> dict[str, Any
             time.sleep(0.5)
 
 
+def _launch_remote_unit(profile: InferenceProfile, repo_root: Path) -> None:
+    ssh = _ssh_cmd(profile.ssh_host)
+    remote_dir = _resolve_remote_dir(ssh, profile.remote_dir)
+    if profile.sync_files:
+        subprocess.run(
+            [
+                *ssh,
+                f"mkdir -p {shlex.quote(remote_dir)}/bin "
+                f"{shlex.quote(remote_dir)}/tmp "
+                f"{shlex.quote(remote_dir)}/cache",
+            ],
+            check=True,
+        )
+        for rel_src, rel_dst in profile.sync_files:
+            src = repo_root / rel_src
+            dst = f"{profile.ssh_host}:{remote_dir}/{rel_dst}"
+            subprocess.run(
+                ["scp", "-o", "BatchMode=yes", "-o", "ConnectTimeout=8", str(src), dst],
+                check=True,
+            )
+    subprocess.run(
+        [*ssh, f"systemctl --user reset-failed {shlex.quote(profile.unit_service)}"],
+        capture_output=True,
+    )
+    env_flags: list[str] = []
+    for env_key in ("OPENARM_INFER_ROOT", "VLAI_INFERENCE_ROOT", "VLAI_PYTHON"):
+        env_val = os.environ.get(env_key)
+        if env_val:
+            env_flags.append(f"--setenv={env_key}={env_val}")
+    launch = [
+        "systemd-run",
+        "--user",
+        f"--unit={profile.unit}",
+        f"--property=MemoryMax={profile.memory_max}",
+        "--property=MemorySwapMax=0",
+        *env_flags,
+        f"--working-directory={remote_dir}",
+        "/bin/bash",
+        "-lc",
+        profile.serve_cmd,
+    ]
+    subprocess.run([*ssh, shlex.join(launch)], check=True)
+    print(
+        f"[START] Remote 4090 unit {profile.unit_service} launched ({profile.memory_max} cap)",
+        flush=True,
+    )
+
+
+def _stop_remote_unit(profile: InferenceProfile) -> None:
+    ssh = _ssh_cmd(profile.ssh_host)
+    res = subprocess.run(
+        [*ssh, f"systemctl --user stop {shlex.quote(profile.unit_service)}"],
+        capture_output=True,
+        text=True,
+    )
+    if res.returncode != 0 and _remote_unit_state(profile) == "active":
+        raise RuntimeError(
+            f"failed to stop remote unit {profile.unit_service}: {res.stderr.strip() or res.returncode}"
+        )
+    subprocess.run(
+        [*ssh, f"systemctl --user reset-failed {shlex.quote(profile.unit_service)}"],
+        capture_output=True,
+    )
+
+
+def _launch_local_tunnel(profile: InferenceProfile) -> None:
+    if _tcp_port_open(profile.port):
+        raise RuntimeError(
+            f"Local port 127.0.0.1:{profile.port} is already bound by another process "
+            f"(not tmux session {profile.tunnel_session!r}); stop it before starting {profile.name!r}."
+        )
+    tunnel_cmd = [
+        "ssh",
+        "-o",
+        "BatchMode=yes",
+        "-o",
+        "ConnectTimeout=8",
+        "-NT",
+        "-o",
+        "ExitOnForwardFailure=yes",
+        "-o",
+        "ServerAliveInterval=15",
+        "-o",
+        "ServerAliveCountMax=3",
+        "-L",
+        f"127.0.0.1:{profile.port}:127.0.0.1:{profile.port}",
+        profile.ssh_host,
+    ]
+    subprocess.run(
+        [
+            "tmux",
+            "new-session",
+            "-d",
+            "-s",
+            profile.tunnel_session,
+            "exec " + shlex.join(tunnel_cmd),
+        ],
+        check=True,
+    )
+    print(
+        f"[TUNNEL] Opened {profile.tunnel_session}: "
+        f"127.0.0.1:{profile.port} -> {profile.ssh_host}:{profile.port}",
+        flush=True,
+    )
+
+
+def _stop_local_tunnel(profile: InferenceProfile) -> None:
+    if _tmux_session_alive(profile.tunnel_session):
+        res = subprocess.run(
+            ["tmux", "kill-session", "-t", profile.tunnel_session],
+            capture_output=True,
+            text=True,
+        )
+        if res.returncode != 0 and _tmux_session_alive(profile.tunnel_session):
+            raise RuntimeError(
+                f"failed to stop tmux tunnel {profile.tunnel_session}: {res.stderr.strip() or res.returncode}"
+            )
+
+
+def _wait_and_verify_profile(
+    profile: InferenceProfile,
+    *,
+    warmup: bool = True,
+    wait_ready_s: float = 120.0,
+) -> dict[str, Any]:
+    ssh = _ssh_cmd(profile.ssh_host)
+    deadline = time.monotonic() + float(wait_ready_s)
+    remote_check_at = 0.0
+    while True:
+        now = time.monotonic()
+        if now >= remote_check_at:
+            remote_check_at = now + 2.0
+            u_state = _remote_unit_state(profile)
+            if u_state in ("failed", "inactive"):
+                logs = subprocess.run(
+                    [
+                        *ssh,
+                        f"journalctl --user -u {shlex.quote(profile.unit_service)} -n 20 --no-pager",
+                    ],
+                    capture_output=True,
+                    text=True,
+                ).stdout
+                raise RuntimeError(
+                    f"Remote 4090 service {profile.unit_service} exited ({u_state}):\n{logs}"
+                )
+            port_ready = (
+                subprocess.run(
+                    [*ssh, f"ss -tln | grep -q ':{profile.port} '"],
+                    capture_output=True,
+                ).returncode
+                == 0
+            )
+            if port_ready and _tcp_port_open(profile.port):
+                break
+        if now >= deadline:
+            raise TimeoutError(
+                f"Timed out waiting {wait_ready_s:.0f}s for {profile.unit_service} on port {profile.port}"
+            )
+        time.sleep(0.5)
+
+    metadata: dict[str, Any] = {}
+    if warmup:
+        if profile.protocol == "http":
+            import urllib.request
+
+            with urllib.request.urlopen(f"http://127.0.0.1:{profile.port}/health", timeout=15.0) as resp:
+                metadata = json.loads(resp.read().decode("utf-8"))
+        else:
+            metadata = _verify_ws_handshake(profile.port)
+    return metadata
+
+
 def start_profile(
     name: str,
     *,
@@ -234,163 +412,26 @@ def start_profile(
     wait_ready_s: float = 120.0,
     repo_root: Path = _REPO_ROOT,
 ) -> dict[str, Any]:
-    """Start (or reuse) remote 4090 systemd unit + local SSH tunnel + WebSocket readiness check."""
+    """Start (or reuse) remote 4090 systemd unit + local SSH tunnel + readiness check."""
     profile = get_profile(name)
-    ssh = _ssh_cmd(profile.ssh_host)
-
-    state = _remote_unit_state(profile)
-    already_active = state == "active"
-    started_here = False
+    already_active = _remote_unit_state(profile) == "active"
+    started_unit = False
+    started_tunnel = False
     try:
         if not already_active:
-            remote_dir = _resolve_remote_dir(ssh, profile.remote_dir)
-            if profile.sync_files:
-                subprocess.run(
-                    [
-                        *ssh,
-                        f"mkdir -p {shlex.quote(remote_dir)}/bin "
-                        f"{shlex.quote(remote_dir)}/tmp "
-                        f"{shlex.quote(remote_dir)}/cache",
-                    ],
-                    check=True,
-                )
-                for rel_src, rel_dst in profile.sync_files:
-                    src = repo_root / rel_src
-                    dst = f"{profile.ssh_host}:{remote_dir}/{rel_dst}"
-                    subprocess.run(
-                        ["scp", "-o", "BatchMode=yes", "-o", "ConnectTimeout=8", str(src), dst],
-                        check=True,
-                    )
-            subprocess.run(
-                [*ssh, f"systemctl --user reset-failed {shlex.quote(profile.unit_service)}"],
-                capture_output=True,
-            )
-            env_flags: list[str] = []
-            for env_key in ("OPENARM_INFER_ROOT", "VLAI_INFERENCE_ROOT", "VLAI_PYTHON"):
-                env_val = os.environ.get(env_key)
-                if env_val:
-                    env_flags.append(f"--setenv={env_key}={env_val}")
-            launch = [
-                "systemd-run",
-                "--user",
-                f"--unit={profile.unit}",
-                f"--property=MemoryMax={profile.memory_max}",
-                "--property=MemorySwapMax=0",
-                *env_flags,
-                f"--working-directory={remote_dir}",
-                "/bin/bash",
-                "-lc",
-                profile.serve_cmd,
-            ]
-            subprocess.run([*ssh, shlex.join(launch)], check=True)
-            started_here = True
-            print(
-                f"[START] Remote 4090 unit {profile.unit_service} launched ({profile.memory_max} cap)",
-                flush=True,
-            )
+            _launch_remote_unit(profile, repo_root)
+            started_unit = True
         else:
             print(f"[REUSE] Remote 4090 unit {profile.unit_service} already active", flush=True)
-
-        # Ensure local SSH tunnel is open on 127.0.0.1:<port>
         if not _tmux_session_alive(profile.tunnel_session):
-            if _tcp_port_open(profile.port):
-                raise RuntimeError(
-                    f"Local port 127.0.0.1:{profile.port} is already bound by another process "
-                    f"(not tmux session {profile.tunnel_session!r}); stop it before starting {profile.name!r}."
-                )
-            tunnel_cmd = [
-                "ssh",
-                "-o",
-                "BatchMode=yes",
-                "-o",
-                "ConnectTimeout=8",
-                "-NT",
-                "-o",
-                "ExitOnForwardFailure=yes",
-                "-o",
-                "ServerAliveInterval=15",
-                "-o",
-                "ServerAliveCountMax=3",
-                "-L",
-                f"127.0.0.1:{profile.port}:127.0.0.1:{profile.port}",
-                profile.ssh_host,
-            ]
-            subprocess.run(
-                [
-                    "tmux",
-                    "new-session",
-                    "-d",
-                    "-s",
-                    profile.tunnel_session,
-                    "exec " + shlex.join(tunnel_cmd),
-                ],
-                check=True,
-            )
-            print(
-                f"[TUNNEL] Opened {profile.tunnel_session}: "
-                f"127.0.0.1:{profile.port} -> {profile.ssh_host}:{profile.port}",
-                flush=True,
-            )
-
-        # Wait until remote port is listening through the tunnel (fail fast if remote unit dies)
-        deadline = time.monotonic() + float(wait_ready_s)
-        remote_check_at = 0.0
-        while True:
-            now = time.monotonic()
-            if now >= remote_check_at:
-                remote_check_at = now + 2.0
-                u_state = _remote_unit_state(profile)
-                if u_state in ("failed", "inactive"):
-                    logs = subprocess.run(
-                        [
-                            *ssh,
-                            f"journalctl --user -u {shlex.quote(profile.unit_service)} -n 20 --no-pager",
-                        ],
-                        capture_output=True,
-                        text=True,
-                    ).stdout
-                    raise RuntimeError(
-                        f"Remote 4090 service {profile.unit_service} exited ({u_state}):\n{logs}"
-                    )
-                port_ready = (
-                    subprocess.run(
-                        [*ssh, f"ss -tln | grep -q ':{profile.port} '"],
-                        capture_output=True,
-                    ).returncode
-                    == 0
-                )
-                if port_ready and _tcp_port_open(profile.port):
-                    break
-            if now >= deadline:
-                raise TimeoutError(
-                    f"Timed out waiting {wait_ready_s:.0f}s for {profile.unit_service} on port {profile.port}"
-                )
-            time.sleep(0.5)
-
-        metadata: dict[str, Any] = {}
-        if warmup:
-            if profile.protocol == "http":
-                import urllib.request
-
-                with urllib.request.urlopen(f"http://127.0.0.1:{profile.port}/health", timeout=15.0) as resp:
-                    metadata = json.loads(resp.read().decode("utf-8"))
-                print(
-                    f"[HEALTH OK] model={metadata.get('model')} gripper={metadata.get('gripper')} "
-                    f"gpu={metadata.get('gpu')}",
-                    flush=True,
-                )
-            else:
-                metadata = _verify_ws_handshake(profile.port)
-                ckpt = metadata.get("checkpoint", {})
-                ckpt_path = ckpt.get("path", "") if isinstance(ckpt, dict) else ""
-                print(
-                    f"[HANDSHAKE OK] kind={metadata.get('kind')} fps={metadata.get('fps')} "
-                    f"horizon={metadata.get('prediction_horizon')} checkpoint={ckpt_path}",
-                    flush=True,
-                )
-    except Exception:
-        if started_here:
-            stop_profile(profile.name)
+            _launch_local_tunnel(profile)
+            started_tunnel = True
+        metadata = _wait_and_verify_profile(profile, warmup=warmup, wait_ready_s=wait_ready_s)
+    except BaseException:
+        if started_tunnel:
+            _stop_local_tunnel(profile)
+        if started_unit:
+            _stop_remote_unit(profile)
         raise
 
     scheme = "http" if profile.protocol == "http" else "ws"
@@ -463,28 +504,102 @@ def status_all() -> dict[str, Any]:
 
 
 class RemoteInferenceLease:
-    """Context manager: auto-start 4090 service on enter, auto-stop on exit/error/Ctrl+C."""
+    """Ownership-safe context manager over ``embodied_ops.inference.ManagedInferenceLease``.
+
+    Tracks remote systemd worker ownership and local SSH tunnel ownership
+    independently so a caller borrowing an already-running remote worker will
+    not kill it on exit (unless ``always_stop=True`` is explicitly requested).
+    """
 
     def __init__(
         self,
         profile_name: str,
         *,
         warmup: bool = True,
-        always_stop: bool = True,
+        always_stop: bool = False,
         repo_root: Path = _REPO_ROOT,
     ) -> None:
         self.profile_name = profile_name
         self.warmup = warmup
         self.always_stop = always_stop
         self.repo_root = repo_root
+        self._profile = get_profile(profile_name)
         self._info: dict[str, Any] | None = None
+        self._lease: ManagedInferenceLease | None = None
+
+    def _build_lease(self) -> ManagedInferenceLease:
+        prof = self._profile
+        scheme = "http" if prof.protocol == "http" else "ws"
+        endpoint = InferenceEndpoint(
+            url=f"{scheme}://127.0.0.1:{prof.port}",
+            protocol=scheme,
+            model_id=prof.name,
+            metadata={"ssh_host": prof.ssh_host, "unit": prof.unit_service},
+        )
+
+        def _verify_ready(_ep: InferenceEndpoint) -> None:
+            meta = _wait_and_verify_profile(prof, warmup=self.warmup)
+            self._info = {
+                "ok": True,
+                "profile": self.profile_name,
+                "port": prof.port,
+                "endpoint": _ep.url,
+                "metadata": meta,
+            }
+
+        worker_res = ManagedResource.from_lifecycle(
+            f"remote-unit:{prof.unit_service}",
+            is_alive=lambda: _remote_unit_state(prof) == "active",
+            start=lambda: _launch_remote_unit(prof, self.repo_root),
+            stop=lambda: _stop_remote_unit(prof),
+        )
+        tunnel_res = ManagedResource.from_lifecycle(
+            f"ssh-tunnel:{prof.tunnel_session}",
+            is_alive=lambda: _tmux_session_alive(prof.tunnel_session),
+            start=lambda: _launch_local_tunnel(prof),
+            stop=lambda: _stop_local_tunnel(prof),
+        )
+        return ManagedInferenceLease(
+            endpoint,
+            resources=(worker_res, tunnel_res),
+            verify=_verify_ready,
+            on_cleanup_error=lambda errs: print(
+                f"[WARN] Failed to stop {self.profile_name}: {errs}", file=sys.stderr
+            ),
+        )
+
+    @property
+    def owned_resources(self) -> tuple[str, ...]:
+        return () if self._lease is None else self._lease.owned_resources
+
+    @property
+    def borrowed_resources(self) -> tuple[str, ...]:
+        return () if self._lease is None else self._lease.borrowed_resources
 
     def __enter__(self) -> dict[str, Any]:
-        self._info = start_profile(self.profile_name, warmup=self.warmup, repo_root=self.repo_root)
+        if self._lease is None:
+            self._lease = self._build_lease()
+        endpoint = self._lease.__enter__()
+        if self._info is None:
+            self._info = {
+                "ok": True,
+                "profile": self.profile_name,
+                "port": self._profile.port,
+                "url": endpoint.url,
+                "already_active": True,
+                "owned_resources": list(self._lease.owned_resources),
+                "borrowed_resources": list(self._lease.borrowed_resources),
+            }
+        else:
+            self._info["url"] = endpoint.url
+            self._info["owned_resources"] = list(self._lease.owned_resources)
+            self._info["borrowed_resources"] = list(self._lease.borrowed_resources)
         return self._info
 
     def __exit__(self, exc_type: Any, exc: Any, tb: Any) -> None:
-        if self.always_stop or (self._info is not None and not self._info.get("already_active")):
+        if self._lease is not None:
+            self._lease.__exit__(exc_type, exc, tb)
+        if self.always_stop:
             try:
                 stop_profile(self.profile_name)
             except Exception as stop_exc:
