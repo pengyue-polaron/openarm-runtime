@@ -2,9 +2,22 @@
 
 from __future__ import annotations
 
+from functools import partial
 from typing import TYPE_CHECKING
 
-from embodied_ops.skills import RouteBinding, SkillRegistry, SkillSpec
+from embodied_ops.skills import (
+    RouteBinding,
+    SkillRegistry,
+    SkillSpec,
+    execute_grasp_spec,
+    grasp_health_spec,
+    grasp_infer_spec,
+    parse_execute_grasp,
+    parse_grasp_health,
+    parse_grasp_infer,
+    parse_plan_grasp,
+    plan_grasp_spec,
+)
 
 if TYPE_CHECKING:
     from .skill_server import OpenArmSkillService
@@ -28,20 +41,19 @@ def build_openarm_skill_registry(service: OpenArmSkillService) -> SkillRegistry:
     reg.register(
         SkillSpec(
             name="observe_scene",
-            description="Observe the station layout, active obstacles, camera extrinsics, and optionally capture a camera snapshot.",
+            description="Observe the station layout, active obstacles, camera extrinsics, and camera snapshot. Set for_grasp to get the agent JPEG and RGB-D frame_id.",
             input_schema={
                 "type": "object",
                 "properties": {
                     "camera": {"type": "string", "default": "agent"},
                     "include_image_b64": {"type": "boolean", "default": False},
+                    "for_grasp": {"type": "boolean", "default": False},
                 },
+                "additionalProperties": False,
             },
             access="read",
         ),
-        lambda a, _c: service.observe_scene(
-            camera=str(a.get("camera", "agent")),
-            include_image_b64=bool(a.get("include_image_b64", False)),
-        ),
+        lambda a, _c: service.observe_scene(**a),
     )
     reg.register(
         SkillSpec(
@@ -135,78 +147,22 @@ def build_openarm_skill_registry(service: OpenArmSkillService) -> SkillRegistry:
         ),
         lambda a, c: service.move_joints(a, token=c.token),
     )
+    sides = ("auto", "left", "right")
     reg.register(
-        SkillSpec(
-            name="plan_grasp",
-            description="Rank and collision-verify GraspGen 6-DoF grasp candidates without moving the robot.",
-            input_schema={
-                "type": "object",
-                "required": ["side"],
-                "properties": {
-                    "side": side_schema,
-                    "candidates": {"type": "array", "items": {"type": "object"}},
-                    "position": pos_schema,
-                    "quat_wxyz": quat_schema,
-                    "width_m": {"type": "number", "default": 0.06},
-                    "pregrasp_offset_m": {"type": "number", "default": 0.08},
-                    "lift_height_m": {"type": "number", "default": 0.10},
-                    "target_obstacle_id": {"type": "string"},
-                },
-            },
-            access="read",
-        ),
-        lambda a, _c: service.plan_grasp(a)[1],
+        grasp_health_spec(), lambda _a, _c: service.grasp_health(), parser=parse_grasp_health
     )
     reg.register(
-        SkillSpec(
-            name="execute_grasp",
-            description="Rank GraspGen candidates and execute the top collision-free multi-stage grasp.",
-            input_schema={
-                "type": "object",
-                "required": ["side"],
-                "properties": {
-                    "side": side_schema,
-                    "candidates": {"type": "array", "items": {"type": "object"}},
-                    "position": pos_schema,
-                    "quat_wxyz": quat_schema,
-                    "width_m": {"type": "number", "default": 0.06},
-                    "pregrasp_offset_m": {"type": "number", "default": 0.08},
-                    "lift_height_m": {"type": "number", "default": 0.10},
-                    "close_open_frac": {"type": "number", "default": 0.0},
-                    "speed_scale": {"type": "number", "default": 0.80},
-                    "contact_force_limit_n": {"type": "number"},
-                },
-            },
-            access="mutate",
-        ),
-        lambda a, c: service.execute_grasp(a, token=c.token),
+        grasp_infer_spec(), lambda a, _c: service.grasp_infer(**a), parser=parse_grasp_infer
     )
     reg.register(
-        SkillSpec(
-            name="perceive_grasp",
-            description="Capture agent RGB-D, query GraspGen-X, and plan (or execute) a collision-free grasp.",
-            input_schema={
-                "type": "object",
-                "properties": {
-                    "side": {
-                        "type": "string",
-                        "enum": ["auto", "left", "right"],
-                        "default": "auto",
-                    },
-                    "bbox_xyxy": {
-                        "type": "array",
-                        "items": {"type": "integer"},
-                        "minItems": 4,
-                        "maxItems": 4,
-                    },
-                    "execute": {"type": "boolean", "default": False},
-                    "desk_top_z": {"type": "number"},
-                    "speed_scale": {"type": "number", "default": 0.70},
-                },
-            },
-            access="mutate",
-        ),
-        lambda a, c: service.perceive_and_grasp(a, token=c.token),
+        plan_grasp_spec(sides=sides, default_side="auto"),
+        lambda a, _c: service.plan_grasp(**a),
+        parser=partial(parse_plan_grasp, sides=sides, default_side="auto"),
+    )
+    reg.register(
+        execute_grasp_spec(),
+        lambda a, c: service.execute_grasp(**a, token=c.token),
+        parser=parse_execute_grasp,
     )
     reg.register(
         SkillSpec(
@@ -342,6 +298,7 @@ def openarm_http_routes() -> tuple[RouteBinding, ...]:
             "observe_scene",
             arg_builder=lambda _b, qs: {
                 "camera": qs.get("camera", ["agent"])[0],
+                "for_grasp": qs.get("for_grasp", ["0"])[0] in ("1", "true", "yes"),
                 "include_image_b64": qs.get("include_image", ["0"])[0] in ("1", "true", "yes"),
             },
         ),
@@ -352,9 +309,6 @@ def openarm_http_routes() -> tuple[RouteBinding, ...]:
         RouteBinding("POST", "/api/skill/move_eef", "move_eef"),
         RouteBinding("POST", "/api/skill/move_bimanual_eef", "move_bimanual_eef"),
         RouteBinding("POST", "/api/skill/move_joints", "move_joints"),
-        RouteBinding("POST", "/api/plan/grasp", "plan_grasp"),
-        RouteBinding("POST", "/api/skill/grasp", "execute_grasp"),
-        RouteBinding("POST", "/api/skill/perceive_grasp", "perceive_grasp"),
         RouteBinding("POST", "/api/skill/place", "place"),
         RouteBinding("POST", "/api/skill/gripper", "set_gripper"),
         RouteBinding("POST", "/api/skill/ready", "go_ready"),

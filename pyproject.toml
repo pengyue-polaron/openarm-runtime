@@ -16,7 +16,8 @@ classifiers = [
     "Typing :: Typed",
 ]
 dependencies = [
-    "embodied-ops[lerobot-dataset,web]>=0.15.2,<0.16",
+    "embodied-ops[lerobot-dataset,web]>=0.16.0,<0.17",
+    "pillow>=10",
 ]
 
 [project.optional-dependencies]
@@ -64,6 +65,7 @@ explicit = true
 [dependency-groups]
 dev = [
     "build>=1.2",
+    "pytest>=8",
     "numpy>=2.2,<3",
     "ruff>=0.11",
 ]

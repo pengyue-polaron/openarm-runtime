@@ -160,7 +160,8 @@ just skill-server real
 
 | Layer | Dependency | Source | Responsibility |
 | --- | --- | --- | --- |
-| Operational core & Web UI | [`embodied-ops[lerobot-dataset,web]`](https://github.com/pengyue-polaron/embodied-ops) | [PyPI](https://pypi.org/project/embodied-ops/) | Unified Web Workspace, guarded HTTP and MCP skills, `ThreadedCameraPreviewServer`, `IdleExportWorker`, `AtomicLeRobotEpisode`, and LeRobot dataset export |
+| Operational core & Web UI | [`embodied-ops[lerobot-dataset,web]>=0.16.0,<0.17`](https://github.com/pengyue-polaron/embodied-ops) | [PyPI](https://pypi.org/project/embodied-ops/) | Unified Web Workspace, guarded HTTP and MCP skills, `ThreadedCameraPreviewServer`, `IdleExportWorker`, `AtomicLeRobotEpisode`, and LeRobot dataset export |
+| Grasp observations | `Pillow` | PyPI | RGB alignment and JPEG encoding |
 | Optional `[camera]` | `opencv-python-headless`, `numpy`, `zstandard` | PyPI | Live V4L2 and RealSense capture owner and MJPEG preview |
 | Optional `[dataset]` | `lerobot[dataset]`, `torch+cpu`, `torchvision+cpu`, `pandas`, system `ffmpeg`/`ffprobe` | PyPI + PyTorch CPU | LeRobot dataset export and format conversion |
 | Optional `[sim]` | `mujoco`, `mink`, `daqp` | PyPI | MuJoCo physics twin, live Real2Sim mirror, and 7/14-DoF QP-IK |

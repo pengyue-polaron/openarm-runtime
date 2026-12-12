@@ -17,7 +17,7 @@ from collections.abc import Callable, Mapping, Sequence
 from contextlib import suppress
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Any, Protocol, TypeVar
+from typing import Any, Protocol
 
 import numpy as np
 
@@ -149,6 +149,7 @@ def supports_pixel_format(device: Path, pixel_format: str) -> bool:
 
 def discover_realsense_streams(
     *,
+    only_serial: str | None = None,
     by_path: Path = Path("/dev/v4l/by-path"),
     sys_video: Path = Path("/sys/class/video4linux"),
 ) -> tuple[DiscoveredRealSenseStream, ...]:
@@ -170,6 +171,8 @@ def discover_realsense_streams(
             if vendor != "8086":
                 continue
             serial = (usb_dev / "serial").read_text().strip()
+            if only_serial is not None and serial != only_serial:
+                continue
             product = (usb_dev / "product").read_text().strip()
             usb_port = usb_dev.name
             video_index = int(link.name.rsplit("-video-index", 1)[1])
@@ -210,12 +213,9 @@ class _MonotonicFrame(Protocol):
     monotonic_ns: int
 
 
-_FrameT = TypeVar("_FrameT", bound=_MonotonicFrame)
-
-
-def find_min_span_match(
-    candidates_by_role: Mapping[str, Sequence[_FrameT]],
-) -> tuple[int, dict[str, _FrameT]] | None:
+def find_min_span_match[FrameT: _MonotonicFrame](
+    candidates_by_role: Mapping[str, Sequence[FrameT]],
+) -> tuple[int, dict[str, FrameT]] | None:
     """Return ``(span_ns, selection)`` minimizing ``max_ts - min_ts`` across K sorted buffers.
 
     Uses the optimal O(N log K) K-way min-heap sliding-window algorithm. Each role's

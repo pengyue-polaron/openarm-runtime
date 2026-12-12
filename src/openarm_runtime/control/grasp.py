@@ -14,39 +14,10 @@ from dataclasses import dataclass, field
 from typing import Any
 
 import numpy as np
+from embodied_ops.inference import GraspCandidate
 
 from .openarm_model import PoseSE3, Side
 from .planner import OpenArmMotionPlanner, PlannedTrajectory, parameterize_bimanual_waypoints
-
-
-@dataclass(frozen=True)
-class GraspCandidate:
-    """One 6-DoF grasp proposal (GraspGen / Contact-GraspNet / Agent format)."""
-
-    position: tuple[float, float, float]
-    quat_wxyz: tuple[float, float, float, float]
-    width_m: float = 0.06
-    score: float = 1.0
-    candidate_id: str = "grasp_0"
-    frame: str = "base"  # "base" or camera role (e.g. "agent", "wrist_right")
-
-    def to_pose(self) -> PoseSE3:
-        return PoseSE3.from_pos_quat(self.position, self.quat_wxyz)
-
-    @classmethod
-    def from_dict(cls, raw: dict[str, Any], index: int = 0) -> GraspCandidate:
-        pos = tuple(float(v) for v in raw["position"])
-        quat = tuple(float(v) for v in raw["quat_wxyz"])
-        if len(pos) != 3 or len(quat) != 4:
-            raise ValueError("GraspCandidate requires 3D position and 4D quat_wxyz")
-        return cls(
-            position=(pos[0], pos[1], pos[2]),
-            quat_wxyz=(quat[0], quat[1], quat[2], quat[3]),
-            width_m=float(raw.get("width_m", 0.06)),
-            score=float(raw.get("score", 1.0)),
-            candidate_id=str(raw.get("candidate_id", f"grasp_{index}")),
-            frame=str(raw.get("frame", "base")),
-        )
 
 
 @dataclass
@@ -65,7 +36,7 @@ class MultiStagePlan:
     success: bool
     reason: str
     side: Side
-    selected_candidate_id: str | None = None
+    selected_candidate: GraspCandidate | None = None
     selected_score: float = 0.0
     evaluated_count: int = 0
     feasible_count: int = 0
@@ -82,7 +53,9 @@ class MultiStagePlan:
             "success": self.success,
             "reason": self.reason,
             "side": self.side,
-            "selected_candidate_id": self.selected_candidate_id,
+            "selected_candidate": self.selected_candidate.to_dict()
+            if self.selected_candidate
+            else None,
             "selected_score": round(float(self.selected_score), 4),
             "evaluated_count": self.evaluated_count,
             "feasible_count": self.feasible_count,
@@ -168,7 +141,7 @@ def plan_grasp_candidates(
     feasible: list[tuple[float, GraspCandidate, np.ndarray, np.ndarray, np.ndarray]] = []
 
     for cand in ordered:
-        grasp_pose = cand.to_pose()
+        grasp_pose = PoseSE3.from_pos_quat(cand.position_m, cand.quat_wxyz)
         # Back off along TCP -Z approach axis for pre-grasp
         approach_dir = grasp_pose.rotation[:, 2]
         pregrasp_pose = PoseSE3(
@@ -258,7 +231,8 @@ def plan_grasp_candidates(
 
     # Plan full motion for top ranked feasible candidates until one succeeds
     for _, cand, q_pre, q_grasp, q_lift in feasible[:5]:
-        open_frac = min(1.0, max(0.35, kin.width_m_to_open_frac(cand.width_m + 0.025)))
+        width = cand.width_m if cand.width_m is not None else 0.06
+        open_frac = min(1.0, max(0.35, kin.width_m_to_open_frac(width + 0.025)))
         gl_open = open_frac if side == "left" else gripper_left
         gr_open = open_frac if side == "right" else gripper_right
         gl_close = close_open_frac if side == "left" else gripper_left
@@ -355,7 +329,7 @@ def plan_grasp_candidates(
             success=True,
             reason="OK",
             side=side,
-            selected_candidate_id=cand.candidate_id,
+            selected_candidate=cand,
             selected_score=cand.score,
             evaluated_count=len(ordered),
             feasible_count=len(feasible),

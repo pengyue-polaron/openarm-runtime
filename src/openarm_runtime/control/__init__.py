@@ -10,7 +10,7 @@ from .backends import (
 )
 from .calibration import CameraExtrinsics, CameraIntrinsics, HandEyeCalibration, solve_eye_to_hand
 from .collision import CollisionReport, Obstacle, SceneCollisionChecker, StationGeometry
-from .grasp import ActionPhase, GraspCandidate, MultiStagePlan, plan_grasp_candidates, plan_place
+from .grasp import ActionPhase, MultiStagePlan, plan_grasp_candidates, plan_place
 from .mcp_bridge import OpenArmMcpServer, serve_mcp_stdio
 from .mink_ik import BimanualIKResult, MinkOpenArmIK
 from .openarm_model import IKResult, OpenArmKinematics, PoseSE3, Side
@@ -35,7 +35,6 @@ __all__ = [
     "CollisionReport",
     "DryRunBackend",
     "ExecutionResult",
-    "GraspCandidate",
     "HandEyeCalibration",
     "IKResult",
     "MinkOpenArmIK",

@@ -166,7 +166,7 @@ infer-start profile="unified" *args:
 infer-stop profile="all":
     {{ vpy }} -m openarm_runtime.cli infer stop "{{ profile }}"
 
-# Capture live agent-only D455 RGB-D -> 4090 GraspGen-X -> Sim IK/collision check (no robot motion)
+# Preview a grasp on the running skill server without moving the robot
 graspgen-check *args:
     {{ vpy }} scripts/graspgen_check.py {{ args }}
 

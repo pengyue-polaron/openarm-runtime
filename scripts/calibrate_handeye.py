@@ -17,7 +17,7 @@ from pathlib import Path
 import cv2
 import numpy as np
 
-from openarm_runtime.control.agent_rgbd import DEFAULT_D455_INTRINSICS, capture_agent_rgbd
+from openarm_runtime.control.agent_rgbd import DEFAULT_D455_INTRINSICS, capture_d455_pair
 from openarm_runtime.control.calibration import (
     CameraExtrinsics,
     CameraIntrinsics,
@@ -105,11 +105,8 @@ def run_calibration(side: str, serial: str, skill_url: str, out_json: Path) -> N
         time.sleep(0.35)
         st = _http_json(f"{skill_url}/api/state")
         q_rad = st[side]["q_rad"]
-        frame = capture_agent_rgbd(serial=serial, with_rgb=True)
-        if frame.rgb is None:
-            print(f"[SKIP] pose {idx}: no RGB")
-            continue
-        gray = cv2.cvtColor(frame.rgb, cv2.COLOR_RGB2GRAY)
+        aligned_rgb, _ = capture_d455_pair(serial)
+        gray = cv2.cvtColor(aligned_rgb, cv2.COLOR_RGB2GRAY)
         c_corners, c_ids, _, _ = detector.detectBoard(gray)
         if c_ids is None or len(c_ids) < 6:
             print(f"[SKIP] pose {idx}: only {0 if c_ids is None else len(c_ids)} ChArUco corners detected")

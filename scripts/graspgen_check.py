@@ -1,50 +1,41 @@
 #!/usr/bin/env python3
-"""Read-only end-to-end check: live agent-only D455 RGB-D -> 4090 GraspGen-X -> Sim IK/collision plan."""
+"""Preview a grasp on a running OpenArm skill server without commanding motion."""
+
 from __future__ import annotations
 
 import argparse
-from pathlib import Path
-
-from openarm_runtime.control.skill_server import build_skill_service
+import json
+from urllib.error import HTTPError
+from urllib.request import Request, urlopen
 
 
 def main() -> None:
-    ap = argparse.ArgumentParser()
+    ap = argparse.ArgumentParser(description=__doc__)
+    ap.add_argument("--skill-url", default="http://127.0.0.1:8780")
     ap.add_argument("--side", default="auto", choices=("auto", "left", "right"))
-    ap.add_argument("--url", default="http://127.0.0.1:8816")
-    ap.add_argument("--serial", default="251643060089")
-    ap.add_argument("--debug-image", default="/tmp/graspgenx_debug.png")
+    ap.add_argument("--bbox", nargs=4, type=int, metavar=("X0", "Y0", "X1", "Y1"))
     args = ap.parse_args()
 
-    svc = build_skill_service("sim")
-    svc.go_ready()
-    res = svc.perceive_and_grasp(
-        {
-            "side": args.side,
-            "serial": args.serial,
-            "graspgen_url": args.url,
-            "execute": False,
-            "debug_image_path": args.debug_image,
-        }
+    def invoke(skill: str, **arguments: object) -> dict:
+        request = Request(
+            f"{args.skill_url.rstrip('/')}/api/skills/invoke",
+            data=json.dumps({"skill": skill, "arguments": arguments}).encode(),
+            headers={"Content-Type": "application/json"},
+        )
+        try:
+            with urlopen(request, timeout=60) as response:
+                return json.load(response)
+        except HTTPError as exc:
+            raise SystemExit(f"{skill} failed: {exc.read().decode()}") from exc
+
+    scene = invoke("observe_scene", for_grasp=True)
+    plan = invoke(
+        "plan_grasp",
+        frame_id=scene["frame_id"],
+        bbox_xyxy=args.bbox or [0, 0, scene["width"], scene["height"]],
+        side=args.side,
     )
-    inf = res.get("inference", {})
-    plan = res.get("plan") or {}
-    model = inf.get("model")
-    gripper = inf.get("gripper")
-    pts = inf.get("object_points")
-    n_raw = inf.get("num_raw")
-    n_free = inf.get("num_collision_free")
-    infer_ms = inf.get("infer_ms")
-    print(f"[GRASPGEN-X] model={model} gripper={gripper} pts={pts} raw={n_raw} free={n_free} infer_ms={infer_ms}")
-    ok = res.get("ok")
-    side = res.get("selected_side")
-    feas = plan.get("feasible_count")
-    ev = plan.get("evaluated_count")
-    score = plan.get("selected_score")
-    reason = plan.get("reason") or res.get("reason")
-    print(f"[SIM IK PLAN] ok={ok} side={side} feasible={feas}/{ev} score={score} reason={reason}")
-    if Path(args.debug_image).exists():
-        print(f"[DEBUG OVERLAY] saved -> {args.debug_image}")
+    print(json.dumps(plan, indent=2))
 
 
 if __name__ == "__main__":

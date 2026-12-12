@@ -87,7 +87,7 @@ class InferRequest(BaseModel):
     bbox_xyxy: list[int] | None = None
     frame: str = "agent"
     num_grasps: int = Field(default=128, ge=8, le=512)
-    topk: int = Field(default=24, ge=1, le=200)
+    topk: int = Field(default=24, ge=1)
     grasp_threshold: float = -1.0
     collision_filter: bool = True
     seed: int = 42
@@ -265,11 +265,10 @@ def create_app(gripper_name: str, planner_name: str) -> FastAPI:
                 collision_threshold=0.012,
                 batch_size=32,
             )
-            if np.any(free_mask):
-                grasps_np = grasps_np[free_mask]
-                conf_np = conf_np[free_mask]
+            grasps_np = grasps_np[free_mask]
+            conf_np = conf_np[free_mask]
 
-        order = np.argsort(-conf_np)[: req.topk]
+        order = np.argsort(-conf_np)[: min(req.topk, 200)]
         candidates: list[dict[str, Any]] = []
         for rank, idx in enumerate(order):
             t_tcp = _grasp_root_to_openarm_tcp(grasps_np[idx], fingertip_xyz)
@@ -277,7 +276,8 @@ def create_app(gripper_name: str, planner_name: str) -> FastAPI:
                 {
                     "candidate_id": f"graspgenx_{rank}",
                     "frame": req.frame,
-                    "position": [round(float(v), 5) for v in t_tcp[:3, 3]],
+                    "metadata": {},
+                    "position_m": [round(float(v), 5) for v in t_tcp[:3, 3]],
                     "quat_wxyz": _mat_to_quat_wxyz(t_tcp[:3, :3]),
                     "width_m": 0.08,
                     "score": round(float(conf_np[idx]), 4),

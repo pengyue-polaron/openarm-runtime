@@ -35,6 +35,8 @@ import numpy as np
 
 os.environ.setdefault("MUJOCO_GL", "egl")
 
+from .agent_rgbd import AgentRgbdFrame
+from .calibration import CameraIntrinsics
 from .collision import Obstacle
 from .openarm_model import OpenArmKinematics, PoseSE3, Side
 
@@ -363,7 +365,7 @@ class MuJoCoSimTwin:
                 item = self._render_req_q.get()
                 if item is None:
                     break
-                cam_name, width, height, reply_q = item
+                cam_name, width, height, rgbd, reply_q = item
                 try:
                     if renderer is None or dims != (width, height):
                         if renderer is not None:
@@ -373,6 +375,26 @@ class MuJoCoSimTwin:
                     with self._lock:
                         renderer.update_scene(self.data, camera=cam_name)
                         frame = renderer.render().copy()
+                        if rgbd:
+                            renderer.enable_depth_rendering()
+                            try:
+                                depth = renderer.render()
+                            finally:
+                                renderer.disable_depth_rendering()
+                            cam = self.data.camera(cam_name)
+                            transform = np.eye(4)
+                            # MuJoCo looks down -Z with Y up. Convert to optical axes.
+                            transform[:3, :3] = cam.xmat.reshape(3, 3) @ np.diag([1, -1, -1])
+                            transform[:3, 3] = cam.xpos
+                            fovy = self.model.camera(cam_name).fovy[0]
+                            f = height / (2 * math.tan(math.radians(fovy) / 2))
+                            intr = CameraIntrinsics(width, height, f, f, width / 2, height / 2)
+                            frame = AgentRgbdFrame(
+                                np.clip(np.rint(depth * 1000), 0, 65535).astype(np.uint16),
+                                frame,
+                                intr,
+                                transform,
+                            )
                     reply_q.put((frame, None))
                 except Exception as exc:
                     reply_q.put((None, exc))
@@ -389,9 +411,15 @@ class MuJoCoSimTwin:
         height: int = 480,
     ) -> np.ndarray:
         """Thread-safe offscreen RGB render `(H, W, 3)` uint8 from a station camera."""
+        return self._render(camera_name, width, height, rgbd=False)
+
+    def render_agent_rgbd(self) -> AgentRgbdFrame:
+        return self._render("agent", 640, 480, rgbd=True)
+
+    def _render(self, camera_name: str, width: int, height: int, *, rgbd: bool) -> Any:
         self._ensure_render_thread()
         reply_q: queue.Queue[Any] = queue.Queue(maxsize=1)
-        self._render_req_q.put((camera_name, width, height, reply_q))
+        self._render_req_q.put((camera_name, width, height, rgbd, reply_q))
         frame, exc = reply_q.get(timeout=10.0)
         if exc is not None:
             raise exc

@@ -1,7 +1,7 @@
 """Guarded Agent Skill Service & lightweight HTTP JSON server for OpenArm.
 
 Exposes atomic, collision-verified robot skills (`get_state`, `observe_scene`,
-`plan_move_eef`, `move_eef`, `plan_grasp`, `execute_grasp`, `place`,
+`plan_move_eef`, `move_eef`, `grasp_health`, `grasp_infer`, `plan_grasp`, `execute_grasp`, `place`,
 `set_gripper`, `go_ready`, `go_park`, `obstacles`, `stop`) over a zero-dep
 stdlib HTTP server so VLM/LLM Agents, GraspGen pipelines, and MCP bridges can
 plan and execute manipulation safely across Sim and Real backends.
@@ -12,15 +12,18 @@ from __future__ import annotations
 import base64
 import json
 import math
+import os
 import threading
 from dataclasses import replace
 from pathlib import Path
 from typing import Any
 
 import numpy as np
+from embodied_ops.inference import GraspGenHttpClient, GraspGenHttpError
 from embodied_ops.runtime import CameraReader
 from embodied_ops.skills import (
     CancellationToken,
+    SkillCancelledError,
     SkillContext,
     SkillExecutionGate,
     SkillHttpServer,
@@ -28,11 +31,18 @@ from embodied_ops.skills import (
     run_skill_http_server,
 )
 
-from .backends import DryRunBackend, MuJoCoSimBackend, RealOap1Backend, RobotBackend
+from .agent_rgbd import capture_agent_rgbd, dryrun_rgbd
+from .backends import DryRunBackend, MuJoCoSimBackend, RealOap1Backend, RobotBackend, _rgb_to_jpeg
 from .calibration import HandEyeCalibration
 from .collision import Obstacle, SceneCollisionChecker
-from .grasp import GraspCandidate, MultiStagePlan, plan_grasp_candidates, plan_place
-from .grasp_pipeline import run_perceive_and_grasp
+from .grasp import plan_place
+from .grasp_pipeline import (
+    BBox,
+    GraspObservation,
+    PendingGrasp,
+    plan_best_grasp,
+    prepare_openarm_grasp_candidates,
+)
 from .openarm_model import OpenArmKinematics, PoseSE3, Side
 from .planner import OpenArmMotionPlanner, PlannedTrajectory, parameterize_bimanual_waypoints
 from .skills_registry import build_openarm_skill_registry, openarm_http_routes
@@ -61,6 +71,11 @@ class OpenArmSkillService:
         self.camera_reader: CameraReader = camera_reader if camera_reader is not None else backend
         self.gate = SkillExecutionGate()
         self._station_lock = threading.Lock()
+        self.graspgen = GraspGenHttpClient(
+            os.getenv("OPENARM_GRASPGEN_URL", "http://127.0.0.1:8816")
+        )
+        self._grasp_lock = threading.Lock()
+        self._observation: GraspObservation | None = None
         self._last_action: dict[str, Any] = {"action": "idle", "ok": True}
         self._registry: SkillRegistry | None = None
 
@@ -123,7 +138,37 @@ class OpenArmSkillService:
         *,
         camera: str = "agent",
         include_image_b64: bool = False,
+        for_grasp: bool = False,
     ) -> dict[str, Any]:
+        if not isinstance(for_grasp, bool):
+            raise ValueError("for_grasp must be a boolean")
+        if for_grasp:
+            if camera != "agent":
+                raise ValueError("Grasp observations require the agent camera")
+            with self._grasp_lock:
+                generation = self.gate.stop_generation
+                if self.backend.name == "dryrun":
+                    rgbd = dryrun_rgbd()
+                elif isinstance(self.backend, MuJoCoSimBackend):
+                    rgbd = self.backend.twin.render_agent_rgbd()
+                elif self.backend.name == "real":
+                    rgbd = capture_agent_rgbd(self.calibration.cameras["agent"])
+                else:
+                    raise ValueError("Backend has no agent RGB-D source")
+                observation = GraspObservation(rgbd, generation)
+                jpg = _rgb_to_jpeg(rgbd.rgb)
+                if not jpg:
+                    raise RuntimeError("Failed to encode agent RGB-D image")
+                self._observation = observation
+            return {
+                "ok": True,
+                "camera": camera,
+                "backend": self.backend.name,
+                "frame_id": observation.frame_id,
+                "width": rgbd.intrinsics.width,
+                "height": rgbd.intrinsics.height,
+                "image_jpeg_b64": base64.b64encode(jpg).decode("ascii"),
+            }
         st = self.get_state()
         frame = self.camera_reader.latest_jpeg(camera)
         jpg = None if frame is None else frame.jpeg_bytes
@@ -440,97 +485,115 @@ class OpenArmSkillService:
 
         return self._run_exclusive("move_joints", _do, token=token)
 
-    def plan_grasp(self, params: dict[str, Any]) -> tuple[MultiStagePlan, dict[str, Any]]:
-        side = self._parse_side(str(params["side"]))
-        st = self.backend.get_state()
-        raw_cands = params.get("candidates")
-        if raw_cands is None and "position" in params:
-            # Convenience single-pose grasp shorthand
-            pose = self._build_target_pose(
-                side,
-                params["position"],
-                quat_wxyz=params.get("quat_wxyz"),
-                yaw_rad=float(params.get("yaw_rad", 0.0)),
-                pitch_tilt_rad=float(params.get("pitch_tilt_rad", 0.25)),
-                frame=str(params.get("frame", "base")),
-                q_left=st.q_left,
-                q_right=st.q_right,
-            )
-            cands = [
-                GraspCandidate(
-                    position=tuple(float(v) for v in pose.position),  # type: ignore[arg-type]
-                    quat_wxyz=tuple(float(v) for v in pose.quat_wxyz),  # type: ignore[arg-type]
-                    width_m=float(params.get("width_m", 0.06)),
-                    score=1.0,
-                    candidate_id="single_grasp",
-                )
-            ]
-        else:
-            cands = []
-            for idx, item in enumerate(raw_cands or []):
-                c = GraspCandidate.from_dict(item, index=idx)
-                if c.frame != "base":
-                    pose_b = self.calibration.camera_pose_to_base(
-                        c.frame,
-                        c.to_pose(),
-                        kinematics=self.kinematics,
-                        q_left=st.q_left,
-                        q_right=st.q_right,
-                    )
-                    c = GraspCandidate(
-                        position=tuple(float(v) for v in pose_b.position),  # type: ignore[arg-type]
-                        quat_wxyz=tuple(float(v) for v in pose_b.quat_wxyz),  # type: ignore[arg-type]
-                        width_m=c.width_m,
-                        score=c.score,
-                        candidate_id=c.candidate_id,
-                        frame="base",
-                    )
-                cands.append(c)
+    def grasp_health(self) -> dict[str, Any]:
+        try:
+            health = self.graspgen.health()
+        except GraspGenHttpError:
+            health = {"ok": False}
+        return {
+            "ok": health["ok"],
+            "ready": health.get("ready", health["ok"]),
+            "model": health.get("model"),
+            "gripper": health.get("gripper"),
+            "backend": self.backend.name,
+        }
 
-        force_lim = params.get("contact_force_limit_n")
-        gplan = plan_grasp_candidates(
-            self.planner,
-            side,
-            st.q_left,
-            st.q_right,
-            cands,
-            gripper_left=st.gripper_left,
-            gripper_right=st.gripper_right,
-            pregrasp_offset_m=float(params.get("pregrasp_offset_m", 0.08)),
-            lift_height_m=float(params.get("lift_height_m", 0.10)),
-            close_open_frac=float(params.get("close_open_frac", 0.0)),
-            target_obstacle_id=params.get("target_obstacle_id"),
-            speed_scale=float(params.get("speed_scale", 0.80)),
-            contact_force_limit_n=None if force_lim is None else float(force_lim),
-        )
-        return gplan, {"ok": gplan.success, "plan": gplan.to_summary_dict()}
+    def _grasp_observation(self, frame_id: str) -> GraspObservation:
+        observation = self._observation
+        if observation is None or observation.frame_id != frame_id:
+            raise ValueError("Unknown frame_id")
+        if observation.stop_generation != self.gate.stop_generation:
+            raise SkillCancelledError("STOP invalidated this frame, capture a new observation")
+        observation.check_fresh()
+        return observation
+
+    def grasp_infer(self, frame_id: str, bbox_xyxy: BBox, topk: int = 24) -> dict[str, Any]:
+        observation = self._grasp_observation(frame_id)
+        candidates, infer_ms = observation.infer(self.graspgen, bbox_xyxy, topk)
+        return {
+            "ok": True,
+            "frame_id": frame_id,
+            "candidates": [c.to_dict() for c in candidates],
+            "candidate_count": len(candidates),
+            "infer_ms": infer_ms,
+        }
+
+    def plan_grasp(self, frame_id: str, bbox_xyxy: BBox, side: str = "auto") -> dict[str, Any]:
+        observation = self._grasp_observation(frame_id)
+        raw, _ = observation.infer(self.graspgen, bbox_xyxy)
+        candidates = prepare_openarm_grasp_candidates(observation.frame, bbox_xyxy, raw)
+        sides = ("right", "left") if side == "auto" else (self._parse_side(side),)
+        state = self.backend.get_state()
+        if not state.live:
+            return {"ok": False, "reason": "NOT_LIVE"}
+        # Use one immutable geometry snapshot for both arms and check it again on dispatch.
+        scene = replace(self.checker, obstacles=self.checker.obstacles.copy())
+        planner = OpenArmMotionPlanner(self.kinematics, scene, rate_hz=self.planner.rate_hz)
+        plan = plan_best_grasp(planner, state, candidates, sides)
+        if not plan.success:
+            return {"ok": False, "reason": plan.reason, "detail": plan.detail}
+        pending = PendingGrasp(plan, scene)
+        with self._grasp_lock:
+            self._grasp_observation(frame_id)
+            observation.pending = pending
+        return {
+            "ok": True,
+            "plan_id": pending.plan_id,
+            "selected_candidate": plan.selected_candidate.to_dict(),
+            "selected_side": plan.side,
+            "phases": [p.name for p in plan.phases],
+            "duration_s": round(plan.total_duration_s, 4),
+        }
 
     def execute_grasp(
-        self, params: dict[str, Any], *, token: CancellationToken | None = None
+        self, plan_id: str, *, token: CancellationToken | None = None
     ) -> dict[str, Any]:
         def _do(name: str, tok: CancellationToken) -> dict[str, Any]:
             tok.raise_if_cancelled()
-            gplan, summary = self.plan_grasp(params)
-            if not gplan.success:
-                return {**summary, "executed": False, "reason": gplan.reason}
-            exec_res = self._execute_phases_locked(
-                name, [(p.name, p.trajectory, p.stop_on_contact_n) for p in gplan.phases], tok
+            with self._grasp_lock:
+                observation = self._observation
+                if (
+                    observation is None
+                    or observation.pending is None
+                    or observation.pending.plan_id != plan_id
+                ):
+                    raise ValueError("Unknown or consumed plan_id")
+                pending = observation.pending
+                # Dispatch consumes the preview and the scene it was based on.
+                self._observation = None
+                observation.check_fresh()
+            if observation.stop_generation != self.gate.stop_generation:
+                return {"ok": False, "reason": "CANCELLED"}
+            if (
+                pending.scene.station != self.checker.station
+                or pending.scene.obstacles != self.checker.obstacles
+            ):
+                return {"ok": False, "reason": "SCENE_CHANGED"}
+            phases = pending.plan.phases
+            start = phases[0].trajectory.samples[0]
+            state = self.backend.get_state()
+            if not state.live:
+                return {"ok": False, "reason": "NOT_LIVE"}
+            if not (
+                np.allclose(state.q_left, start.q_left, atol=0.10)
+                and np.allclose(state.q_right, start.q_right, atol=0.10)
+                and abs(state.gripper_left - start.gripper_left) <= 0.10
+                and abs(state.gripper_right - start.gripper_right) <= 0.10
+            ):
+                return {"ok": False, "reason": "START_MISMATCH"}
+            return self._execute_phases_locked(
+                name, [(p.name, p.trajectory, p.stop_on_contact_n) for p in phases], tok
             )
-            return {**exec_res, "plan": summary["plan"]}
 
-        return self._run_exclusive("execute_grasp", _do, token=token)
-
-    def perceive_and_grasp(
-        self, params: dict[str, Any], *, token: CancellationToken | None = None
-    ) -> dict[str, Any]:
-        """Capture agent-only D455 RGB-D -> 4090 GraspGen-X -> IK/collision plan (and optional execute)."""
-        execute = bool(params.get("execute", False))
-        if execute and token is None:
-            return self._run_exclusive(
-                "perceive_grasp",
-                lambda _name, tok: run_perceive_and_grasp(self, params, tok),
-            )
-        return run_perceive_and_grasp(self, params, token)
+        result = self._run_exclusive("execute_grasp", _do, token=token)
+        return {
+            "ok": result["ok"],
+            "executed": result["ok"],
+            "backend": self.backend.name,
+            "phases": result.get("phases", []),
+            "grasp_held": None,
+            **({} if result["ok"] else {"reason": result["reason"]}),
+        }
 
     def place(
         self, params: dict[str, Any], *, token: CancellationToken | None = None
