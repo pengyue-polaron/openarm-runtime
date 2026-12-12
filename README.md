@@ -1,7 +1,7 @@
 <h1 align="center">OpenArm Runtime</h1>
 
 <p align="center">
-  Native 150 Hz real-time bimanual control, dynamics and F/T payload calibration, open-source wrist hardware kits, and embodied-ops workflows for OpenArm.
+  Bimanual teleoperation at 150 Hz with wrist force sensing and open-source hardware kits.
 </p>
 
 <p align="center">
@@ -17,7 +17,7 @@
 
 ## Overview
 
-`openarm-runtime` is the real-time hardware control and operational runtime for bimanual OpenArm stations, built directly on [`embodied-ops`](https://github.com/pengyue-polaron/embodied-ops). A standalone C++17 SocketCAN FD controller drives all four arms and thirty-two Damiao MIT motors directly on Linux with zero ROS middleware at runtime and zero closed-source vendor SDKs. Above the real-time actuator boundary, the unified Web Workspace, multi-camera preview transport, two-stage LeRobot dataset pipeline, and guarded HTTP and MCP skills are shared through `embodied-ops`.
+Two leader arms guide two OpenArm followers. A C++17 controller on Linux drives all 32 Damiao motors over SocketCAN FD without ROS or a proprietary SDK. [`embodied-ops`](https://github.com/pengyue-polaron/embodied-ops) provides the browser workspace, camera previews, guarded skills, and two-stage LeRobot recording and export.
 
 ## Hardware Setup and Open-Source Wrist Kits
 
