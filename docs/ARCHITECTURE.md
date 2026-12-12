@@ -3,7 +3,7 @@
 `openarm-runtime` is the composition root for the 4-arm OpenArm v1.0 / v1.1
 bimanual station. It pairs a **150 Hz C++17 SocketCAN FD real-time core** with
 thin Python adapters built on the shared zero-dependency
-[`embodied-ops`](https://github.com/pengyue-polaron/embodied-ops) (`>=0.14.4`, installed from PyPI) core.
+[`embodied-ops`](https://github.com/pengyue-polaron/embodied-ops) (`>=0.15.1`, installed from PyPI) core.
 
 ## Layered Overview
 
@@ -31,7 +31,7 @@ flowchart TD
 
 ## Ownership vs. `embodied-ops`
 
-| Concern | Owned by `embodied-ops` (`>=0.14.4`, PyPI) | Owned by `openarm-runtime` |
+| Concern | Owned by `embodied-ops` (`>=0.15.1`, PyPI) | Owned by `openarm-runtime` |
 | --- | --- | --- |
 | Multi-arm state & freshness | `ArmSpec`, `ArmSample`, `RobotSnapshot` (`validate_against_specs`, skew/freshness) | `openarm_arm_specs()` (left/right 7-DOF + gripper), `VL1S` UDS decoding, unit conversion |
 | Camera observation & preview | `CameraFrame`, `CameraReader`, `FreshCameraReader`, `ThreadedCameraPreviewServer`, `CameraPreviewHttpServer`, strict `HttpCameraReader` | `V4L2CameraSet` (`CameraDeviceReader`), raw UDS `camera-bridge.sock`, OpenCV JPEG encoding, MuJoCo twin camera rendering |
