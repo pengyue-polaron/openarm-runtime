@@ -5,9 +5,9 @@
 </p>
 
 <p align="center">
-  <a href="https://github.com/pengyue-polaron/embodied-ops"><img alt="embodied-ops >=0.15.1" src="https://img.shields.io/badge/embodied--ops-%3E%3D0.15.1-2E5F8A?style=flat-square&logo=pypi&logoColor=white"></a>
+  <a href="https://github.com/pengyue-polaron/embodied-ops"><img alt="embodied-ops workspace" src="https://img.shields.io/badge/embodied--ops-workspace-2E5F8A?style=flat-square&logo=pypi&logoColor=white"></a>
   <a href="pyproject.toml"><img alt="Python 3.12+" src="https://img.shields.io/badge/Python-3.12%2B-334155?style=flat-square&logo=python&logoColor=white"></a>
-  <a href="https://huggingface.co/docs/lerobot/index"><img alt="LeRobot v3.0 | v2.1" src="https://img.shields.io/badge/LeRobot-v3.0_%7C_v2.1-D97706?style=flat-square&logo=huggingface&logoColor=white"></a>
+  <a href="https://huggingface.co/docs/lerobot/index"><img alt="LeRobot datasets" src="https://img.shields.io/badge/LeRobot-datasets-D97706?style=flat-square&logo=huggingface&logoColor=white"></a>
   <a href="LICENSE"><img alt="License: Apache-2.0" src="https://img.shields.io/badge/License-Apache--2.0-475569?style=flat-square"></a>
 </p>
 
@@ -62,14 +62,14 @@ Additional upstream references: [OpenArm Hardware CAD](https://github.com/enacti
 
 - **Native Real-Time Bimanual Control**: A single C++17 SocketCAN FD process runs bilateral teleoperation, gravity and inverse-dynamics compensation, and fault-isolated soft landing across all four arms, publishing lightweight Unix datagram telemetry without perturbing bus timing.
 - **Unified Web Workspace and 3D Digital Twin**: Powered by `embodied-ops[web]`, the browser console combines up to seven live camera streams, a Three.js Real2Sim digital twin with interactive `mink` QP-IK and desk-clearance checks, real-time joint and gripper plots, one-click Skill Server management, and supervised teleoperation and inference controls.
-- **Two-Stage Data Collection**: Live demonstrations stream raw frames and joint states directly to disk so capture never stalls the control loop. While the station is idle, `embodied_ops.export_queue` exports finalized episodes into canonical LeRobotDataset v3.0 with integrity checks, and LeRobot v2.1 derivatives build on demand via `just export-v21`.
+- **Two-Stage Data Collection**: Live demonstrations stream raw frames and joint states directly to disk so capture never stalls the control loop. While the station is idle, `embodied_ops.export_queue` exports finalized episodes to LeRobot and checks their integrity. You can convert episodes to the [alternate dataset format](docs/DATASETS.md) on request.
 - **Policy Inference, GraspGen, and Guarded Agent Skills**: Deploy bimanual VLA policies over the low-latency `OAP1` Unix datagram loop, solve collision-free 7-DoF and 14-DoF motions with `mink` and `daqp`, run RGB-D GraspGen pipelines, and expose guarded manipulation over unified HTTP and MCP interfaces.
 
-## Optimizations Over the Official Stack
+## Tracking, hover stability, and gripper travel
 
-Default OpenArm control scripts omit calibrated joint friction, wrist F/T payload dynamics, gripper stroke calibration, and desk-safe homing trajectories. We rebuilt the full control path in C++17, identified per-joint dynamics and friction parameters on live hardware, tuned hover damping with One-Euro filtering, and calibrated the full follower gripper travel.
+We measured joint friction on the robot and included the wrist sensor’s mass in the inverse-dynamics model. On the right follower, mean tracking error across seven joints fell from **1.46° to 0.42° RMS**. One-Euro filtering and damping reduced jitter while hovering. Calibrating each gripper’s endpoints recovered more than **97%** of the available travel on both sides.
 
-| Metric | Before Tuning / Uncalibrated | OpenArm Runtime |
+| Metric | Uncalibrated control | Calibrated control |
 | --- | --- | --- |
 | Control rate and CAN timing (Orin NX, 8-axis) | Uncalibrated baseline | **150 Hz** SocketCAN FD, 4.94 ms p50 RTT, 0 overruns |
 | J1–J7 tracking RMS error (right follower) | 1.46° | **0.42°** (3.5× lower) |
@@ -143,9 +143,9 @@ just teleop               # Desk-safe Ready posture and graceful reverse Park on
 just panel                # Launch the unified Web Workspace and 3D digital twin
 just stop                 # Reverse Park and disable motors safely
 
-# Data collection, validation, and v2.1 export
+# Data collection and validation
 just collect-right <exp> "<prompt>"
-just dataset-doctor-right <exp> && just export-v21-right <exp>
+just dataset-doctor-right <exp>
 
 # Policy inference, simulation, and live hardware skills
 just policy-bimanual
@@ -160,9 +160,9 @@ just skill-server real
 
 | Layer | Dependency | Source | Responsibility |
 | --- | --- | --- | --- |
-| Operational core & Web UI | [`embodied-ops[lerobot-dataset,web]`](https://github.com/pengyue-polaron/embodied-ops) `>=0.15.1,<0.16` | PyPI | Unified Web Workspace, guarded HTTP and MCP skills, `ThreadedCameraPreviewServer`, `IdleExportWorker`, `AtomicLeRobotEpisode`, and LeRobot v3/v2.1 mechanics |
+| Operational core & Web UI | [`embodied-ops[lerobot-dataset,web]`](https://github.com/pengyue-polaron/embodied-ops) | [PyPI](https://pypi.org/project/embodied-ops/) | Unified Web Workspace, guarded HTTP and MCP skills, `ThreadedCameraPreviewServer`, `IdleExportWorker`, `AtomicLeRobotEpisode`, and LeRobot dataset export |
 | Optional `[camera]` | `opencv-python-headless`, `numpy`, `zstandard` | PyPI | Live V4L2 and RealSense capture owner and MJPEG preview |
-| Optional `[dataset]` | `lerobot[dataset]`, `torch+cpu`, `torchvision+cpu`, `pandas`, system `ffmpeg`/`ffprobe` | PyPI + PyTorch CPU | Raw episode conversion into canonical LeRobotDataset v3.0 and on-demand v2.1 export |
+| Optional `[dataset]` | `lerobot[dataset]`, `torch+cpu`, `torchvision+cpu`, `pandas`, system `ffmpeg`/`ffprobe` | PyPI + PyTorch CPU | LeRobot dataset export and format conversion |
 | Optional `[sim]` | `mujoco`, `mink`, `daqp` | PyPI | MuJoCo physics twin, live Real2Sim mirror, and 7/14-DoF QP-IK |
 | Real-time controller | `OpenArmCAN`, `orocos-kdl`, `Eigen`, `yaml-cpp` | System packages | Real-time SocketCAN FD control, KDL gravity and RNE feedforward, and F/T payload compensation |
 
@@ -176,6 +176,6 @@ just skill-server real
 | `configs/openarm/`, `configs/sim/` | Calibrated dynamics parameters, URDF, and MuJoCo station models |
 | [`docs/ARCHITECTURE.md`](docs/ARCHITECTURE.md) | Layered architecture and `embodied-ops` ownership boundary |
 | [`docs/DYNAMICS_AND_CALIBRATION.md`](docs/DYNAMICS_AND_CALIBRATION.md) | Dynamics identification, MIT gain tuning, friction, and F/T payload compensation |
-| [`docs/DATASETS.md`](docs/DATASETS.md) | LeRobotDataset v3.0 and v2.1 schema and validation |
+| [`docs/DATASETS.md`](docs/DATASETS.md) | LeRobot dataset formats and validation |
 
 </details>
