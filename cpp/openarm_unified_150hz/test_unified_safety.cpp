@@ -155,6 +155,13 @@ int main(int argc, char** argv) {
     CHECK(step_stale.fault && step_stale.fault_reason.find("stale") != std::string::npos);
     std::cout << "[PASS] 6. >12 deg jump kill switch, 100 ms staleness, J8 dq_cmd=0 & travel clamp\n";
 
+    ArmFrameSnapshot target{};
+    CHECK(!policy_stream_expired(target, 200000000, 0.1));
+    target.valid = true;
+    target.monotonic_ns = 100000000;
+    CHECK(!policy_stream_expired(target, 200000000, 0.1));
+    CHECK(policy_stream_expired(target, 200000001, 0.1));
+
     // 7. policy-exec direct mode (no teleop lead extrapolation) & generation-gated RNE differentiation
     FollowerFilterState pfst{};
     ArmFrameSnapshot psnap{};

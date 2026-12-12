@@ -303,7 +303,6 @@ class ManagedOpenArmRuntime:
         proc = self._process
         if proc is None:
             return
-        forced_kill = False
         rc: int | None = None
         try:
             if proc.poll() is None:
@@ -316,27 +315,22 @@ class ManagedOpenArmRuntime:
                 try:
                     proc.wait(timeout=wait_s)
                 except subprocess.TimeoutExpired:
-                    # 2nd SIGINT skips park -> instant <1ms parallel disable!
-                    self._signal_pgid(pgid, signal.SIGINT)
-                    try:
-                        proc.wait(timeout=3.0)
-                    except subprocess.TimeoutExpired:
-                        forced_kill = True
-                        self._signal_pgid(pgid, signal.SIGKILL)
-                        proc.wait(timeout=2.0)
+                    # A second interrupt is the operator's emergency stop.
+                    console.warning("OpenArm is still parking. Waiting for the controller to exit.")
+                    proc.wait()
             rc = proc.returncode
         finally:
             if self._pump is not None:
                 self._pump.join(timeout=2.0)
             self._process = None
             self._pump = None
-        if not forced_kill and rc == 0:
+        if rc == 0:
             console.success("OpenArm OSS 150 Hz teleoperation stopped (verified 8/8 DISABLED)")
             return
         detail = self._output[-1] if self._output else "no output"
         msg = (
             f"OpenArm OSS shutdown did not verify clean disable "
-            f"(rc={rc}, forced_kill={forced_kill}): {detail}"
+            f"(rc={rc}): {detail}"
         )
         console.warning(msg)
         if raise_on_error:

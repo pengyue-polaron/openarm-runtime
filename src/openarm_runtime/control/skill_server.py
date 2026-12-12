@@ -70,7 +70,7 @@ class OpenArmSkillService:
 
     def close(self) -> None:
         self.gate.begin_close("service_close")
-        self.gate.wait_until_idle(timeout_s=5.0)
+        self.gate.wait_until_idle()
         self.backend.close()
 
     def stop(self, reason: str = "stop_requested") -> dict[str, Any]:

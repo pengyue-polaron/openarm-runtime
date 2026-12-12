@@ -263,9 +263,13 @@ public:
         ::chmod(path_.c_str(), 0666);
     }
 
-    ~NonBlockingPolicyReceiver() {
-        if (fd_ >= 0) ::close(fd_);
-        if (!path_.empty() && path_ != "none") ::unlink(path_.c_str());
+    ~NonBlockingPolicyReceiver() { close_input(); }
+
+    void close_input() noexcept {
+        if (fd_ < 0) return;
+        ::close(fd_);
+        fd_ = -1;
+        ::unlink(path_.c_str());
     }
 
     // Bounded receive (max 64 datagrams/tick), validating strictly increasing sequence & source timestamp.
@@ -344,6 +348,7 @@ public:
     }
 
     ~NonBlockingControlServer() {
+        if (pending_ >= 0) ::close(pending_);
         if (fd_ >= 0) ::close(fd_);
         if (!path_.empty() && path_ != "none") ::unlink(path_.c_str());
     }
@@ -351,18 +356,29 @@ public:
     // Returns accepted client fd (>=0) if an ADJUST_POSITION request arrived, else -1.
     int poll_adjust_request() {
         if (fd_ < 0) return -1;
-        int cfd = ::accept4(fd_, nullptr, nullptr, SOCK_CLOEXEC);
-        if (cfd < 0) return -1;
-        timeval tv{0, 200000};  // 200 ms read timeout for single-line request
-        ::setsockopt(cfd, SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof(tv));
-        char buf[128]{};
-        const ssize_t n = ::recv(cfd, buf, sizeof(buf) - 1, 0);
-        if (n > 0 && std::string(buf, static_cast<std::size_t>(n)).find("ADJUST_POSITION") != std::string::npos) {
-            return cfd;
+        if (pending_ < 0) {
+            pending_ = ::accept4(fd_, nullptr, nullptr, SOCK_CLOEXEC | SOCK_NONBLOCK);
+            if (pending_ < 0) return -1;
+            deadline_ns_ = monotonic_now_ns() + 200000000LL;
+            used_ = 0;
         }
-        const char* err = "ERR unsupported command\n";
-        (void)::send(cfd, err, std::strlen(err), MSG_NOSIGNAL);
-        ::close(cfd);
+        const int cfd = pending_;
+        // A slow or fragmented reset request must never stall a CAN tick.
+        if (monotonic_now_ns() < deadline_ns_) {
+            const ssize_t n = ::recv(cfd, request_ + used_, sizeof(request_) - used_, MSG_DONTWAIT);
+            if (n < 0 && (errno == EAGAIN || errno == EWOULDBLOCK || errno == EINTR)) return -1;
+            if (n > 0) used_ += static_cast<std::size_t>(n);
+            if (n > 0 && used_ < sizeof(request_) && !std::memchr(request_, '\n', used_)) return -1;
+            if (n >= 0) {
+                const std::string line(request_, used_);
+                if (line == "ADJUST_POSITION\n" || line == "ADJUST_POSITION") {
+                    pending_ = -1;
+                    return cfd;
+                }
+            }
+        }
+        pending_ = -1;
+        reply_and_close(cfd, false, "unsupported or incomplete command");
         return -1;
     }
 
@@ -374,6 +390,10 @@ public:
     }
 
 private:
+    int pending_ = -1;
+    int64_t deadline_ns_ = 0;
+    char request_[128]{};
+    std::size_t used_ = 0;
     std::string path_;
     int fd_ = -1;
 };
@@ -1125,7 +1145,7 @@ void write_runtime_alert(const ManagedArm* fault_arm,
                          const std::string& reason) noexcept {
     try {
         std::string title = "Runtime safety stop";
-        std::string message = "Controlled soft-landing completed; arms safely disabled.";
+        std::string message = "Fault detected. Check controller output for the shutdown result.";
         std::string detail = reason;
         std::string arm_name = fault_arm ? fault_arm->name : "";
         std::string side = fault_arm ? fault_arm->side : "";
@@ -1140,16 +1160,10 @@ void write_runtime_alert(const ManagedArm* fault_arm,
                     jlist += fault_joints[i];
                 }
                 title = label + " · " + jlist + " connection lost";
-                message = label + " (" + can_if + ") gently lowered with damped gravity fade-out; "
-                          "healthy arms parked smoothly.";
                 detail = "Check & reseat " + jlist + " CAN plug on " + label +
                          " before restarting. [" + reason + "]";
             } else {
                 title = label + " (" + can_if + ") fault detected";
-                message = label + " gently lowered with damped gravity fade-out; "
-                          "healthy arms parked smoothly.";
-                detail = "Inspect " + label + " wrist/gripper CAN cables on " + can_if +
-                         " before restarting. [" + reason + "]";
             }
         }
 
@@ -1521,6 +1535,7 @@ int main(int argc, char** argv) {
         NonBlockingControlServer control_srv(mode_arg == "teleop" ? control_socket : "none");
         maybe_enable_realtime(rt_priority);
         ArmFrameSnapshot policy_left{}, policy_right{};
+        bool policy_stopped = false;
         RateAccumulator vl1s_acc_left(cfg.vl1s_publish_hz, cfg.control_hz);
         RateAccumulator vl1s_acc_right(cfg.vl1s_publish_hz, cfg.control_hz);
         uint64_t vl1s_seq_left = 0, vl1s_seq_right = 0;
@@ -1594,26 +1609,29 @@ int main(int argc, char** argv) {
             }
         }
 
-        throw_if_stop_requested("pre_loop");
+        // All arms now have verified hold replies. A stop can use normal parking.
         std::string fault_reason;
         std::size_t fault_arm_idx = arms.size();
         std::vector<std::string> fault_joints;
         SafetyConfig live_safety = cfg.safety;
 
-        if (home_first) {
+        if (home_first && !stop_requested()) {
             std::cout << "[HOME] Running two-stage Lift->Ready homing + leader handoff...\n";
-            if (!run_staggered_pose_phase(arms, cfg, sched, false, fault_reason)) {
+            if (run_staggered_pose_phase(arms, cfg, sched, false, fault_reason)) {
+                std::cout << "[HOME OK] All arms at READY pose & leaders floating smoothly.\n";
+                clear_runtime_alert();
+                for (auto& m : arms) m->policy_hold_q = m->latest.q;
+                live_safety.soft_align_duration_s = std::min(live_safety.soft_align_duration_s, 0.3);
+            } else if (fault_reason.empty() && stop_requested()) {
+                // Preserve the signal count. The common exit path plans from
+                // measured poses on the first stop and honors a second stop.
+                std::cout << "[HOME ABORTED] Stop requested during homing.\n";
+            } else {
                 const bool disabled_ok = shutdown_guard.shutdown_now();
-                if (!fault_reason.empty()) std::cerr << "[HOME FAULT] " << fault_reason << "\n";
-                else std::cout << "[HOME ABORTED] Stop requested during homing.\n";
+                std::cerr << "[HOME FAULT] " << fault_reason << "\n";
                 std::cout << "  verified_8axis_disabled=" << (disabled_ok ? "ALL_OK" : "INCOMPLETE") << "\n";
                 return 1;
             }
-            std::cout << "[HOME OK] All arms at READY pose & leaders floating smoothly.\n";
-            clear_runtime_alert();
-            for (auto& m : arms) m->policy_hold_q = m->latest.q;
-            // All 4 arms are already aligned at ready_deg -> brief 0.3s seamless handoff into teleop.
-            live_safety.soft_align_duration_s = std::min(live_safety.soft_align_duration_s, 0.3);
         } else {
             clear_runtime_alert();
         }
@@ -1648,8 +1666,19 @@ int main(int argc, char** argv) {
             const int64_t loop_now_ns = monotonic_now_ns();
             if (loop_now_ns >= t_end_ns) break;
 
-            if (mode_arg == "policy-exec") {
-                policy_rx.poll_latest(policy_left, policy_right, cfg.safety.bus_freshness_timeout_s);
+            if (mode_arg == "policy-exec" && !policy_stopped) {
+                const double timeout = cfg.safety.bus_freshness_timeout_s;
+                policy_rx.poll_latest(policy_left, policy_right, timeout);
+                if ((side_arg != "right" && policy_stream_expired(policy_left, loop_now_ns, timeout)) ||
+                    (side_arg != "left" && policy_stream_expired(policy_right, loop_now_ns, timeout))) {
+                    policy_stopped = true;
+                    // Make the loss of command authority visible to senders.
+                    policy_rx.close_input();
+                    for (auto& arm : arms) {
+                        if (arm->has_q_cmd) arm->policy_hold_q = arm->last_q_cmd;
+                    }
+                    std::cerr << "[HOLD] OAP1 expired. Holding last commands. Stop to park before restarting policy.\n";
+                }
             }
             if (mode_arg == "teleop") {
                 const int cfd = control_srv.poll_adjust_request();
@@ -1659,6 +1688,7 @@ int main(int argc, char** argv) {
                     const bool adj_ok = run_staggered_pose_phase(arms, cfg, sched, false, adj_fault);
                     NonBlockingControlServer::reply_and_close(cfd, adj_ok, adj_fault);
                     if (!adj_ok) {
+                        if (adj_fault.empty() && stop_requested()) break;
                         fault_reason = adj_fault.empty() ? "ADJUST_POSITION aborted" : adj_fault;
                         g_stop_tracker.record_signal(monotonic_now_ns(), 0);
                         break;
@@ -1793,12 +1823,14 @@ int main(int argc, char** argv) {
                                            : (right_leader ? &right_leader->latest : nullptr));
                         const GripperMapConfig& lead_gmap =
                             is_left ? cfg.left_leader.gripper_map : cfg.right_leader.gripper_map;
+                        // Evaluate policy age at the same poll boundary for both sides.
+                        const int64_t source_now_ns = is_policy ? loop_now_ns : now_ns;
                         const double age_s =
                             (src && src->valid)
-                                ? std::max(0.0, static_cast<double>(now_ns - static_cast<int64_t>(src->monotonic_ns)) / 1e9)
+                                ? std::max(0.0, static_cast<double>(source_now_ns - static_cast<int64_t>(src->monotonic_ns)) / 1e9)
                                 : 1e9;
-                        if (is_policy && (!src || !src->valid)) {
-                            // Hold fixed initial enable pose cleanly until first valid policy packet arrives
+                        if (is_policy && (policy_stopped || !src || !src->valid)) {
+                            // Initial enable pose before the first packet, last command on stream loss.
                             std::array<double, kArmDof> q7{};
                             for (std::size_t i = 0; i < kArmDof; ++i) q7[i] = m->policy_hold_q[i];
                             const auto g = m->kdl.gravity(q7, m->follower_cfg.gravity_scale);

@@ -1004,20 +1004,6 @@ def _build_state_payload(
     }
 
 
-def _stop_openarm_cpp_hook(snapshot: dict[str, Any]) -> None:
-    workflow = str(snapshot.get("workflow", ""))
-    name = str(snapshot.get("name", ""))
-    if workflow == "teleop" or (workflow == "skill-server" and name == "skill-server:real"):
-        pattern = "^([^[:space:]]*/)?openarm_unified_150hz([[:space:]]|$)"
-        res = subprocess.run(["pkill", "-INT", "-f", pattern], check=False, capture_output=True)
-        if res.returncode != 0:
-            subprocess.run(
-                ["sudo", "-n", "pkill", "-INT", "-f", pattern],
-                check=False,
-                capture_output=True,
-            )
-
-
 def create_openarm_workspace_app(
     adapter: PanelAdapter,
     *,
@@ -1125,10 +1111,10 @@ def create_openarm_workspace_app(
     )
 
     def _cleanup() -> None:
-        hub.close()
-        if panel_app.workflow.snapshot()["active"]:
-            with contextlib.suppress(Exception):
-                panel_app.workflow.stop()
+        try:
+            panel_app.workflow.stop(timeout_s=None)
+        finally:
+            hub.close()
 
     task_lib = CollectionTaskLibrary(adapter.repo_root)
     export_worker = (
@@ -1155,7 +1141,6 @@ def create_openarm_workspace_app(
         workflow=LocalWorkflowProvider(
             panel_app,
             task_library=task_lib,
-            on_before_stop=_stop_openarm_cpp_hook,
         ),
         telemetry=_OpenArmTelemetry(),
         task_library=CatalogTaskLibraryProvider(task_lib),

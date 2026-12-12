@@ -51,6 +51,19 @@ implements both `embodied_ops.runtime.StateReader` and `CameraReader`:
 | `sim` (`MuJoCoSimBackend`) | None (`[sim]` extra) | In-process 1:1 MuJoCo physics twin with optional `VL1S` mirror to Web Workspace | Rendered MuJoCo views (`overview`, `topdown`, `agent`, `wrist_left`, `wrist_right`) |
 | `real` (`RealOap1Backend`) | Jetson Thor / Orin NX + `openarm_unified_150hz --mode policy-exec` | Serialized 150 Hz `OAP1` commands + `VL1S` state listener + settle-phase STOP hold | Read-only `HttpCameraReader` targeting `CameraPreviewServer` (+ optional MuJoCo mirror `overview`/`topdown`) |
 
+## What stops motion
+
+| Event | Controller response |
+| --- | --- |
+| No OAP1 command yet | Each follower holds its initial position. |
+| An active OAP1 stream expires | The controller closes the policy socket. All selected followers hold their last commanded joints with zero target velocity and gravity compensation. A side without a command keeps its initial target. Late packets cannot restart motion. |
+| Operator stops a parked-on-exit workflow | One interrupt requests parking, including during homing after initial hold verification. An explicit second interrupt retains its emergency meaning. |
+| Motor feedback, tracking, or bus fault | The native fault path still takes precedence. A policy hold does not suppress hardware checks. |
+
+A policy hold can remain powered indefinitely. Use normal stop to park before
+starting a new policy session. The panel reports a slow shutdown as `stopping`.
+Only the controller's final verification reports whether all axes disabled.
+
 ## Camera Split: Raw IPC vs. HTTP Preview
 
 To guarantee **one exclusive owner per physical USB/RealSense camera** without

@@ -42,6 +42,14 @@ struct ArmFrameSnapshot {
     std::array<uint8_t, kTotalDof> error_codes{};
 };
 
+// Missing policy packets are not motor feedback faults. A stream that has
+// started and subsequently expires stays stopped even if queued packets arrive.
+inline bool policy_stream_expired(const ArmFrameSnapshot& target, int64_t now_ns,
+                                  double timeout_s) {
+    return target.valid &&
+           now_ns - static_cast<int64_t>(target.monotonic_ns) > static_cast<int64_t>(timeout_s * 1e9);
+}
+
 struct FrameBaseline {
     std::array<uint64_t, kTotalDof> responses{};
     std::array<uint32_t, kTotalDof> malformed_frames{};
