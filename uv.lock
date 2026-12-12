@@ -439,11 +439,11 @@ wheels = [
 
 [[package]]
 name = "embodied-ops"
-version = "0.15.1"
+version = "0.15.2"
 source = { registry = "https://pypi.org/simple" }
-sdist = { url = "https://files.pythonhosted.org/packages/3b/2a/662eb04a987c3bb54563a0bab3b4ea52dff9cb12053320b0984250e1e85f/embodied_ops-0.15.1.tar.gz", hash = "sha256:d3e5b0c2839629c81674bfb3411df563b1b00848311fd7667c2e489cc1e21ec8", size = 422701, upload-time = "2026-12-12T04:37:20.822Z" }
+sdist = { url = "https://files.pythonhosted.org/packages/41/45/fde84883cf8f2d0e9f3983a3ccf88bc60b53674fd452f65343ad35172505/embodied_ops-0.15.2.tar.gz", hash = "sha256:7e0d6e1175ed0c4006082f7c1890c7daeeaf8c7366fa532893c9a28703fa5efc", size = 422876, upload-time = "2026-12-12T05:23:24.72Z" }
 wheels = [
-    { url = "https://files.pythonhosted.org/packages/4e/32/ef7a64cf4ca4f755589068d7742cb7b238eb251352672d7002f6f1a65b88/embodied_ops-0.15.1-py3-none-any.whl", hash = "sha256:8380a3ab4fac552bb6e4a77f3512fa8b23e29fadf05a73c4f008a5c8b250ffef", size = 452325, upload-time = "2026-12-12T04:37:18.846Z" },
+    { url = "https://files.pythonhosted.org/packages/e5/67/bc3a68e599cf03fef55b9adac0ea8016915133850a8b2927e959d54e2a06/embodied_ops-0.15.2-py3-none-any.whl", hash = "sha256:b3df0e9266bcec32a88480f1269e30172c149bce0f5d3ad88eef184fdb05d836", size = 452337, upload-time = "2026-12-12T05:23:22.935Z" },
 ]
 
 [package.optional-dependencies]
@@ -1189,7 +1189,7 @@ dev = [
 [package.metadata]
 requires-dist = [
     { name = "daqp", marker = "extra == 'sim'", specifier = ">=0.7" },
-    { name = "embodied-ops", extras = ["lerobot-dataset", "web"], specifier = ">=0.15.1,<0.16" },
+    { name = "embodied-ops", extras = ["lerobot-dataset", "web"], specifier = ">=0.15.2,<0.16" },
     { name = "lerobot", extras = ["dataset"], marker = "extra == 'dataset'", specifier = ">=0.6,<0.7" },
     { name = "mink", marker = "extra == 'sim'", specifier = ">=1.0" },
     { name = "mujoco", marker = "extra == 'sim'", specifier = ">=3.2" },
