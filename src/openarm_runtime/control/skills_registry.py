@@ -38,6 +38,28 @@ def build_openarm_skill_registry(service: OpenArmSkillService) -> SkillRegistry:
         ),
         lambda _a, _c: service.get_state(),
     )
+    if hasattr(service.backend, "command_sample"):
+        reg.register(
+            SkillSpec(
+                name="command_sample",
+                description="Nearest measured and sent bimanual OAP1 pair (rad).",
+                access="read",
+                input_schema={
+                    "type": "object",
+                    "required": ["target_ns"],
+                    "properties": {
+                        "target_ns": {"type": "integer"},
+                        "after_state_ns": {"type": "integer"},
+                        "after_action_ns": {"type": "integer"},
+                    },
+                },
+            ),
+            lambda a, _c: service.backend.command_sample(
+                a["target_ns"],
+                after_state_ns=a.get("after_state_ns", -1),
+                after_action_ns=a.get("after_action_ns", -1),
+            ),
+        )
     reg.register(
         SkillSpec(
             name="observe_scene",
@@ -69,6 +91,22 @@ def build_openarm_skill_registry(service: OpenArmSkillService) -> SkillRegistry:
                     "yaw_rad": {"type": "number", "default": 0.0},
                     "pitch_tilt_rad": {"type": "number", "default": 0.25},
                     "linear": {"type": "boolean", "default": False},
+                    "side_phase": {"type": "string"},
+                    "steep_phase": {
+                        "type": "string",
+                        "enum": [
+                            "adjust",
+                            "entry",
+                            "seat",
+                            "release",
+                            "retract",
+                            "lift",
+                            "carry",
+                            "clamp",
+                        ],
+                    },
+                    "insertion_lead_in": {"type": "boolean"},
+                    "insertion_open_frac": {"type": "number", "minimum": 0, "maximum": 1},
                     "position_only": {"type": "boolean", "default": False},
                     "frame": {"type": "string", "default": "base"},
                 },
@@ -91,6 +129,22 @@ def build_openarm_skill_registry(service: OpenArmSkillService) -> SkillRegistry:
                     "yaw_rad": {"type": "number", "default": 0.0},
                     "pitch_tilt_rad": {"type": "number", "default": 0.25},
                     "linear": {"type": "boolean", "default": False},
+                    "side_phase": {"type": "string"},
+                    "steep_phase": {
+                        "type": "string",
+                        "enum": [
+                            "adjust",
+                            "entry",
+                            "seat",
+                            "release",
+                            "retract",
+                            "lift",
+                            "carry",
+                            "clamp",
+                        ],
+                    },
+                    "insertion_lead_in": {"type": "boolean"},
+                    "insertion_open_frac": {"type": "number", "minimum": 0, "maximum": 1},
                     "speed_scale": {"type": "number", "default": 0.85},
                     "frame": {"type": "string", "default": "base"},
                     "stop_on_contact_n": {"type": "number"},
@@ -202,6 +256,61 @@ def build_openarm_skill_registry(service: OpenArmSkillService) -> SkillRegistry:
         ),
         lambda a, c: service.set_gripper(a, token=c.token),
     )
+    transfer_schema = {
+        "type": "object",
+        "required": ["scene", "index", "hole"],
+        "properties": {
+            "scene": {"type": "object"},
+            "index": {"type": "integer", "minimum": 0},
+            "hole": {"type": "integer", "minimum": 1, "maximum": 3},
+            "flow": {"type": "boolean"},
+            "hover": {"type": "boolean"},
+            "extract": {"type": "boolean"},
+            "smooth": {"type": "boolean"},
+            "hybrid": {"type": "boolean"},
+            "steep": {"type": "boolean"},
+            "centered": {"type": "boolean"},
+            "drop_xy": {"type": "array", "items": {"type": "number"}, "minItems": 2, "maxItems": 2},
+            "azimuth_deg": {"type": "number"},
+            "clamp_frac": {"type": "number", "minimum": 0.02, "maximum": 0.05},
+            "pinch_tilt_deg": {"type": "number"},
+            "grasp_z_m": {"type": "number"},
+        },
+    }
+    reg.register(
+        SkillSpec(
+            name="prepare_real2sim",
+            description="Verify and cache one tube transfer without moving.",
+            access="mutate",
+            input_schema=transfer_schema,
+        ),
+        lambda a, c: service.real2sim_transfer(a, token=c.token, prepare=True),
+    )
+    reg.register(
+        SkillSpec(
+            name="run_prepared",
+            description="Enter READY, then execute the cached tube transfer once in a separate call.",
+            access="mutate",
+            input_schema={
+                "type": "object",
+                "required": ["plan_id", "stage"],
+                "properties": {
+                    "plan_id": {"type": "string"},
+                    "stage": {"type": "string", "enum": ["ready", "transfer"]},
+                },
+            },
+        ),
+        lambda a, c: service.run_prepared(a, token=c.token),
+    )
+    reg.register(
+        SkillSpec(
+            name="real2sim_transfer",
+            description="Verify a reconstructed tube transfer in MuJoCo and execute its samples once.",
+            access="mutate",
+            input_schema=transfer_schema,
+        ),
+        lambda a, c: service.real2sim_transfer(a, token=c.token),
+    )
     reg.register(
         SkillSpec(
             name="go_ready",
@@ -285,6 +394,52 @@ def build_openarm_skill_registry(service: OpenArmSkillService) -> SkillRegistry:
         ),
         lambda a, _c: service.stop(str(a.get("reason", "stop_requested"))),
     )
+    if service.backend.name == "dryrun":
+
+        def simulate_factory(arguments, _context):
+            from .factory_sim import agent_simulate
+
+            return agent_simulate(arguments)
+
+        reg.register(
+            SkillSpec(
+                name="simulate_factory",
+                description="Simulate complete OpenArm episodes and create a local seven-view dataset.",
+                access="read",
+                input_schema={
+                    "type": "object",
+                    "required": ["task", "goal"],
+                    "properties": {
+                        "task": {"type": "string", "enum": ["task1", "task2", "task3"]},
+                        "goal": {"type": "integer", "minimum": 1},
+                        "seed": {"type": "integer", "minimum": 0},
+                        "tube": {"type": "string", "enum": ["red", "yellow", "both"]},
+                        "reciprocal": {"type": "boolean"},
+                    },
+                    "additionalProperties": False,
+                },
+            ),
+            simulate_factory,
+        )
+
+        def simulate_hang(arguments, _context):
+            from .hang_factory import preview
+
+            return preview(arguments.get("index", 0))
+
+        reg.register(
+            SkillSpec(
+                name="simulate_task3",
+                description="Replay one offline Task 3 hang, unhang and desk reset in MuJoCo.",
+                access="read",
+                input_schema={
+                    "type": "object",
+                    "properties": {"index": {"type": "integer", "minimum": 0, "maximum": 15}},
+                    "additionalProperties": False,
+                },
+            ),
+            simulate_hang,
+        )
     return reg
 
 

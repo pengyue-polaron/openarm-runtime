@@ -120,6 +120,7 @@ class MuJoCoSimTwin:
         *,
         kinematics: OpenArmKinematics | None = None,
         start_ready: bool = True,
+        scene_xml: str | None = None,
     ) -> None:
         os.environ.setdefault("MUJOCO_GL", "egl")
         import mujoco  # optional dependency (`uv sync --extra sim`)
@@ -132,7 +133,11 @@ class MuJoCoSimTwin:
 
         self._lock = threading.RLock()
         self._obstacles: dict[str, Obstacle] = {}
-        self.model = self._mj.MjModel.from_xml_path(str(self.mjcf_path))
+        self.model = (
+            self._mj.MjModel.from_xml_string(scene_xml)
+            if scene_xml is not None
+            else self._mj.MjModel.from_xml_path(str(self.mjcf_path))
+        )
         self.data = self._mj.MjData(self.model)
         self._dt_accum: float = 0.0
         # Dedicated EGL render worker thread avoids EGL_BAD_ACCESS across HTTP threads
@@ -228,12 +233,24 @@ class MuJoCoSimTwin:
         side: Side,
         q_rad: Sequence[float],
         gripper_open_frac: float | None = None,
+        *,
+        dq_rad_s: Sequence[float] | None = None,
     ) -> None:
         """Set position actuator targets for one arm (Sim2Real physics control)."""
         with self._lock:
             q_arr = self.kinematics.clamp_joints(side, q_rad)
             has_act = all(a >= 0 for a in self._act_arm[side])
             if has_act:
+                # OAP1 velocity targets complement the station's position servos.
+                dofs = self._qvel_idx[side]
+                if dq_rad_s is not None:
+                    damping = (
+                        self.model.dof_damping[dofs]
+                        - self.model.actuator_biasprm[self._act_arm[side], 2]
+                    )
+                    self.data.qfrc_applied[dofs] = damping * dq_rad_s
+                else:
+                    self.data.qfrc_applied[dofs] = 0
                 for i, act_id in enumerate(self._act_arm[side]):
                     self.data.ctrl[act_id] = float(q_arr[i])
                 if gripper_open_frac is not None:

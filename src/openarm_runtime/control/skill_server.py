@@ -12,9 +12,13 @@ from __future__ import annotations
 import base64
 import json
 import math
+import multiprocessing
 import os
+import secrets
 import threading
-from dataclasses import replace
+import time
+from concurrent.futures import ProcessPoolExecutor
+from dataclasses import dataclass, replace
 from pathlib import Path
 from typing import Any
 
@@ -52,6 +56,54 @@ DEFAULT_SKILL_PORT = 8780
 _MAX_BODY_BYTES = 2 * 1024 * 1024
 
 
+def _verify_transfer(params):
+    from .real2sim_runner import verify_request
+
+    verification = verify_request(
+        scene=params["scene"],
+        index=params["index"],
+        hole=params["hole"],
+        flow=params.get("flow", False),
+        hover=params.get("hover", False),
+        **{
+            name: params[name]
+            for name in (
+                "extract",
+                "pinch_tilt_deg",
+                "grasp_z_m",
+                "smooth",
+                "azimuth_deg",
+                "clamp_frac",
+                "hybrid",
+                "steep",
+                "centered",
+                "drop_xy",
+            )
+            if name in params
+        },
+    )
+    trajectory = verification.trajectory
+    if params.get("hover") and verification.hover_end is not None:
+        samples = trajectory.samples[: verification.hover_end + 1]
+        return replace(trajectory, samples=samples, duration_s=samples[-1].t_s)
+    return trajectory
+
+
+def _isolated_transfer(params):
+    # Keep MuJoCo imports, scene compilation and IK off the OAP1 interpreter.
+    with ProcessPoolExecutor(1, mp_context=multiprocessing.get_context("spawn")) as worker:
+        return worker.submit(_verify_transfer, params).result()
+
+
+@dataclass
+class PreparedTransfer:
+    key: str
+    generation: int
+    expires: float
+    trajectory: PlannedTrajectory
+    ready: bool = False
+
+
 class OpenArmSkillService:
     """Thread-safe guarded manipulation skill executor shared by HTTP and MCP."""
 
@@ -78,6 +130,9 @@ class OpenArmSkillService:
         self._observation: GraspObservation | None = None
         self._last_action: dict[str, Any] = {"action": "idle", "ok": True}
         self._registry: SkillRegistry | None = None
+        self._prepared: PreparedTransfer | None = None
+        if os.getenv("OPENARM_PRELOAD_REAL2SIM") == "1":
+            from . import real2sim_runner  # noqa: F401
 
     @property
     def _busy(self) -> bool:
@@ -108,6 +163,7 @@ class OpenArmSkillService:
             "ik_backend": self.kinematics.ik_backend,
             "live": st.live,
             "busy": self._busy,
+            "stop_generation": self.gate.snapshot()["stop_generation"],
             "timestamp_s": round(st.timestamp_s, 3),
             "left": {
                 "q_rad": [round(float(v), 5) for v in st.q_left],
@@ -295,6 +351,7 @@ class OpenArmSkillService:
         token: CancellationToken,
     ) -> dict[str, Any]:
         """Run guarded phases using the invocation's dedicated CancellationToken."""
+        self._prepared = None
         phase_results = []
         for name, traj, force_lim in phases:
             if token.is_cancelled:
@@ -345,6 +402,18 @@ class OpenArmSkillService:
             token=token,
         )
 
+    def stream_route_a(self, stream, *, token=None):
+        """Only admit local, checked plans. Never accept raw joint buffers over HTTP."""
+
+        def execute(name, tok):
+            tok.raise_if_cancelled()
+            self._prepared = None
+            result = self.backend.execute_route_a(stream, tok.event)
+            self._last_action = {"action": name, **result}
+            return self._last_action
+
+        return self._run_exclusive("stream_route_a", execute, token=token)
+
     def plan_move_eef(self, params: dict[str, Any]) -> tuple[PlannedTrajectory, dict[str, Any]]:
         side = self._parse_side(str(params["side"]))
         st = self.backend.get_state()
@@ -358,6 +427,51 @@ class OpenArmSkillService:
             q_left=st.q_left,
             q_right=st.q_right,
         )
+        if "insertion_open_frac" in params:
+            from .real2sim_runner import insertion_stroke
+
+            if side != "right" or not params.get("linear") or not st.live:
+                raise ValueError("Insertion requires a live right-arm Cartesian stroke")
+            if isinstance(self.backend, RealOap1Backend):
+                st = self.backend.held_state()
+            if "side_phase" in params:
+                from .side_transfer import stroke
+
+                plan = stroke(
+                    st,
+                    target,
+                    float(params["insertion_open_frac"]),
+                    float(params.get("speed_scale", 0.5)),
+                    params["side_phase"],
+                )
+            elif "steep_phase" in params:
+                from .steep_transfer import stroke
+
+                plan = stroke(
+                    st,
+                    target,
+                    float(params["insertion_open_frac"]),
+                    float(params.get("speed_scale", 0.5)),
+                    params["steep_phase"],
+                )
+            else:
+                plan = insertion_stroke(
+                    self.kinematics,
+                    st,
+                    target,
+                    float(params["insertion_open_frac"]),
+                    float(params.get("speed_scale", 0.5)),
+                    lead_in=params.get("insertion_lead_in", False),
+                )
+            for sample in plan.samples:
+                report = self.checker.check_state(sample.q_left, sample.q_right)
+                if report.collision:
+                    raise ValueError(report.detail)
+            return plan, {
+                "ok": True,
+                "target_pose_base": target.to_dict(),
+                "plan": plan.to_summary_dict(),
+            }
         plan = self.planner.plan_move_eef(
             side,
             st.q_left,
@@ -669,6 +783,61 @@ class OpenArmSkillService:
             return self._execute_phases_locked(name, [("set_gripper", traj, None)], tok)
 
         return self._run_exclusive("set_gripper", _do, token=token)
+
+    def _check_transfer(self, trajectory, tok):
+        for sample in trajectory.samples[::3]:
+            tok.raise_if_cancelled()
+            report = self.checker.check_state(sample.q_left, sample.q_right)
+            if report.collision:
+                raise ValueError(report.detail)
+
+    def real2sim_transfer(self, params: dict[str, Any], *, token: CancellationToken, prepare=False):
+        def run(name, tok):
+            self._prepared = None
+            generation = self.gate.snapshot()["stop_generation"]
+            verify = _isolated_transfer if self.backend.name == "real" else _verify_transfer
+            trajectory = verify(params)
+            self._check_transfer(trajectory, tok)
+            if prepare:
+                plan = PreparedTransfer(
+                    secrets.token_hex(16), generation, time.monotonic() + 60, trajectory
+                )
+                self._prepared = plan
+                return {"ok": True, "plan_id": plan.key, "duration_s": trajectory.duration_s}
+            return self._execute_phases_locked(name, [("transfer", trajectory, None)], tok)
+
+        action = "prepare_real2sim" if prepare else "real2sim_transfer"
+        return self._run_exclusive(action, run, token=token)
+
+    def run_prepared(self, params, *, token):
+        def run(name, tok):
+            plan = self._prepared
+            if plan is None or params["plan_id"] != plan.key:
+                raise ValueError("Unknown or consumed transfer")
+            self._prepared = None  # Never replay, even after a partial failure.
+            if (
+                time.monotonic() >= plan.expires
+                or self.gate.snapshot()["stop_generation"] != plan.generation
+            ):
+                raise ValueError("Expired or stopped transfer")
+            tok.raise_if_cancelled()
+            if params["stage"] == "ready" and not plan.ready:
+                if isinstance(self.backend, RealOap1Backend) and self.backend.holding_start(
+                    plan.trajectory
+                ):
+                    result = {"ok": True, "reused_ready": True}
+                else:
+                    result = self.go_ready(speed_scale=0.85, token=tok)
+                if result["ok"]:
+                    plan.ready = True
+                    self._prepared = plan
+                return result
+            if params["stage"] != "transfer" or not plan.ready:
+                raise ValueError("Unexpected transfer stage")
+            self._check_transfer(plan.trajectory, tok)
+            return self._execute_phases_locked(name, [("transfer", plan.trajectory, None)], tok)
+
+        return self._run_exclusive("run_prepared", run, token=token)
 
     def go_ready(
         self, *, speed_scale: float = 0.8, token: CancellationToken | None = None

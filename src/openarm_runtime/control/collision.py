@@ -306,6 +306,22 @@ class SceneCollisionChecker:
             caps.append((f"{side}:{fname}", fp0, fp1, 0.014))
         return caps
 
+    def forearm_torso_gap(self, side: Side, q: Sequence[float]) -> float:
+        """Surface clearance in metres using the same capsule as check_state."""
+        poses = self.kinematics.forward_kinematics_all(side, q)
+        a, b = (poses[f"xarm_{side}_link{i}"].position for i in (5, 6))
+        radius = next(r for start, end, r in _ARM_CAPSULES if (start, end) == ("link5", "link6"))
+        return (
+            _segment_to_segment_distance(
+                a,
+                b,
+                np.array([0.0, 0.0, self.station.torso_z_min]),
+                np.array([0.0, 0.0, self.station.torso_z_max]),
+            )
+            - radius
+            - self.station.torso_radius_m
+        )
+
     def check_state(
         self,
         q_left: Sequence[float],

@@ -13,6 +13,7 @@ import os
 import socket
 import threading
 import time
+from collections import deque
 from collections.abc import Callable
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -61,7 +62,7 @@ class ExecutionResult:
     """Result of executing one PlannedTrajectory."""
 
     ok: bool
-    reason: str  # "OK" | "ABORTED" | "CONTACT_STOP" | "NOT_LIVE" | "FT_UNAVAILABLE" | "START_MISMATCH" | "EXEC_ERROR"
+    reason: str  # "OK" | "ABORTED" | "CARRY_PAUSED" | "CONTACT_STOP" | "NOT_LIVE" | "FT_UNAVAILABLE" | "START_MISMATCH" | "EXEC_ERROR"
     executed_samples: int
     total_samples: int
     duration_s: float
@@ -426,6 +427,7 @@ class RealOap1Backend:
         mirror_twin: MuJoCoSimTwin | None = None,
         fresh_timeout_s: float = 0.5,
         start_tol_rad: float = 0.10,
+        loopback=None,
     ) -> None:
         from ..teleoperation.openarm_bimanual_policy import OpenArmBimanualPolicyClient
 
@@ -447,13 +449,21 @@ class RealOap1Backend:
         self._mirror_twin = mirror_twin
         self._fresh_timeout_s = float(fresh_timeout_s)
         self._start_tol_rad = float(start_tol_rad)
-        self._client = OpenArmBimanualPolicyClient(
-            self.policy_socket, initial_seq=time.monotonic_ns()
-        )
-        self._client.__enter__()
+        self._loopback = loopback
+        if loopback is None:
+            self._client = OpenArmBimanualPolicyClient(
+                self.policy_socket, initial_seq=time.monotonic_ns()
+            )
+            self._client.__enter__()
+        else:
+            self._client = loopback
 
         self._lock = threading.Lock()
         self._tx_lock = threading.Lock()
+        self._commands: deque[tuple[int, int, tuple[float, ...], tuple[float, ...], int]] = deque(
+            maxlen=300
+        )
+        self._measured_j8 = {"left": 0.0, "right": 0.0}
         self._stop_bg = threading.Event()
         self._max_side_skew_s = 0.05
         self._ql = self.kinematics.ready_rad["left"].copy()
@@ -473,8 +483,11 @@ class RealOap1Backend:
         self._bound_vl1s_path: Path | None = None
         self._rx_thread: threading.Thread | None = None
         self._hold_thread: threading.Thread | None = None
-        self._start_vl1s_listener()
-        self._start_keepalive_thread()
+        if loopback is None:
+            self._start_vl1s_listener()
+            self._start_keepalive_thread()
+        else:
+            loopback.feedback(self)
 
     def _start_vl1s_listener(self) -> None:
         try:
@@ -521,6 +534,7 @@ class RealOap1Backend:
                 if seq <= self._last_rx_seq[side]:
                     continue
                 self._last_rx_seq[side] = seq
+                self._measured_j8[side] = float(follower[7])
                 if side == "left":
                     self._ql = np.asarray(follower[:7], dtype=np.float64)
                     self._gl = g_frac
@@ -546,12 +560,56 @@ class RealOap1Backend:
         dql = [0.0] * 8 if dq_left is None else [*list(dq_left), 0.0]
         dqr = [0.0] * 8 if dq_right is None else [*list(dq_right), 0.0]
         with self._tx_lock:
-            self._client.send_bimanual(
-                [*list(q_left), gl_rad],
-                [*list(q_right), gr_rad],
-                left_dq_rad_s=dql,
-                right_dq_rad_s=dqr,
-            )
+            self._send_locked([*q_left, gl_rad], [*q_right, gr_rad], dql, dqr)
+
+    def _send_locked(
+        self, left: list[float], right: list[float], dql: list[float], dqr: list[float]
+    ) -> None:
+        # Only publish complete, successfully sent pairs. Preserve raw measured J8
+        # (the open-fraction conversion can clip a loaded gripper).
+        self._client.send_bimanual(left, right, left_dq_rad_s=dql, right_dq_rad_s=dqr)
+        with self._lock:
+            now = time.monotonic_ns()
+            if self._is_live_locked(now * 1e-9):
+                measured = (
+                    *self._ql,
+                    self._measured_j8["left"],
+                    *self._qr,
+                    self._measured_j8["right"],
+                )
+                self._commands.append(
+                    (
+                        now,
+                        round(max(self._last_rx.values()) * 1e9),
+                        measured,
+                        (*left, *right),
+                        round(self._last_rx["right"] * 1e9),
+                    )
+                )
+
+    def command_sample(
+        self, target_ns: int, *, after_state_ns: int = -1, after_action_ns: int = -1
+    ) -> dict[str, Any]:
+        with self._lock:
+            samples = tuple(self._commands)
+        # Several 150 Hz commands may share one 100 Hz feedback packet. A
+        # recorder must advance both streams, even when the nearest send repeats it.
+        pair = min(
+            (s for s in samples if s[0] > after_action_ns and s[1] > after_state_ns),
+            key=lambda s: max(abs(s[0] - target_ns), abs(s[1] - target_ns)),
+            default=None,
+        )
+        if pair is None:
+            return {"ok": False, "reason": "NO_OAP1_SAMPLE"}
+        ns, state_ns, state, action, *right_ns = pair
+        return {
+            "ok": True,
+            "monotonic_ns": ns,
+            "state_ns": state_ns,
+            "right_state_ns": right_ns[0] if right_ns else None,
+            "state_rad": state,
+            "action_rad": action,
+        }
 
     def _keepalive_loop(self) -> None:
         """Keep OAP1 alive at 150 Hz with dq=0 between skills so C++ watchdog stays happy."""
@@ -563,7 +621,11 @@ class RealOap1Backend:
             with self._tx_lock:
                 send_args = None
                 with self._lock:
-                    if self._hold_active and not self._streaming_traj and self._is_live_locked(t0):
+                    if (
+                        self._hold_active
+                        and not self._streaming_traj
+                        and self._is_live_locked(time.monotonic())
+                    ):
                         send_args = (
                             self._hold_ql.copy(),
                             self._hold_gl,
@@ -574,11 +636,11 @@ class RealOap1Backend:
                     gl_rad = self.kinematics.gripper_open_frac_to_j8_rad("left", send_args[1])
                     gr_rad = self.kinematics.gripper_open_frac_to_j8_rad("right", send_args[3])
                     with contextlib.suppress(OSError):
-                        self._client.send_bimanual(
+                        self._send_locked(
                             [*list(send_args[0]), gl_rad],
                             [*list(send_args[2]), gr_rad],
-                            left_dq_rad_s=[0.0] * 8,
-                            right_dq_rad_s=[0.0] * 8,
+                            [0.0] * 8,
+                            [0.0] * 8,
                         )
             rem = dt - (time.monotonic() - t0)
             if rem > 0.0:
@@ -599,10 +661,9 @@ class RealOap1Backend:
         return openarm_arm_specs(self.kinematics)
 
     def snapshot(self) -> RobotSnapshot:
-        now = time.monotonic()
         ft = self._ft_reader() if self._ft_reader is not None else None
         with self._lock:
-            live = self._is_live_locked(now)
+            live = self._is_live_locked(time.monotonic())
             ql = tuple(float(v) for v in self._ql)
             qr = tuple(float(v) for v in self._qr)
             gl, gr = float(self._gl), float(self._gr)
@@ -619,10 +680,9 @@ class RealOap1Backend:
         )
 
     def get_state(self) -> RobotStateSnapshot:
-        now = time.monotonic()
         ft = self._ft_reader() if self._ft_reader is not None else None
         with self._lock:
-            live = self._is_live_locked(now)
+            live = self._is_live_locked(time.monotonic())
             return RobotStateSnapshot(
                 q_left=self._ql.copy(),
                 q_right=self._qr.copy(),
@@ -634,6 +694,44 @@ class RealOap1Backend:
                 ft_wrench_n=ft,
             )
 
+    def held_state(self) -> RobotStateSnapshot:
+        """Retain the loaded gripper command and TCP setpoint across insertion strokes."""
+        with self._lock:
+            now = time.monotonic()
+            if not (
+                self._hold_active
+                and not self._streaming_traj
+                and self._is_live_locked(now)
+                and self._commands
+                and time.monotonic_ns() - self._commands[-1][0] < 50_000_000
+            ):
+                raise RuntimeError("No fresh held command")
+            return RobotStateSnapshot(
+                self._hold_ql.copy(),
+                self._hold_qr.copy(),
+                self._hold_gl,
+                self._hold_gr,
+                now,
+                self.name,
+            )
+
+    def holding_start(self, trajectory: PlannedTrajectory) -> bool:
+        first = trajectory.samples[0]
+        with self._lock:
+            return bool(
+                self._hold_active
+                and not self._streaming_traj
+                and self._is_live_locked(time.monotonic())
+                and self._commands
+                and time.monotonic_ns() - self._commands[-1][0] < 50_000_000
+                and np.allclose(self._hold_ql, first.q_left)
+                and np.allclose(self._hold_qr, first.q_right)
+                and np.isclose(self._hold_gl, first.gripper_left)
+                and np.isclose(self._hold_gr, first.gripper_right)
+                and np.max(abs(self._ql - first.q_left)) <= self._start_tol_rad
+                and np.max(abs(self._qr - first.q_right)) <= self._start_tol_rad
+            )
+
     def _latch_hold_from_measured(self) -> None:
         with self._lock:
             self._hold_ql = self._ql.copy()
@@ -643,12 +741,99 @@ class RealOap1Backend:
             self._hold_active = True
             self._streaming_traj = False
 
+    def _pause_carry(self, index, total, elapsed):
+        # Arm setpoints come from feedback. Leave both already-issued, constant
+        # gripper commands intact. Stop requests and faults use their own paths.
+        with self._lock:
+            self._hold_ql = self._ql.copy()
+            self._hold_qr = self._qr.copy()
+            self._streaming_traj = False
+        return ExecutionResult(
+            False, "CARRY_PAUSED", index, total, elapsed, "Measured arm hold with unchanged grasp"
+        )
+
+    def execute_route_a(self, stream, stop_event):
+        """One owner for both arms. The observer may only submit future fits."""
+        from .route_a import BRAKE, DONE, HZ
+        from .route_stream import RouteStream
+
+        if not isinstance(stream, RouteStream) or stream.tick != -1:
+            raise ValueError("Expected unused Route A stream")
+        start = stream.buffer.plan
+        left = self.kinematics.ready_rad["left"]
+        gl = self.kinematics.ready_gripper_open_frac
+        timings = []
+        with self._tx_lock, self._lock:
+            if self._streaming_traj or not self._is_live_locked(time.monotonic()):
+                raise RuntimeError("Busy or stale start")
+            if not (
+                np.max(abs(self._ql - left)) <= self._start_tol_rad
+                and np.max(abs(self._qr - start.q[0])) <= self._start_tol_rad
+                and abs(self._gr - start.grip[0]) < 0.05
+                and abs(self._gl - gl) < 0.05
+            ):
+                raise RuntimeError("Route A start mismatch")
+            if self._hold_active and (
+                max(
+                    abs(self._hold_gr - start.grip[0]),
+                    abs(self._hold_gl - gl),
+                    np.max(abs(self._hold_ql - left)),
+                    np.max(abs(self._hold_qr - start.q[0])),
+                )
+                > 0.01
+            ):
+                raise RuntimeError("Held pose mismatch")
+            self._streaming_traj = True
+        t0 = time.perf_counter()
+        drift = 0.0
+        try:
+            for i in range(DONE + BRAKE + 1):
+                deadline = t0 + i / HZ + drift
+                remaining = deadline - time.perf_counter()
+                if remaining > 0:
+                    time.sleep(remaining)
+                begin = time.perf_counter()
+                with self._lock:
+                    now = time.monotonic()
+                    if not self._is_live_locked(now) or now - min(self._last_rx.values()) > 0.05:
+                        return {"ok": False, "reason": "NOT_LIVE", "ticks": i}
+                overrun = begin - deadline >= 1 / HZ
+                if overrun:
+                    drift += begin - deadline
+                q, v, g, last = stream.read(
+                    i, stop_event.is_set(), overrun=overrun and self._loopback is None
+                )
+                try:
+                    self._send_oap1_pair(left, gl, q, g, None, v)
+                except OSError as error:
+                    return {"ok": False, "reason": "EXEC_ERROR", "detail": str(error), "ticks": i}
+                with self._lock:
+                    self._hold_ql, self._hold_gl = left.copy(), gl
+                    self._hold_qr, self._hold_gr = q.copy(), float(g)
+                    self._hold_active = True
+                timings.append(((time.perf_counter() - begin) * 1000, (begin - deadline) * 1000))
+                if self._loopback is not None:
+                    self._loopback.advance(self, i, stream)
+                if last:
+                    p = stream.buffer.plan
+                    return {
+                        "ok": not stream.fault and p.status == "entry",
+                        "reason": stream.fault or p.reason or "OK",
+                        "ticks": i + 1,
+                    }
+            raise RuntimeError("Invalid route length")
+        finally:
+            stream.timings = timings
+            with self._lock:
+                self._streaming_traj = False
+
     def execute_trajectory(
         self,
         trajectory: PlannedTrajectory,
         stop_event: threading.Event,
         *,
         stop_on_contact_n: float | None = None,
+        carry_pause: threading.Event | None = None,
     ) -> ExecutionResult:
         samples = trajectory.samples
         total = len(samples)
@@ -683,6 +868,17 @@ class RealOap1Backend:
                 f"No fresh VL1S telemetry on {self.vl1s_socket}; refusing blind motion.",
             )
 
+        # Only pause an established constant grip. Never initiate a clamp here.
+        if carry_pause is not None and (
+            not self.holding_start(trajectory)
+            or any(
+                (s.gripper_left, s.gripper_right)
+                != (samples[0].gripper_left, samples[0].gripper_right)
+                for s in samples
+            )
+        ):
+            return ExecutionResult(False, "START_MISMATCH", 0, total, 0.0, "Expected held carry")
+
         # Verify continuity between measured state and trajectory sample[0]
         s0 = samples[0]
         err_l = float(np.max(np.abs(s0.q_left - st.q_left)))
@@ -698,6 +894,8 @@ class RealOap1Backend:
             )
 
         with self._lock:
+            if self._streaming_traj:
+                return ExecutionResult(False, "BUSY", 0, total, 0.0, "Stream active")
             self._streaming_traj = True
             self._hold_active = True
 
@@ -705,8 +903,8 @@ class RealOap1Backend:
         t_start = time.monotonic()
         try:
             for i, sample in enumerate(samples):
-                now = time.monotonic()
                 with self._lock:
+                    now = time.monotonic()
                     still_live = self._is_live_locked(now)
                 if not still_live:
                     self._latch_hold_from_measured()
@@ -735,7 +933,7 @@ class RealOap1Backend:
                 if stop_on_contact_n is not None:
                     assert self._ft_reader is not None
                     ft = self._ft_reader()
-                    if ft is None:
+                    if ft is None or not all(math.isfinite(v) for v in ft):
                         self._latch_hold_from_measured()
                         return ExecutionResult(
                             False,
@@ -761,6 +959,8 @@ class RealOap1Backend:
                             f"FT contact stop: |F|={f_mag:.2f} N >= {stop_on_contact_n:.2f} N",
                             contact_force_n=f_mag,
                         )
+                if carry_pause is not None and carry_pause.is_set():
+                    return self._pause_carry(i, total, now - t_start)
                 try:
                     self._send_oap1_pair(
                         sample.q_left,
@@ -787,8 +987,8 @@ class RealOap1Backend:
             # Keep trajectory ownership through settling so STOP/telemetry drop aborts cleanly.
             last = samples[-1]
             for settle_idx in range(9):
-                now = time.monotonic()
                 with self._lock:
+                    now = time.monotonic()
                     still_live = self._is_live_locked(now)
                 if not still_live:
                     self._latch_hold_from_measured()
@@ -814,6 +1014,8 @@ class RealOap1Backend:
                         now - t_start,
                         f"aborted during settle step {settle_idx}; holding measured pose",
                     )
+                if carry_pause is not None and carry_pause.is_set():
+                    return self._pause_carry(total, total, now - t_start)
                 with contextlib.suppress(OSError):
                     self._send_oap1_pair(
                         last.q_left, last.gripper_left, last.q_right, last.gripper_right
