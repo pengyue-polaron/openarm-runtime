@@ -26,6 +26,9 @@ PY
     if [[ ! -d "${STATE_DIR}" || ! -w "${STATE_DIR}" ]]; then
       if mkdir -p "${STATE_DIR}" 2>/dev/null && [[ -w "${STATE_DIR}" ]]; then
         :
+      elif [[ "${OPENARM_NO_SUDO:-0}" == 1 ]]; then
+        echo "FAIL camera state directory must be writable: ${STATE_DIR}" >&2
+        exit 1
       else
         sudo -n install -d -m 0755 -o "$(id -un)" -g "$(id -gn)" "${STATE_DIR}"
       fi

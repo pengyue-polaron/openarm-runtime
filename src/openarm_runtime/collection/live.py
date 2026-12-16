@@ -121,7 +121,7 @@ class LiveCollectionSource:
             raise RuntimeError("live collection source is not open")
         return self._camera_source
 
-    def samples(self) -> Iterator[tuple[CollectionSample, int]]:
+    def samples(self, *, camera_paced: bool = False) -> Iterator[tuple[CollectionSample, int]]:
         if self._stack is None:
             raise RuntimeError("live collection source is not open")
         timeout_s = self._config.max_sample_age_s
@@ -160,7 +160,9 @@ class LiveCollectionSource:
             now_ns = time.monotonic_ns()
             yield CollectionSample(observation, action, cameras, ft, scale), now_ns
             now_loop = time.monotonic_ns()
-            next_tick += period_ns
+            # At native rate the bridge already blocks for new frames. Allow
+            # modest catch-up after a slow lookup without bursting requests.
+            next_tick += period_ns * 4 // 5 if camera_paced else period_ns
             if now_loop > next_tick:
                 # Reset without sleeping when already behind to prevent burst catch-up
                 # storms without needlessly dropping effective capture FPS.

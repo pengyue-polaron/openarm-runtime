@@ -39,6 +39,11 @@ def run_camera_service(config: SystemConfig) -> int:
 
     if not isinstance(config, SystemConfig):
         raise TypeError("run_camera_service requires SystemConfig")
+    # Each camera already has a dedicated capture/decode thread. Do not fan
+    # every 640x480 YUYV conversion out across the whole Jetson.
+    import cv2
+
+    cv2.setNumThreads(1)
     console.step("Opening commissioned cameras")
     with ExitStack() as stack:
         cameras = stack.enter_context(V4L2CameraSet(config))

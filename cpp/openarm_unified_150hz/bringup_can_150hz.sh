@@ -78,6 +78,10 @@ then
     exit 0
 fi
 
+if [[ "${OPENARM_NO_SUDO:-0}" == 1 ]]; then
+    echo "[CAN ERROR] Expected mapped and active CAN interfaces in unprivileged mode." >&2
+    exit 1
+fi
 if [[ "${EUID}" -ne 0 ]] && ! sudo -n true 2>/dev/null; then
     echo "[CAN ERROR] CAN interfaces are not ready and current user has no sudo; ask admin to run 'sudo systemctl restart openarm-can-rename.service'." >&2
     exit 1

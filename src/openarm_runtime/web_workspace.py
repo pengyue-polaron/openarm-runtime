@@ -1075,6 +1075,47 @@ def create_openarm_workspace_app(
             return twin_mgr.check_fk(hub, skill_proxy, payload)
 
     def _extra_routes(web_app: web.Application, active_auth: AuthPolicy) -> None:
+        from .calibration_dashboard import mount
+
+        mount(web_app, active_auth)
+        # The packaged workspace has no custom tab API. Decorate only its authenticated
+        # index response, leaving asset URLs, the React tab list and login page intact.
+        index = cfg.asset_root / "index.html"
+        link = """<script>
+        const calibrationLink = new MutationObserver(() => {
+          const brand = document.querySelector('header.topbar .brand');
+          if (!brand) return;
+          calibrationLink.disconnect();
+          const link = document.createElement('a');
+          link.href = '/calibration';
+          link.textContent = 'Calibration';
+          link.style.cssText = 'margin-left:12px;font-size:13px;font-weight:500;color:inherit;text-decoration:underline;text-underline-offset:3px';
+          // Release the long-lived MJPEG requests before same-origin navigation.
+          link.addEventListener('click', event => {
+            if (event.ctrlKey || event.metaKey || event.shiftKey || event.altKey) return;
+            for (const image of document.querySelectorAll('img[src^="/camera/"]')) {
+              image.removeAttribute('src');
+            }
+          });
+          brand.append(link);
+        });
+        calibrationLink.observe(document.getElementById('root'), {childList:true,subtree:true});
+        </script>"""
+
+        @web.middleware
+        async def _navigation(request, handler):
+            response = await handler(request)
+            if request.path in ("/", "/index.html") and isinstance(response, web.FileResponse):
+                html = await asyncio.to_thread(index.read_text, encoding="utf-8")
+                return web.Response(
+                    text=html.replace("</body>", link + "</body>"),
+                    content_type="text/html",
+                    headers=response.headers,
+                )
+            return response
+
+        web_app.middlewares.append(_navigation)
+
         async def _dismiss_alert(request: web.Request) -> web.Response:
             require_same_origin(request, strict=active_auth.strict_origin)
             await asyncio.to_thread(_clear_runtime_alert)

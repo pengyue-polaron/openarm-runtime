@@ -16,7 +16,7 @@ from typing import Any, Protocol
 from .cameras import CameraFrameMetadata, CameraSetValidator
 from .collection.schema import CameraSample, validate_camera_image
 from .configuration import CameraConfig, SystemConfig
-from .v4l2_native import NativeV4L2Stream, find_min_span_match, supports_pixel_format
+from .v4l2_native import NativeV4L2Stream, supports_pixel_format
 
 
 @dataclass(frozen=True)
@@ -94,6 +94,14 @@ class V4L2CameraSet:
             raise RuntimeError("camera set is already open")
         try:
             for stream in self._streams:
+                # Both wrist D405s use bulk endpoints on the same downstream hub.
+                # Stagger startup only. Preserve camera clocks and all sequence gaps.
+                if (
+                    isinstance(self._backend, _NativeV4L2Backend)
+                    and stream.role == "wrist_right"
+                    and "wrist_left" in self._readers
+                ):
+                    time.sleep(0.4 / stream.fps)
                 self._readers[stream.role] = self._backend.open(stream)
                 self._epochs[stream.role] = uuid.uuid4().hex
             deadline = time.monotonic() + self._startup_timeout_s
@@ -103,18 +111,6 @@ class V4L2CameraSet:
                     raise TimeoutError("camera set startup timed out")
                 capture = self._readers[stream.role].capture(timeout_s=remaining)
                 validate_camera_image(capture.image, stream)
-                # Leave _last_synced_seq at 0 so the first ring-synced capture can pick
-                # the true global minimum-skew phase across all buffered startup frames.
-                self._last_synced_seq[stream.role] = 0
-            # Brief 1-frame warmup so ring buffers hold >=2 frames before Frame 0 phase-lock.
-            if self._supports_ring_sync() and len(self._streams) > 1:
-                for stream in self._streams:
-                    reader = self._readers[stream.role]
-                    history_fn = getattr(reader, "history", None)
-                    if not callable(history_fn):
-                        continue
-                    while len(history_fn()) < 2 and time.monotonic() < deadline:
-                        time.sleep(0.005)
             self._executor = ThreadPoolExecutor(
                 max_workers=len(self._streams),
                 thread_name_prefix="openarm-camera-set",
@@ -165,7 +161,7 @@ class V4L2CameraSet:
         after: Mapping[str, int] | None = None,
         max_skew_ns: int | None = None,
     ) -> dict[str, CameraSample] | None:
-        """Select the tightest fresh nearest-neighbor synchronized frame set from ring buffers."""
+        """Select a recent synchronized frame set without replaying old ring history."""
 
         with self._state_lock:
             if len(self._readers) != len(self._streams) or self._executor is None:
@@ -213,35 +209,83 @@ class V4L2CameraSet:
         if len(readers_snapshot) != len(self._streams):
             return None
 
-        # Only consider fresh frames (within half of max_age_s, min 150ms) so an older
-        # buffered tuple never beats a fresh synchronized set after pauses or initial connect.
-        now_ns = time.monotonic_ns()
-        fresh_budget_ns = min(self._max_age_ns, max(150_000_000, self._max_age_ns // 2))
-        min_fresh_ns = now_ns - fresh_budget_ns
+        # Reserve time for IPC, command lookup and validation before the 250 ms deadline.
+        min_fresh_ns = time.monotonic_ns() - min(self._max_age_ns, 150_000_000)
 
         candidates_by_role: dict[str, list[CameraCapture]] = {}
         for role, reader in readers_snapshot:
             history_fn = getattr(reader, "history", None)
-            if callable(history_fn):
-                all_new = [f for f in history_fn() if f.source_sequence > after[role]]
-                fresh = [f for f in all_new if f.monotonic_ns >= min_fresh_ns]
-                frames = fresh if fresh else all_new[-2:]
-            else:
-                latest = reader.latest()
-                frames = (
-                    [latest] if latest is not None and latest.source_sequence > after[role] else []
-                )
+            history = history_fn() if callable(history_fn) else (reader.latest(),)
+            frames = [
+                f
+                for f in history
+                if f is not None
+                and f.source_sequence > after[role]
+                and f.monotonic_ns >= min_fresh_ns
+            ]
             if not frames:
                 return None
             candidates_by_role[role] = frames
 
-        result = find_min_span_match(candidates_by_role)
-        if result is None:
-            return None
-        span_ns, selected = result
-        if span_ns > max_skew_ns:
-            return None
-        return selected
+        # A faster camera may already have the following frame when the last
+        # one arrives. Preserve continuity for an active, up-to-date reader.
+        # New readers and readers falling behind still jump to the fresh set.
+        contiguous = {role: frames[0] for role, frames in candidates_by_role.items()}
+        if contiguous and all(
+            after[r] >= 0 and f.source_sequence == after[r] + 1 for r, f in contiguous.items()
+        ):
+            stamps = [f.monotonic_ns for f in contiguous.values()]
+            period_ns = 1e9 / min(s.fps for s in self._streams)
+            if (
+                max(stamps) - min(stamps) <= max_skew_ns
+                and time.monotonic_ns() - min(stamps) <= 3 * period_ns
+            ):
+                return contiguous
+
+        # When starting, choose a tight phase across free-running cameras.
+        # Search at most one frame behind the freshest set. Once started
+        # never re-phase a contiguous stream just to reduce timestamp skew.
+        if all(n < 0 for n in after.values()) and all(
+            len(frames) >= 2 for frames in candidates_by_role.values()
+        ):
+            period = round(1e9 / min(s.fps for s in self._streams))
+            newest = min(frames[-1].monotonic_ns for frames in candidates_by_role.values())
+            floor = max(newest - period, time.monotonic_ns() - 2 * period)
+            best = None
+            best_span = max_skew_ns + 1
+            starts = sorted(
+                {
+                    f.monotonic_ns
+                    for frames in candidates_by_role.values()
+                    for f in frames
+                    if floor <= f.monotonic_ns <= newest
+                },
+                reverse=True,
+            )
+            for start in starts:
+                initial = {
+                    role: next(f for f in frames if f.monotonic_ns >= start)
+                    for role, frames in candidates_by_role.items()
+                }
+                span = max(f.monotonic_ns for f in initial.values()) - start
+                if span < best_span:
+                    best, best_span = initial, span
+            if best:
+                return best
+
+        # Walk backwards only when a camera is too far ahead of the slowest.
+        # The first feasible tuple maximizes the oldest timestamp.
+        while candidates_by_role:
+            selected = {role: frames[-1] for role, frames in candidates_by_role.items()}
+            limit = min(f.monotonic_ns for f in selected.values()) + max_skew_ns
+            ahead = [role for role, f in selected.items() if f.monotonic_ns > limit]
+            if not ahead:
+                return selected
+            for role in ahead:
+                candidates_by_role[role].pop()
+                if not candidates_by_role[role]:
+                    return None
+        return None
 
     def _capture_ring_synchronized(self, *, deadline: float) -> dict[str, CameraCapture]:
         assert self._executor is not None
@@ -571,7 +615,11 @@ class _NativeV4L2Backend:
     """Default Linux V4L2 ioctl/mmap backend with kernel timestamps and watchdog."""
 
     def open(self, stream: CameraConfig) -> CameraDeviceReader:
+        # Extra driver buffers absorb transient dequeue stalls. Frame matching
+        # still enforces the original freshness and skew bounds.
+        options = {"buffer_count": 16} if stream.role in ("wrist_left", "wrist_right") else {}
         return NativeV4L2Stream(
+            **options,
             role=stream.role,
             device_resolver=lambda s=stream: _resolve_v4l2_device(s),
             width=stream.width,

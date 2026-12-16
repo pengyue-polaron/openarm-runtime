@@ -158,6 +158,7 @@ class _BoundedRgbWriter:
         width: int,
         height: int,
         fps: int,
+        encoder: tuple[str, list[str]] | None,
         queue_depth: int = _DEFAULT_WRITER_QUEUE_DEPTH,
     ) -> None:
         self._role = role
@@ -165,6 +166,7 @@ class _BoundedRgbWriter:
         self._width = width
         self._height = height
         self._fps = fps
+        self._encoder = encoder
         self._queue: queue.Queue[np.ndarray | None] = queue.Queue(maxsize=queue_depth)
         self.dropped = 0
         self.written = 0
@@ -199,7 +201,7 @@ class _BoundedRgbWriter:
             raise RuntimeError(f"RGB writer {self._role} failed") from self._error
 
     def _run(self) -> None:
-        encoder = _detect_ffmpeg_encoder()
+        encoder = self._encoder
         if encoder is not None:
             self._run_ffmpeg(encoder[0], encoder[1])
             return
@@ -353,10 +355,8 @@ class _BoundedDepthWriter:
         if self._error is not None:
             raise RuntimeError(f"Depth writer {self._role} failed") from self._error
 
-    def _flush_chunk(self, frames: list[bytes]) -> None:
-        if not frames:
-            return
-        raw = b"".join(frames)
+    def _flush_chunk(self, frames: np.ndarray) -> None:
+        raw = memoryview(frames).cast("B")
         if self._compressor is not None:
             compressed = self._compressor.compress(raw)
         else:
@@ -366,18 +366,24 @@ class _BoundedDepthWriter:
         self.chunks_written += 1
 
     def _run(self) -> None:
-        buf: list[bytes] = []
+        # Avoid seven simultaneous full-chunk joins blocking camera threads.
+        buf = None
+        count = 0
         try:
             while True:
                 frame = self._queue.get()
                 if frame is None:
                     break
-                buf.append(np.ascontiguousarray(frame, dtype="<u2").tobytes())
+                if buf is None:
+                    buf = np.empty((self._chunk_frames, *frame.shape), dtype="<u2")
+                buf[count] = frame
+                count += 1
                 self.written += 1
-                if len(buf) >= self._chunk_frames:
+                if count == self._chunk_frames:
                     self._flush_chunk(buf)
-                    buf.clear()
-            self._flush_chunk(buf)
+                    count = 0
+            if count:
+                self._flush_chunk(buf[:count])
         except BaseException as exc:
             self._error = exc
 
@@ -452,11 +458,10 @@ def run_multicam_rgbd_session(
             stream.start()
             time.sleep(0.03)
 
-        # Wait for every stream to finish cold-start and have at least 4 fresh frames
-        # in its ring buffer before the recording clock starts.
+        # Let UVC kernel clocks settle before starting the synchronized window.
         warmup_deadline = time.monotonic() + 8.0
         for stream in streams.values():
-            while len(stream.history()) < 4:
+            while stream.stats().frames_captured < max(4, 2 * fps):
                 remaining = warmup_deadline - time.monotonic()
                 if remaining <= 0:
                     stream.capture(timeout_s=1.0)
@@ -468,6 +473,9 @@ def run_multicam_rgbd_session(
             if output_dir.exists() and any(output_dir.iterdir()):
                 raise ValueError(f"recording output directory is not empty: {output_dir}")
             output_dir.mkdir(parents=True, exist_ok=True)
+            # Probe once before the recording clock starts. Concurrent NVENC
+            # probes can fill every camera's writer queue during startup.
+            encoder = _detect_ffmpeg_encoder()
             for role, item in stream_meta.items():
                 if item.kind == "rgb":
                     writers[role] = _BoundedRgbWriter(
@@ -476,6 +484,7 @@ def run_multicam_rgbd_session(
                         width=width,
                         height=height,
                         fps=fps,
+                        encoder=encoder,
                     )
                 else:
                     writers[role] = _BoundedDepthWriter(
@@ -491,11 +500,10 @@ def run_multicam_rgbd_session(
         batch_drops = 0
 
         # Delayed Master-Clock Nearest-Neighbor Synchronization:
-        # Advance a steady target clock `t_target` at `fps` Hz trailing wall time by ~1.2 frame
-        # periods so every stream's ring buffer already straddles `t_target`. Each stream picks
-        # its closest kernel-timestamped frame to `t_target`, mathematically bounding skew across
-        # N asynchronous streams to <= 1 frame period (<= 33.3 ms at 30 fps) with zero phase slip.
-        lag_ns = round(period_ns * 1.2)
+        # Advance a steady target clock `t_target` at `fps` Hz trailing wall time by three frame
+        # periods so the ring buffers straddle the target. Never duplicate frames.
+        lag_ns = 3 * period_ns
+        after = dict.fromkeys(streams, -1)
         t_start = time.monotonic()
         t_end = t_start + duration_s
         next_tick = time.monotonic_ns()
@@ -510,7 +518,7 @@ def run_multicam_rgbd_session(
             matched: dict[str, V4L2Frame] = {}
             ok = True
             for role, stream in streams.items():
-                cand = stream.closest(anchor_ns)
+                cand = stream.closest(anchor_ns, after_sequence=after[role])
                 if cand is None:
                     ok = False
                     break
@@ -545,6 +553,7 @@ def run_multicam_rgbd_session(
             synced_frames += 1
 
             for role, frame in matched.items():
+                after[role] = frame.source_sequence
                 writer = writers.get(role)
                 if writer is not None:
                     writer.push(frame.image)

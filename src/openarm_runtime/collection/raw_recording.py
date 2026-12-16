@@ -38,31 +38,26 @@ DEFAULT_JPEG_QUALITY = 95
 
 
 def _encode_rgb_jpeg(image: Any, quality: int = DEFAULT_JPEG_QUALITY) -> tuple[bytes, int, int]:
+    import numpy as np
+
+    arr = np.asarray(image, dtype=np.uint8)
+    if arr.ndim != 3 or arr.shape[2] != 3:
+        raise ValueError(f"expected RGB HxWx3 image, got shape {arr.shape}")
     try:
         import cv2
-        import numpy as np
-
-        arr = np.asarray(image, dtype=np.uint8)
-        if arr.ndim != 3 or arr.shape[2] != 3:
-            raise ValueError(f"expected RGB HxWx3 image, got shape {arr.shape}")
-        ok, encoded = cv2.imencode(
-            ".jpg",
-            arr[..., ::-1],
-            [int(cv2.IMWRITE_JPEG_QUALITY), int(quality)],
-        )
-        if not ok:
-            raise RuntimeError("cv2.imencode failed for RGB frame")
-        return encoded.tobytes(), int(arr.shape[0]), int(arr.shape[1])
     except ModuleNotFoundError:
         from PIL import Image
-        import numpy as np
 
-        arr = np.asarray(image, dtype=np.uint8)
-        if arr.ndim != 3 or arr.shape[2] != 3:
-            raise ValueError(f"expected RGB HxWx3 image, got shape {arr.shape}")
         buf = io.BytesIO()
-        Image.fromarray(arr, mode="RGB").save(buf, format="JPEG", quality=int(quality))
-        return buf.getvalue(), int(arr.shape[0]), int(arr.shape[1])
+        Image.fromarray(arr).save(buf, format="JPEG", quality=quality)
+        return buf.getvalue(), *arr.shape[:2]
+
+    ok, encoded = cv2.imencode(
+        ".jpg", cv2.cvtColor(arr, cv2.COLOR_RGB2BGR), [cv2.IMWRITE_JPEG_QUALITY, quality]
+    )
+    if not ok:
+        raise RuntimeError("cv2.imencode failed for RGB frame")
+    return encoded.tobytes(), *arr.shape[:2]
 
 
 def _decode_rgb_jpeg(payload: bytes) -> Any:
@@ -76,8 +71,8 @@ def _decode_rgb_jpeg(payload: bytes) -> Any:
             raise RuntimeError("cv2.imdecode failed for raw frame")
         return bgr[..., ::-1].copy()
     except ModuleNotFoundError:
-        from PIL import Image
         import numpy as np
+        from PIL import Image
 
         with Image.open(io.BytesIO(payload)) as img:
             return np.asarray(img.convert("RGB"), dtype=np.uint8)
@@ -94,12 +89,16 @@ class RawEpisodeRecorder:
         task: str,
         bag_id: str | None = None,
         jpeg_quality: int = DEFAULT_JPEG_QUALITY,
+        preserve_on_error: bool = False,
+        automatic_export: bool = True,
     ) -> None:
         self.config = config
         self.experiment = validate_experiment_name(experiment)
         self.task = normalize_task(task)
         self.bag_id = bag_id or uuid4().hex
         self.jpeg_quality = int(jpeg_quality)
+        self._preserve_on_error = preserve_on_error
+        self._automatic_export = automatic_export
         self.data_root = config.dataset_root.parent
         self.recording_dir = recordings_root(self.data_root) / self.experiment / self.bag_id
         self._samples_fp: Any = None
@@ -118,9 +117,7 @@ class RawEpisodeRecorder:
         self._samples_fp = (self.recording_dir / SAMPLES_FILENAME).open(
             "w", encoding="utf-8", buffering=65536
         )
-        self._frames_fp = (self.recording_dir / FRAMES_FILENAME).open(
-            "wb", buffering=262144
-        )
+        self._frames_fp = (self.recording_dir / FRAMES_FILENAME).open("wb", buffering=262144)
         return self
 
     def add_sample(
@@ -128,6 +125,7 @@ class RawEpisodeRecorder:
         sample: ValidatedSample,
         *,
         monotonic_ns: int | None = None,
+        timing: Mapping[str, Any] | None = None,
     ) -> None:
         if self._samples_fp is None or self._frames_fp is None:
             raise RuntimeError("raw episode recorder has not started")
@@ -146,6 +144,8 @@ class RawEpisodeRecorder:
             "action": list(sample.action),
             "images": image_index,
         }
+        if timing is not None:
+            row["timing"] = timing
         if sample.ft_wrench is not None and sample.ft_time_delta_s is not None:
             row["ft_wrench"] = list(sample.ft_wrench)
             row["ft_time_delta_s"] = float(sample.ft_time_delta_s)
@@ -186,7 +186,9 @@ class RawEpisodeRecorder:
         end_ns: int | None,
     ) -> None:
         try:
-            config_rel = str(self.config.path.resolve().relative_to(self.config.repo_root.resolve()))
+            config_rel = str(
+                self.config.path.resolve().relative_to(self.config.repo_root.resolve())
+            )
         except ValueError:
             config_rel = str(self.config.path)
         payload: dict[str, Any] = {
@@ -196,7 +198,9 @@ class RawEpisodeRecorder:
             "task": self.task,
             "status": status,
             "disposition": disposition,
-            "automatic_export": status == "finalized" and disposition == "save",
+            "automatic_export": self._automatic_export
+            and status == "finalized"
+            and disposition == "save",
             "start_ns": self._start_ns,
             "end_ns": end_ns,
             "sampled_frames": self._sampled_frames,
@@ -234,15 +238,26 @@ class RawEpisodeRecorder:
         shutil.rmtree(self.recording_dir, ignore_errors=True)
 
     def __exit__(self, exc_type, exc, traceback) -> None:
-        if not self._committed and not self._discarded:
-            self.discard()
+        if self._committed or self._discarded:
+            return
+        if exc_type is not None and self._preserve_on_error and self._sampled_frames:
+            # Retain validated frames for inspection without queuing a partial episode.
+            self._close_streams(fsync=True)
+            self._write_manifest(status="incomplete", disposition="review", end_ns=time.time_ns())
+            if exc is not None:
+                exc.add_note(f"Incomplete raw recording retained at {self.recording_dir}")
+            return
+        self.discard()
 
 
 def iter_raw_samples(recording_dir: Path) -> Iterator[ValidatedSample]:
     """Stream ``ValidatedSample`` objects from a finalized raw recording directory."""
     samples_path = Path(recording_dir) / SAMPLES_FILENAME
     frames_path = Path(recording_dir) / FRAMES_FILENAME
-    with samples_path.open("r", encoding="utf-8") as samples_fp, frames_path.open("rb") as frames_fp:
+    with (
+        samples_path.open("r", encoding="utf-8") as samples_fp,
+        frames_path.open("rb") as frames_fp,
+    ):
         for line in samples_fp:
             line = line.strip()
             if not line:
@@ -263,7 +278,9 @@ def iter_raw_samples(recording_dir: Path) -> Iterator[ValidatedSample]:
                 ft_wrench=tuple(float(v) for v in row["ft_wrench"]) if "ft_wrench" in row else None,
                 ft_time_delta_s=float(row["ft_time_delta_s"]) if "ft_time_delta_s" in row else None,
                 scale_weight_g=float(row["scale_weight_g"]) if "scale_weight_g" in row else None,
-                scale_time_delta_s=float(row["scale_time_delta_s"]) if "scale_time_delta_s" in row else None,
+                scale_time_delta_s=float(row["scale_time_delta_s"])
+                if "scale_time_delta_s" in row
+                else None,
                 scale_stable=bool(row["scale_stable"]) if "scale_stable" in row else None,
                 scale_tared=bool(row["scale_tared"]) if "scale_tared" in row else None,
                 scale_net=bool(row["scale_net"]) if "scale_net" in row else None,
@@ -274,7 +291,7 @@ __all__ = [
     "DEFAULT_JPEG_QUALITY",
     "FRAMES_FILENAME",
     "RAW_CAPTURE_CONTRACT",
-    "RawEpisodeRecorder",
     "SAMPLES_FILENAME",
+    "RawEpisodeRecorder",
     "iter_raw_samples",
 ]

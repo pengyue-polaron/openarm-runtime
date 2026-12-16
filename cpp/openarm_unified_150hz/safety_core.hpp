@@ -22,6 +22,14 @@ inline constexpr std::array<double, kTotalDof> kMaxSafeTauNm = {
     25.0, 25.0, 18.0, 18.0, 6.0, 6.0, 6.0, 3.0};
 inline constexpr double kMaxSafeVelRadS = 12.0;
 
+// Right jaw positioning with zero feedforward. Bound the two MIT terms even
+// when they currently cancel. Retain margin for sensor and command latency.
+inline double jaw_gain_scale(double proportional, double derivative, double measured) {
+    const double demand = std::abs(proportional) + std::abs(derivative);
+    const double ceiling = std::abs(measured) >= 2.25 ? 1.8 : 2.12;
+    return demand > ceiling ? ceiling / demand : 1.0;
+}
+
 struct AxisStatsSnapshot {
     uint64_t responses = 0;
     uint32_t malformed_frames = 0;

@@ -70,19 +70,14 @@ crop_enabled = false
 [cameras.agent]
 required_for_collection = true
 enabled = true
-exposure_mode = "manual"
-exposure_absolute = 200
+exposure_mode = "device"
 device_id = "251643060089"
 width = 640
 height = 480
 fps = 30
 driver = "v4l2"
 video_index = 0
-crop_enabled = true
-crop_x = 80
-crop_y = 0
-crop_width = 480
-crop_height = 480
+crop_enabled = false
 
 [cameras.agent_2]
 required_for_collection = false

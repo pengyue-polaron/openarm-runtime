@@ -1,0 +1,295 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>五路外参标定 · OpenArm</title>
+<style>
+:root{color-scheme:dark;--bg:#111316;--panel:#191c20;--line:#34383e;--soft:#a8b0bc;--ok:#64df9d;--warn:#f8bf65;--text:#edf0f4}
+*{box-sizing:border-box}
+body{margin:0;background:var(--bg);color:var(--text);font:14px/1.45 system-ui,"PingFang SC","Microsoft YaHei",sans-serif;font-variant-numeric:tabular-nums}
+main,header{width:min(100%,1880px);margin:auto;padding:0 clamp(10px,1.55vw,28px)}
+header,.row,.bar,.tools,.actions,.line{display:flex;align-items:center;gap:12px}
+header{min-height:50px;border-bottom:1px solid var(--line);flex-wrap:wrap;gap:6px 18px;padding-block:8px}
+a{color:inherit;text-underline-offset:3px}
+header a{text-decoration:none;color:var(--soft)}
+header a:hover{text-decoration:underline}
+h1,h2,p{margin:0}
+h1{font-size:16px}h2{font-size:14px;font-weight:600}
+small,.muted,.line span:first-child{color:var(--soft);font-size:13px}
+.push{margin-left:auto}
+#rate{font:13px ui-monospace,monospace;min-width:17ch;text-align:right}
+#connection:before{content:"";display:inline-block;width:7px;height:7px;border-radius:50%;background:currentColor;margin-right:6px;vertical-align:2px}
+.ok{color:var(--ok)}.warn{color:var(--warn)}
+.tools{padding:12px 0;flex-wrap:wrap;justify-content:space-between}
+.actions{gap:7px;flex-wrap:wrap}
+button{font:inherit;font-weight:550;color:var(--text);background:#23272c;border:1px solid #42474e;border-radius:6px;min-height:36px;padding:6px 14px;cursor:pointer;white-space:nowrap}
+#record{min-width:9.8em}
+button:first-child{background:#e5e9ee;color:#16191d}
+button:hover:enabled{filter:brightness(1.18)}
+button:disabled{opacity:.46;cursor:default}
+:focus-visible{outline:2px solid white;outline-offset:2px}
+.indicators{display:flex;flex-wrap:wrap;gap:4px 18px;align-items:center;font-size:15px}
+#column{white-space:nowrap}
+select{padding:6px;border-radius:6px;font:inherit;background:#181b20;color:var(--text);border:1px solid #42474e;min-height:36px}
+#progress #verify{font-size:13px}
+#columnInfo{white-space:nowrap}
+#progress #hint{font-size:13px}
+@media(max-width:1240px){.indicators{font-size:13px;gap:4px 10px}button{padding-inline:8px}}
+
+.grid{display:grid;grid-template-columns:repeat(3,minmax(0,1fr));gap:10px}
+article,section{border:1px solid var(--line);border-radius:8px;background:var(--panel);overflow:hidden}
+.bar{height:38px;padding:0 11px;gap:9px}
+.bar b{font:600 14px ui-monospace,monospace}
+.badge{margin-left:auto;font:12px ui-monospace,monospace;padding:3px 6px;background:#25292f;border-radius:4px;white-space:nowrap}
+.badge.ok{background:#17362b}
+.view{aspect-ratio:4/3;position:relative;background:#0a0b0d}
+.view img{width:100%;height:100%;display:block;object-fit:contain}
+.view img:not([src]){visibility:hidden}
+.view span{display:none}
+.off .view span{display:grid;place-items:center;position:absolute;inset:0;background:#101317b8;color:#d3d9df}
+section{padding:clamp(12px,1.2vw,22px)}
+#progress{display:flex;flex-direction:column;gap:clamp(6px,.85vw,14px)}
+.line{justify-content:space-between;gap:6px}
+#count{font-size:22px}
+#segments{display:grid;grid-template-columns:repeat(5,1fr);gap:5px}
+#segments i{height:5px;border-radius:2px;background:var(--line)}
+#segments .full{background:var(--ok)}
+#hint{padding-top:10px;border-top:1px solid var(--line);overflow-wrap:anywhere}
+#msg{overflow-wrap:anywhere}
+#results{margin:12px 0 20px;display:grid;gap:12px}
+#results img{display:block;width:100%;margin-top:12px}
+.result{display:flex;flex-wrap:wrap;align-items:center;gap:6px 20px}
+.result p{width:100%;overflow-wrap:anywhere}
+@media(min-width:1100px) and (min-aspect-ratio:8/5){
+.grid{grid-template-columns:repeat(3,minmax(0,1fr))}
+.view{aspect-ratio:auto;height:clamp(250px,calc((100dvh - 235px)/2),32vw)}
+}
+@media(max-width:1080px){
+.grid{grid-template-columns:repeat(2,minmax(0,1fr))}
+.tools{gap:8px}button{padding:7px 10px}
+.actions{order:2;width:100%}
+header{gap:5px 12px}
+}
+@media(max-width:760px){
+main{display:flex;flex-direction:column}
+.grid{display:contents}
+#progress{order:-1;margin-bottom:8px;display:grid;grid-template-columns:1fr 1fr;gap:5px 10px;font-size:13px}
+#progress .row,#segments,#hint,#msg{grid-column:1/-1}
+#msg:empty{display:none}
+#count{font-size:17px}
+#hint{padding-top:5px}
+article{margin-bottom:9px}
+.actions{display:grid;grid-template-columns:1fr 1fr;gap:5px}
+#record{min-width:0}button{min-height:42px;font-size:13px;padding:6px 3px}
+.tools{order:-2;padding:8px 0}
+#model{width:100%;order:3;font-size:12px}
+#rate{order:4;margin-left:auto}
+header{display:grid;grid-template-columns:auto 1fr auto}
+#model{grid-column:1/3}
+#rate{min-width:0;font-size:11px}
+.indicators{font-size:13px}
+.actions select{grid-column:1/-1}
+#progress #columnLine{grid-column:1/-1}
+.bar{height:35px;gap:6px;padding:0 8px}
+.badge{font-size:11px}
+#progress .line{flex-wrap:wrap}
+#progress #verify{grid-column:1/-1}
+}
+@media(max-width:400px){#progress .line{font-size:12px;gap:2px}#model{font-size:10px}header{gap:5px}small,.line span:first-child{font-size:12px}}
+</style>
+</head>
+<body class="off">
+<header>
+ <a href="/">‹ OpenArm</a><h1>五路外参标定</h1>
+ <small id="model">DFOPTIX CC200-15-11.25 · ChArUco</small>
+ <span id="connection" class="push">等待</span><span id="rate">— fps · — ms</span>
+</header>
+<main>
+<div class="tools">
+ <div class="indicators"><b id="visible">DFOPTIX · 0/5 已识别</b><b id="column">立柱锚点 · 0/5</b></div>
+ <div class="actions">
+ <button id="record" data-action="record/start">开始录制</button>
+ <button id="manualStop" hidden data-action="record/stop">标定已拍帧</button>
+ <button data-action="record/snap">手动拍一帧</button>
+ <select id="mode" aria-label="锚点类型"><option value="column">主立柱</option><option value="desktop">桌面板</option></select>
+ <button id="lock" data-action="anchor" title="仅在原始机架位置锁定">锁定主立柱锚点</button>
+ <button id="recover" data-action="recover">一键恢复 5 路外参</button>
+ </div>
+</div>
+<div class="grid">
+ <article id="agent_2">
+  <div class="bar"><b>agent_2</b><small>0 帧</small><span class="badge">等待</span></div>
+  <div class="view"><img alt="agent_2 标定画面"><span>等待</span></div>
+ </article>
+ <article id="agent_3">
+  <div class="bar"><b>agent_3</b><small>0 帧</small><span class="badge">等待</span></div>
+  <div class="view"><img alt="agent_3 标定画面"><span>等待</span></div>
+ </article>
+ <article id="agent_5">
+  <div class="bar"><b>agent_5</b><small>0 帧</small><span class="badge">等待</span></div>
+  <div class="view"><img alt="agent_5 标定画面"><span>等待</span></div>
+ </article>
+ <article id="agent_4">
+  <div class="bar"><b>agent_4</b><small>0 帧</small><span class="badge">等待</span></div>
+  <div class="view"><img alt="agent_4 标定画面"><span>等待</span></div>
+ </article>
+ <article id="agent">
+  <div class="bar"><b>agent</b><small>0 帧</small><span class="badge">等待</span></div>
+  <div class="view"><img alt="agent 标定画面"><span>等待</span></div>
+ </article>
+ <section id="progress">
+  <div class="row"><h2 id="stage">采集进度</h2><strong class="push" id="count">0 / 5 帧</strong></div>
+  <div id="segments"><i></i><i></i><i></i><i></i><i></i></div>
+  <div class="line"><span>角度覆盖</span><b id="angle">未达标</b></div>
+  <div class="line"><span>双轴倾角</span><b id="tilt">0° / 0°</b></div>
+  <div class="line"><span>平移跨度</span><b id="distance">0 mm</b></div>
+  <div class="line"><span>每路 ≥ 3 帧</span><b id="views">0 / 5</b></div>
+  <div class="line" id="columnLine"><span>主立柱锚点</span><b id="columnInfo">—</b></div>
+  <div class="line"><span>桌面锚点</span><b id="anchor">—</b></div>
+  <div class="line"><span>机架标定</span><b id="rig">—</b></div>
+  <p id="hint"></p><p id="msg" role="status" class="muted"></p>
+  <a href="#results" id="verify" hidden>查看五路重投影验证 ↓</a>
+ </section>
+</div>
+<div id="results"></div>
+</main>
+<script>
+const $ = id => document.getElementById(id), api='/api/calibration/';
+const cards=[...document.querySelectorAll('article')], buttons=[...document.querySelectorAll('button')];
+const labels={online:'在线',waiting:'等待',stale:'数据过期',disconnected:'断连'};
+buttons.forEach(b=>b.disabled=true);
+let previous=-1, pending=false, notice='', until=0, lastResult='', latest=null;
+function text(id,value,tone=''){
+ const el=$(id);
+ el.textContent=value;
+ el.classList.toggle('ok',tone==='ok');
+ el.classList.toggle('warn',tone==='warn');
+}
+function connection(state){
+ document.body.classList.toggle('off',state!=='online');
+ text('connection',labels[state],state==='online'?'ok':state==='waiting'?'':'warn');
+ for(const card of cards) card.querySelector('.view span').textContent=labels[state];
+ if(state!=='online'){
+  text('visible','DFOPTIX · 0/5 已识别');
+  text('column','立柱锚点 · 0/5');
+  text('rate','— fps · — ms');
+  for(const badge of document.querySelectorAll('.badge')){
+   badge.textContent=labels[state];badge.className='badge';
+  }
+ }
+}
+function showResults(s){
+ const key=JSON.stringify([s.last_solve,s.last_recovery]);
+ if(lastResult===key)return;
+ lastResult=key;
+ $('verify').hidden=!s.last_recovery&&!s.last_solve;
+ $('results').replaceChildren();
+ const px=x=>x.toFixed(3)+' px';
+ for(const [title,r] of [['一键恢复',s.last_recovery],['联合标定',s.last_solve]]){
+  if(!r)continue;
+  const box=document.createElement('section');
+  box.className='result';
+  const add=(tag,value)=>{const e=document.createElement(tag);e.textContent=value;box.append(e)};
+  add('h2',title+(r.anchor_type==='column'?' · 主立柱':r.anchor_type==='desktop'?' · 桌面':'')+(r.bootstrap?' · 单姿态初值':''));
+  add('b','联合 RMS '+px(r.rms_px));
+  if(r.elapsed_s)add('span',r.elapsed_s+' s');
+  if(r.leave_one_out_px){
+   const vals=Object.values(r.leave_one_out_px);
+   add('span','留一 RMS '+(vals.length?px(Math.sqrt(vals.reduce((t,x)=>t+x*x,0)/vals.length)):'—'));
+   if(vals.length)add('p','逐帧留一 · '+vals.map(px).join('  /  '));
+  }
+  add('p',cards.map(c=>c.id+'  '+(c.id in r.per_view_px?px(r.per_view_px[c.id]):'刚性推算')).join('　'));
+  const a=document.createElement('a'),img=new Image();
+  img.alt=title+' · 五路重投影验证';a.href=img.src=r.overlay+'?v='+Date.now();
+  a.target='_blank';a.style.width='100%';a.append(img);box.append(a);$('results').append(box);
+ }
+}
+// Swap each complete image with the badge from its own frame set.
+async function preview(card,row,sequence){
+ if(card.dataset.loading)return;
+ card.dataset.loading='yes';
+ const badge=card.querySelector('.badge'),img=new Image();
+ img.alt=card.id+' 标定画面';
+ img.src=api+'frame/'+card.id+'.jpg?v='+sequence;
+ try{
+  await img.decode();
+  if(document.body.classList.contains('off'))return;
+  card.querySelector('img').replaceWith(img);
+  badge.textContent=row.quality==='none'?'未识别':(row.quality==='ok'?'OK':'弱')+' · '+row.corners+' pts · '+row.rms_px.toFixed(2)+' px';
+  badge.className='badge '+(row.quality==='ok'?'ok':row.quality==='weak'?'warn':'');
+ }catch{
+  badge.textContent='数据过期';
+  badge.className='badge warn';
+ }finally{delete card.dataset.loading}
+}
+function render(s){
+ latest=s;
+ const d=s.diversity, online=s.state==='online';
+ connection(s.state);
+ if(online){
+  const col=s.column,ids=col.ids;
+  const range=ids.length===4?ids[0]+'–'+ids[3]:ids.join(',');
+  text('column','立柱锚点 · '+col.visible_count+'/5'+(ids.length?' (ID '+range+')':''),col.visible_count===5?'ok':'');
+  text('visible','DFOPTIX · '+s.visible_count+'/5 已识别',s.visible_count===5?'ok':'');
+  text('rate',s.fps.toFixed(1)+' fps · '+Math.round(s.latency_ms)+' ms');
+ }
+ for(const card of cards){
+  const row=s.cameras[card.id];
+  card.querySelector('small').textContent=row.frames+' 帧';
+  if(online&&previous!==s.sequence)preview(card,row,s.sequence);
+ }
+ $('manualStop').hidden=!s.manual_pending;
+ if(online)previous=s.sequence;
+ $('record').dataset.action=s.recording?'record/stop':'record/start';
+ $('record').textContent=s.recording?'停止录制并标定':'开始录制';
+ for(const b of buttons)b.disabled=pending||!!s.job||(!online&&b.dataset.action!=='record/stop');
+ const columnMode=$('mode').value==='column',lock=s.column.anchor;
+ $('mode').disabled=pending||!!s.job;
+ $('lock').textContent=columnMode?'锁定主立柱锚点':'锁定当前为桌面锚点';
+ $('lock').disabled ||= columnMode&&(!s.rig_available||s.recording);
+ $('recover').disabled ||= !(columnMode?lock:s.anchored)||!s.rig_available||s.recording;
+ text('columnInfo',lock?'已锁定 · '+lock.marker_mm.toFixed(2)+' mm · '+lock.rms_px.toFixed(3)+' px':'未锁定',lock?'ok':'');
+ text('stage',s.recording?'录制中':'采集进度',s.recording?'ok':'');
+ text('count',s.keyframes+' / 5 帧',d.ready?'ok':'');
+ document.querySelectorAll('#segments i').forEach((el,i)=>el.classList.toggle('full',i<s.keyframes));
+ text('angle',d.angles_ready?'已达标 ✓':'双轴 ≥ 15°',d.angles_ready?'ok':'');
+ text('tilt',d.tilt_deg.map(v=>v.toFixed(1)+'°').join(' / '));
+ text('distance',Math.round(d.translation_span_mm)+' mm');
+ const covered=Object.values(d.counts).filter(v=>v>=3).length;
+ text('views',covered+' / 5',covered===5?'ok':'');
+ text('anchor',s.anchored?'已锁定':'未锁定');
+ text('rig',s.rig_available?(s.last_solve?.bootstrap&&s.last_solve.file==='rig_internal.json'?'单姿态初值':'已保存'):'待标定');
+ text('hint',s.job||s.error||(s.recording?(d.ready?'已达标 ✓ 可以停止录制并标定':s.hint||'保持静止 0.3 s'):columnMode?(lock?'移动机架后直接恢复，无需桌面板。':'仅在机架原位锁定主立柱锚点。'):'将桌面板放回锁定位置后恢复。'),d.ready&&s.recording?'ok':'');
+ text('msg',Date.now()<until?notice:s.message||'',Date.now()<until?'warn':'');
+ showResults(s);
+}
+$('mode').onchange=()=>{if(latest)render(latest)};
+for(const b of buttons)b.onclick=async()=>{
+ if(pending)return;
+ pending=true;buttons.forEach(x=>x.disabled=true);until=0;
+ try{
+  const response=await fetch(api+b.dataset.action,{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({anchor_type:$('mode').value})});
+  const data=await response.json();
+  if(!response.ok)throw Error(data.error);
+  latest=data;
+ }catch(e){notice=e.message;until=Date.now()+5000}
+ finally{pending=false;if(latest)render(latest)}
+};
+async function poll(){
+ if(!document.hidden){
+  const controller=new AbortController(),timer=setTimeout(()=>controller.abort(),2500);
+  try{
+   const res=await fetch(api+'status',{cache:'no-store',signal:controller.signal});
+   if(!res.ok)throw Error();
+   render(await res.json());
+  }catch{
+   connection('disconnected');buttons.forEach(x=>x.disabled=true);
+  }finally{clearTimeout(timer)}
+ }
+ setTimeout(poll,200);
+}
+poll();
+</script>
+</body>
+</html>

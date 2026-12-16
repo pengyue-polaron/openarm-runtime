@@ -19,6 +19,17 @@ using namespace openarm_unified;
     } while (0)
 
 int main(int argc, char** argv) {
+    CHECK(jaw_gain_scale(2.08, 0.0, 1.9) == 1.0);
+    for (double p : {-6.0, -2.8, 0.0, 2.1, 4.0, 8.0}) {
+        for (double d : {-0.28, 0.0, 1.1}) {
+            for (double measured : {-2.4, 0.0, 2.25}) {
+                const double gain = jaw_gain_scale(p, d, measured);
+                CHECK(gain > 0 && gain <= 1);
+                CHECK(gain * (std::abs(p) + std::abs(d)) <=
+                      (std::abs(measured) >= 2.25 ? 1.8 : 2.12) + 1e-9);
+            }
+        }
+    }
     const std::string cfg_path =
         (argc > 1) ? argv[1]
                    : "configs/openarm/calibrated_openarm_params.json";

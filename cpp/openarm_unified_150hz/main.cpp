@@ -21,6 +21,7 @@
 #include <cmath>
 #include <csignal>
 #include <cstdint>
+#include <cstdlib>
 #include <cstring>
 #include <filesystem>
 #include <fstream>
@@ -38,6 +39,10 @@ namespace dm = openarm::damiao_motor;
 namespace fs = std::filesystem;
 
 StopSignalTracker g_stop_tracker{};
+const bool limit_right_jaw = [] {
+    const char* flag = std::getenv("OPENARM_LIMIT_RIGHT_JAW");
+    return flag && std::strcmp(flag, "1") == 0;
+}();
 
 void signal_handler(int) {
     struct timespec ts {};
@@ -522,7 +527,14 @@ void send_mit_checked(oa::OpenArm& arm,
     for (std::size_t i = 0; i < kArmDof; ++i) {
         arm_cmds.push_back(dm::MITParam{kp[i], kd[i], q[i], dq[i], tau[i]});
     }
-    std::vector<dm::MITParam> grip_cmds = {dm::MITParam{kp[7], kd[7], q[7], dq[7], tau[7]}};
+    double gain = 1.0;
+    if (limit_right_jaw && arm_name == "right_follower") {
+        const auto motor = arm.get_gripper().get_motors().at(0);
+        gain = jaw_gain_scale(kp[7] * (q[7] - motor.get_position()),
+                              kd[7] * (dq[7] - motor.get_velocity()), motor.get_torque());
+        tau[7] = 0.0;
+    }
+    std::vector<dm::MITParam> grip_cmds = {dm::MITParam{gain * kp[7], gain * kd[7], q[7], dq[7], tau[7]}};
     arm.get_arm().mit_control_all(arm_cmds);
     arm.get_gripper().mit_control_all(grip_cmds);
 }
@@ -1342,6 +1354,7 @@ void run_fault_graceful_descent(std::vector<std::unique_ptr<ManagedArm>>& arms,
 }  // namespace
 
 int main(int argc, char** argv) {
+    if (limit_right_jaw) std::cout << "[J8] right jaw PD limit 2.12 Nm, zero feedforward\n";
     try {
         std::string config_path =
             "configs/openarm/calibrated_openarm_params.json";

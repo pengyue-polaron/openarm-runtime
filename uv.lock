@@ -1183,10 +1183,12 @@ dataset = [
     { name = "torchvision" },
 ]
 sim = [
+    { name = "av" },
     { name = "daqp" },
     { name = "mink" },
     { name = "mujoco" },
     { name = "numpy" },
+    { name = "scipy" },
 ]
 
 [package.dev-dependencies]
@@ -1199,6 +1201,7 @@ dev = [
 
 [package.metadata]
 requires-dist = [
+    { name = "av", marker = "extra == 'sim'", specifier = ">=15" },
     { name = "daqp", marker = "extra == 'sim'", specifier = ">=0.7" },
     { name = "embodied-ops", extras = ["lerobot-dataset", "web"], specifier = ">=0.16.0,<0.17" },
     { name = "lerobot", extras = ["dataset"], marker = "extra == 'dataset'", specifier = ">=0.6,<0.7" },
@@ -1210,6 +1213,7 @@ requires-dist = [
     { name = "opencv-python-headless", marker = "sys_platform == 'linux' and extra == 'camera'", specifier = ">=4.12,<5" },
     { name = "pandas", marker = "extra == 'dataset'", specifier = ">=2.3,<3" },
     { name = "pillow", specifier = ">=10" },
+    { name = "scipy", marker = "extra == 'sim'", specifier = ">=1.14" },
     { name = "torch", marker = "extra == 'dataset'", specifier = "==2.11.0+cpu", index = "https://download.pytorch.org/whl/cpu" },
     { name = "torchvision", marker = "extra == 'dataset'", specifier = "==0.26.0+cpu", index = "https://download.pytorch.org/whl/cpu" },
     { name = "zstandard", marker = "extra == 'camera'", specifier = ">=0.23" },

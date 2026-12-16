@@ -4,7 +4,6 @@ from __future__ import annotations
 
 import errno
 import fcntl
-import heapq
 import logging
 import mmap
 import os
@@ -13,11 +12,11 @@ import struct
 import threading
 import time
 from collections import deque
-from collections.abc import Callable, Mapping, Sequence
+from collections.abc import Callable
 from contextlib import suppress
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Any, Protocol
+from typing import Any
 
 import numpy as np
 
@@ -50,7 +49,7 @@ _V4L2_BUF_FLAG_ERROR = 0x00000040
 _V4L2_BUF_FLAG_TIMESTAMP_MASK = 0x0000E000
 _V4L2_BUF_FLAG_TIMESTAMP_MONOTONIC = 0x00002000
 
-_DEFAULT_MMAP_BUFFERS = 4
+_DEFAULT_MMAP_BUFFERS = 8
 _DEFAULT_RING_SIZE = 16
 _DEFAULT_STALL_TIMEOUT_S = 2.0
 _DEFAULT_STARTUP_STALL_TIMEOUT_S = 3.5
@@ -207,61 +206,6 @@ def discover_realsense_streams(
                 )
             )
     return tuple(discovered)
-
-
-class _MonotonicFrame(Protocol):
-    monotonic_ns: int
-
-
-def find_min_span_match[FrameT: _MonotonicFrame](
-    candidates_by_role: Mapping[str, Sequence[FrameT]],
-) -> tuple[int, dict[str, FrameT]] | None:
-    """Return ``(span_ns, selection)`` minimizing ``max_ts - min_ts`` across K sorted buffers.
-
-    Uses the optimal O(N log K) K-way min-heap sliding-window algorithm. Each role's
-    sequence must be sorted in ascending ``monotonic_ns`` order. Ties favor the freshest
-    window (highest ``max_ts``).
-    """
-
-    if not candidates_by_role:
-        return None
-    roles = tuple(candidates_by_role)
-    lists = [candidates_by_role[role] for role in roles]
-    if any(not frames for frames in lists):
-        return None
-
-    heap: list[tuple[int, int, int]] = []
-    current_indices = [0] * len(roles)
-    current_max = int(lists[0][0].monotonic_ns)
-    for r_idx, frames in enumerate(lists):
-        ts = int(frames[0].monotonic_ns)
-        heap.append((ts, r_idx, 0))
-        if ts > current_max:
-            current_max = ts
-    heapq.heapify(heap)
-
-    best_span: int | None = None
-    best_max = current_max
-    best_indices: tuple[int, ...] = tuple(current_indices)
-
-    while True:
-        cur_min, r_idx, idx = heapq.heappop(heap)
-        span = current_max - cur_min
-        if best_span is None or span < best_span or (span == best_span and current_max > best_max):
-            best_span = span
-            best_max = current_max
-            best_indices = tuple(current_indices)
-        next_idx = idx + 1
-        if next_idx >= len(lists[r_idx]):
-            break
-        current_indices[r_idx] = next_idx
-        next_ts = int(lists[r_idx][next_idx].monotonic_ns)
-        if next_ts > current_max:
-            current_max = next_ts
-        heapq.heappush(heap, (next_ts, r_idx, next_idx))
-
-    assert best_span is not None
-    return best_span, {roles[i]: lists[i][best_indices[i]] for i in range(len(roles))}
 
 
 def _fourcc_int(fourcc: str) -> int:
@@ -970,7 +914,14 @@ class NativeV4L2Stream:
                 consecutive_failures = 0
                 awaiting_first_frame = False
                 last_valid_m = time.monotonic()
-                source_sequence += 1
+                # Preserve holes in the kernel sequence. Counting only decoded images
+                # made missed exposures invisible to downstream continuity checks.
+                missing = (
+                    max(0, kernel_seq - self._last_kernel_seq - 1)
+                    if self._last_kernel_seq is not None
+                    else 0
+                )
+                source_sequence += 1 + missing
                 sample = V4L2Frame(
                     source_sequence=source_sequence,
                     monotonic_ns=captured_ns,
@@ -980,8 +931,7 @@ class NativeV4L2Stream:
                 )
 
                 with self._condition:
-                    if self._last_kernel_seq is not None and kernel_seq > self._last_kernel_seq + 1:
-                        self._kernel_drops += kernel_seq - self._last_kernel_seq - 1
+                    self._kernel_drops += missing
                     self._last_kernel_seq = kernel_seq
                     self._frames_captured += 1
                     if used_kernel:

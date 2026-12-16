@@ -66,10 +66,15 @@ policy-bimanual *args:
     #!/usr/bin/env bash
     set -euo pipefail
     ft_flag="$({{ vpy }} -c 'from pathlib import Path; from openarm_runtime.configuration import load_system_config; print("" if load_system_config(Path("{{ system_config }}")).ft_sensor.enabled else "--no-right-ft")')"
-    [[ -d /run/openarm && -w /run/openarm ]] || sudo install -d -m 0777 /run/openarm
-    {{ openarm_bringup }}
+    if [[ "${OPENARM_NO_SUDO:-0}" == 1 ]]; then
+        [[ -d /run/openarm && -w /run/openarm ]] || { echo "/run/openarm must be writable" >&2; exit 1; }
+        {{ cpp_src }}/bringup_can_150hz.sh
+    else
+        [[ -d /run/openarm && -w /run/openarm ]] || sudo install -d -m 0777 /run/openarm
+        {{ openarm_bringup }}
+    fi
     run_prefix=()
-    if [[ "${EUID}" -ne 0 ]] && [[ "$(ulimit -r 2>/dev/null || echo 0)" -lt 20 ]] && sudo -n true 2>/dev/null; then
+    if [[ "${OPENARM_NO_SUDO:-0}" != 1 && "${EUID}" -ne 0 ]] && [[ "$(ulimit -r 2>/dev/null || echo 0)" -lt 20 ]] && sudo -n true 2>/dev/null; then
         run_prefix=(sudo)
     fi
     # shellcheck disable=SC2086
@@ -89,13 +94,16 @@ stop:
         echo "ALL STOPPED"
         exit 0
     fi
+    signal_controller() {
+        kill "$@" 2>/dev/null || { [[ "${OPENARM_NO_SUDO:-0}" != 1 ]] && sudo -n kill "$@" 2>/dev/null; }
+    }
     for pid in "${pids[@]}"; do
-        kill -INT "$pid" 2>/dev/null || sudo -n kill -INT "$pid" 2>/dev/null || true
+        signal_controller -INT "$pid" || true
     done
     for _ in $(seq 1 30); do
         alive=0
         for pid in "${pids[@]}"; do
-            if kill -0 "$pid" 2>/dev/null || sudo -n kill -0 "$pid" 2>/dev/null; then
+            if signal_controller -0 "$pid"; then
                 alive=1
                 break
             fi
