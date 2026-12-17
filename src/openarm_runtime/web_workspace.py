@@ -1149,15 +1149,171 @@ def create_openarm_workspace_app(
             return twin_mgr.check_fk(hub, skill_proxy, payload)
 
     def _extra_routes(web_app: web.Application, active_auth: AuthPolicy) -> None:
+        import aiohttp
+
         from .calibration_dashboard import mount
 
         mount(web_app, active_auth)
         if col_cfg is not None:
             _mount_teleop_reset(web_app, panel_app, hub, col_cfg)
+
+        snapshot_urls = {
+            str(cam["id"]): f"http://127.0.0.1:{int(cam['port'])}/snapshot/{cam['id']}.jpg"
+            for cam in catalog.get("cameras", [])
+            if "id" in cam and "port" in cam
+        }
+        snapshot_client: dict[str, aiohttp.ClientSession | None] = {"session": None}
+
+        async def _close_snapshot_client(_app: web.Application) -> None:
+            sess = snapshot_client.get("session")
+            snapshot_client["session"] = None
+            if sess is not None and not sess.closed:
+                await sess.close()
+
+        web_app.on_cleanup.append(_close_snapshot_client)
+
+        async def _camera_snapshot(request: web.Request) -> web.Response:
+            role = request.match_info["role"]
+            upstream = snapshot_urls.get(role)
+            if upstream is None:
+                raise web.HTTPNotFound(text=f"unknown camera: {role}")
+            sess = snapshot_client.get("session")
+            if sess is None or sess.closed:
+                sess = aiohttp.ClientSession(timeout=aiohttp.ClientTimeout(total=2.0))
+                snapshot_client["session"] = sess
+            try:
+                async with sess.get(upstream) as upstream_resp:
+                    if upstream_resp.status != 200:
+                        return web.Response(status=upstream_resp.status)
+                    body = await upstream_resp.read()
+                    return web.Response(
+                        body=body,
+                        content_type="image/jpeg",
+                        headers={"Cache-Control": "no-store"},
+                    )
+            except (aiohttp.ClientError, TimeoutError):
+                return web.Response(status=503, text="camera snapshot unavailable")
+
+        web_app.router.add_get("/api/camera/{role}.jpg", _camera_snapshot)
+
         # The packaged workspace has no custom tab API. Decorate only its authenticated
         # index response, leaving asset URLs, the React tab list and login page intact.
+        # Also convert multi-camera infinite MJPEG <img> streams into bounded snapshot
+        # polling (<=2 concurrent fetches) so 7+ cameras never exhaust Chrome/Safari's
+        # 6-connection-per-origin HTTP/1.1 pool and starve /api/state into Disconnected.
         index = cfg.asset_root / "index.html"
-        link = """<script>
+        link = r"""<script>
+        (() => {
+          const tracked = new Map();
+          const queue = [];
+          let inFlight = 0;
+          const MAX_IN_FLIGHT = 2;
+          const INTERVAL_MS = 160;
+
+          function pump() {
+            if (document.hidden) return;
+            while (inFlight < MAX_IN_FLIGHT && queue.length > 0) {
+              const entry = queue.shift();
+              if (!entry || !entry.img.isConnected) {
+                if (entry) cleanup(entry.img);
+                continue;
+              }
+              entry.queued = false;
+              entry.busy = true;
+              inFlight += 1;
+              fetch(`/api/camera/${encodeURIComponent(entry.role)}.jpg`, {cache: 'no-store'})
+                .then(r => (r.ok ? r.blob() : null))
+                .then(blob => {
+                  if (!blob || !entry.img.isConnected) return;
+                  const nextUrl = URL.createObjectURL(blob);
+                  const prevUrl = entry.blobUrl;
+                  entry.blobUrl = nextUrl;
+                  entry.img.src = nextUrl;
+                  if (prevUrl) setTimeout(() => URL.revokeObjectURL(prevUrl), 500);
+                })
+                .catch(() => {})
+                .finally(() => {
+                  inFlight -= 1;
+                  entry.busy = false;
+                  if (entry.img.isConnected) {
+                    entry.timer = setTimeout(() => enqueue(entry), INTERVAL_MS);
+                  } else {
+                    cleanup(entry.img);
+                  }
+                  pump();
+                });
+            }
+          }
+
+          function enqueue(entry) {
+            if (!entry.img.isConnected) { cleanup(entry.img); return; }
+            if (entry.busy || entry.queued) return;
+            entry.queued = true;
+            queue.push(entry);
+            pump();
+          }
+
+          function cleanup(img) {
+            const entry = tracked.get(img);
+            if (!entry) return;
+            if (entry.timer) clearTimeout(entry.timer);
+            if (entry.blobUrl) URL.revokeObjectURL(entry.blobUrl);
+            tracked.delete(img);
+          }
+
+          function hijackCameraImg(img) {
+            const raw = img.getAttribute('src') || '';
+            const m = raw.match(/^\/camera\/([^/?#]+)/);
+            if (!m) return;
+            const role = decodeURIComponent(m[1]);
+            img.removeAttribute('src');
+            let entry = tracked.get(img);
+            if (!entry) {
+              entry = {img, role, busy: false, queued: false, blobUrl: null, timer: null};
+              tracked.set(img, entry);
+            } else {
+              entry.role = role;
+            }
+            enqueue(entry);
+          }
+
+          function scanCameras(root) {
+            if (!root || root.nodeType !== 1) return;
+            if (root.tagName === 'IMG') hijackCameraImg(root);
+            for (const img of root.querySelectorAll('img[src^="/camera/"]')) {
+              hijackCameraImg(img);
+            }
+            for (const img of Array.from(tracked.keys())) {
+              if (!img.isConnected) cleanup(img);
+            }
+          }
+
+          document.addEventListener('visibilitychange', () => {
+            if (!document.hidden) {
+              for (const entry of tracked.values()) enqueue(entry);
+            }
+          });
+
+          const camObserver = new MutationObserver(mutations => {
+            for (const mut of mutations) {
+              if (mut.type === 'attributes' && mut.target.tagName === 'IMG') {
+                hijackCameraImg(mut.target);
+              } else {
+                for (const node of mut.addedNodes) scanCameras(node);
+                if (mut.removedNodes.length) {
+                  for (const img of Array.from(tracked.keys())) {
+                    if (!img.isConnected) cleanup(img);
+                  }
+                }
+              }
+            }
+          });
+          const rootEl = document.getElementById('root');
+          if (rootEl) {
+            camObserver.observe(rootEl, {childList: true, subtree: true, attributes: true, attributeFilter: ['src']});
+            scanCameras(rootEl);
+          }
+        })();
         const calibrationLink = new MutationObserver(() => {
           const brand = document.querySelector('header.topbar .brand');
           if (!brand) return;
