@@ -161,21 +161,14 @@ def test_catalog(cfg):
     assert load_collection_config(PROFILE.with_name("default.toml")).recording_mode == "episode"
 
 
-@pytest.mark.parametrize("reason", ["q", "d", "EOF", "SIGINT", "fault"])
+@pytest.mark.parametrize("reason", ["d", "fault"])
 def test_interrupted(cfg, reason, monkeypatch):
-    import io
 
     from openarm_runtime.collection.segmenter import manifest
 
     def command():
-        if reason == "SIGINT":
-            raise KeyboardInterrupt
         if reason == "fault":
             raise RuntimeError("injected runtime fault")
-        if reason == "EOF":
-            monkeypatch.setattr(managed.sys, "stdin", io.StringIO())
-            monkeypatch.setattr(managed.select, "select", lambda *a: ([True], [], []))
-            return managed._poll_stdin_line()
         return reason
 
     calls = iter([None, None, True])
@@ -183,8 +176,8 @@ def test_interrupted(cfg, reason, monkeypatch):
     try:
         with sink:
             capture(cfg, sink, samples(cfg, 3), lambda: command() if next(calls) else None)
-    except (KeyboardInterrupt, RuntimeError):
-        assert reason in ("SIGINT", "fault")
+    except RuntimeError:
+        assert reason == "fault"
     m = manifest(sink.recording_dir)
     assert (m["status"], m["disposition"], m["sampled_frames"]) == ("incomplete", "review", 2)
     assert not m["automatic_export"]
@@ -216,7 +209,12 @@ def test_jitter_and_low_fps(cfg):
 def test_reset_failure_after_commit(cfg, monkeypatch):
     from openarm_runtime.collection.live import LiveCollectionSource
 
-    cfg = replace(cfg, reset_policy=replace(cfg.reset_policy, after_save=True))
+    cfg = replace(
+        cfg,
+        recording_mode="episode",
+        minimum_capture_fps=0.01,
+        reset_policy=replace(cfg.reset_policy, after_save=True),
+    )
     monkeypatch.setattr(managed, "CameraServiceController", MagicMock())
     monkeypatch.setattr(managed, "TeleopStateReceiver", MagicMock())
     monkeypatch.setattr(managed, "_preflight_cameras", MagicMock())
@@ -334,61 +332,6 @@ def test_filmstrips(cfg):
         import_ai(take, doc)
 
 
-def test_web_slicer(cfg):
-    import asyncio
-
-    from aiohttp import web
-    from aiohttp.test_utils import TestClient, TestServer
-    from embodied_ops.workspace.auth import NoAuth
-
-    from openarm_runtime.slicer_dashboard import API, mount
-
-    async def exercise():
-        app = web.Application()
-        mount(app, NoAuth(), cfg)
-        async with TestClient(TestServer(app)) as client:
-
-            async def request(method, path, expected=200, **kw):
-                async with client.request(method, API + path, **kw) as response:
-                    assert response.status == expected, await response.text()
-                    return await response.json()
-
-            async def job(path, body):
-                key = (await request("POST", path, json=body))["job"]
-                async with asyncio.timeout(120):
-                    while True:
-                        state = await request("GET", "/jobs/" + key)
-                        if state["state"] != "running":
-                            assert state["state"] == "done", state
-                            return state["result"]
-                        await asyncio.sleep(0.05)
-
-            assert (await client.get("/slicer")).status == 200
-            with recorder(cfg) as sink, CaptureWriter(sink) as writer:
-                assembler = SampleAssembler(cfg)
-                for sample, now in samples(cfg, 16):
-                    writer.submit(sample, assembler.validate(sample, now_ns=now), now)
-                writer.progress()
-                url = "/takes/" + sink.bag_id
-                active = (await request("GET", "/active"))["active"]
-                assert active["bag_id"] == sink.bag_id
-                assert (await request("POST", "/active/mark", json=active))["kind"] == "mark"
-            assert (await request("GET", "/active"))["active"] is None
-            assert (await request("GET", "/takes"))["takes"][0]["status"] == "incomplete"
-            assert (await job(url + "/recover", {}))["status"] == "recovered"
-            assert (await request("POST", url + "/detect"))["segments"]
-            assert (await request("GET", url + "/signals"))["markers"] == [16]
-            async with client.get(API + url + "/frame/agent/10") as response:
-                assert (await response.read()).startswith(b"\xff\xd8")
-            assert (await client.get(API + url + "/frame/agent/16")).status == 404
-            doc = {"revision": 0, "segments": [keep(2, 10)]}
-            assert (await request("PUT", url + "/segments", json=doc))["revision"] == 1
-            await request("PUT", url + "/segments", 409, json=doc)
-            assert (await job(url + "/export", {"revision": 1}))["exported"] == 1
-
-    asyncio.run(exercise())
-
-
 def test_vl1s_packets(cfg):
     from openarm_runtime.teleoperation.vl1s_receiver import TeleopStatePacket, Vl1sBimanualAssembler
 
@@ -463,3 +406,213 @@ def test_concurrent_legacy_scrub(cfg):
         blobs = list(pool.map(frame, ("agent", "agent_2", "wrist_left", "wrist_right")))
     assert all(blob.startswith(b"\xff\xd8") for blob in blobs)
     assert (take / "samples.idx").stat().st_size == 64
+
+
+@pytest.mark.parametrize("stop", ["save", "q", "EOF", "SIGINT", "SIGTERM"])
+def test_one_click_long_take(cfg, monkeypatch, stop):
+    import io
+    import signal
+
+    from openarm_runtime.collection.live import LiveCollectionSource
+    from openarm_runtime.collection.segmenter import manifest
+    from openarm_runtime.teleoperation.openarm_oss import ManagedOpenArmRuntime
+
+    args = ManagedOpenArmRuntime(cfg)._build_command()
+    assert "--park-on-exit" in args
+    assert "--home-first" in args
+    assert args[args.index("--side") + 1] == "both"
+    monkeypatch.setattr(managed, "CameraServiceController", MagicMock())
+    monkeypatch.setattr(managed, "TeleopStateReceiver", MagicMock())
+    monkeypatch.setattr(managed, "_preflight_cameras", MagicMock())
+    monkeypatch.setattr(managed, "_wait_for_episode_start", MagicMock(side_effect=AssertionError))
+    monkeypatch.setattr(LiveCollectionSource, "__enter__", lambda self: self)
+    monkeypatch.setattr(LiveCollectionSource, "camera_source", None)
+    source = list(samples(cfg, 24))
+    original = managed._poll_stdin_line
+    factory = MagicMock()
+    runtime = factory.return_value.__enter__.return_value
+
+    def stream(self, **kw):
+        runtime.wait_until_ready.assert_called_once()
+        for i, row in enumerate(source):
+            if i == 23 and stop.startswith("SIG"):
+                signal.raise_signal(getattr(signal, stop))
+            yield row
+
+    monkeypatch.setattr(LiveCollectionSource, "samples", stream)
+    commands = iter([None] * 10 + ["r"] + [None] * 12 + [stop])
+
+    def command():
+        key = next(commands)
+        if key == "EOF":
+            monkeypatch.setattr(managed.sys, "stdin", io.StringIO())
+            monkeypatch.setattr(managed.select, "select", lambda *args: ([True], [], []))
+            return original()
+        return key
+
+    monkeypatch.setattr(managed, "_poll_stdin_line", command)
+
+    def reset(receiver):
+        directory = next(cfg.dataset_root.parent.rglob("episode.json")).parent
+        assert json.loads((directory / "checkpoint.json").read_text())["durable_frames"] == 10
+        assert json.loads((directory / "events.jsonl").read_text())["kind"] == "reset_start"
+
+    runtime.adjust_position.side_effect = reset
+
+    def park(*args):
+        directory = next(cfg.dataset_root.parent.rglob("episode.json")).parent
+        assert manifest(directory)["status"] == "finalized"
+
+    factory.return_value.__exit__.side_effect = park
+    before = signal.getsignal(signal.SIGTERM)
+    (result,) = managed.collect_managed_session(
+        cfg, experiment="offline", task="insert tube", runtime_factory=factory
+    )
+    assert signal.getsignal(signal.SIGTERM) == before
+    factory.return_value.__exit__.assert_called_once()
+    runtime.adjust_position.assert_called_once()
+    take = result.dataset_root
+    m = manifest(take)
+    assert m["disposition"] == "save"
+    assert not m["automatic_export"]
+    assert m["sampled_frames"] == 22
+    assert m["episode_health"]["reset_count"] == 1
+    assert sum(m["episode_health"]["camera_sequence_gaps"].values()) == 0
+    assert (take / "samples.idx").stat().st_size == 22 * 8
+    assert json.loads((take / "checkpoint.json").read_text())["durable_frames"] == 22
+    assert [
+        json.loads(line)["kind"] for line in (take / "events.jsonl").read_text().splitlines()
+    ] == ["reset_start", "reset_end"]
+    assert signals(take)["gaps"] == [10]
+    assert all(not (s["start_frame"] < 10 < s["end_frame"]) for s in propose_segments(take))
+
+
+def test_teleop_reset_route(cfg, monkeypatch, tmp_path):
+    import asyncio
+
+    from aiohttp.test_utils import TestClient, TestServer
+
+    from openarm_runtime import web_workspace as web
+
+    async def run():
+        adapter = L1OperatorPanelAdapter(ROOT, PROFILE)
+        app, panel, hub = web.create_openarm_workspace_app(
+            adapter, vl1s_web_socket=tmp_path / "fake.sock"
+        )
+        status = {
+            "active": True,
+            "run_id": "abc",
+            "workflow": "teleop",
+            "name": "teleop:both",
+            "state": "running",
+            "input_phase": "",
+        }
+        reset = MagicMock()
+        monkeypatch.setattr(web, "request_ready_position", reset)
+        async with TestClient(TestServer(app)) as c:
+            assert (await c.get("/slicer")).status == 404
+            assert (await c.get("/api/slicer/takes")).status == 404
+            home = await (await c.get("/")).text()
+            assert "/slicer" not in home
+            assert "/calibration" in home
+            assert "/api/teleop/reset" in home
+            url = "/api/teleop/reset"
+            body = {"run_id": "abc", "input_revision": 4}
+            here = str(c.make_url("/")).rstrip("/")
+
+            def post(origin=here):
+                return c.post(url, json=body, headers={"Origin": origin})
+
+            assert (await post("https://other.invalid")).status == 403
+            assert (await post()).status == 409
+            monkeypatch.setattr(panel.workflow, "snapshot", lambda: status.copy())
+            assert (await post()).status == 409
+            reset.assert_not_called()
+            monkeypatch.setattr(hub, "require_fresh", MagicMock())
+            assert (await post()).status == 200
+            reset.assert_called_once()
+            hub.require_fresh.assert_called_once_with(("left", "right"), cfg.max_sample_age_s)
+            status.update(workflow="collect", state="waiting_for_input", input_phase="recording")
+            send = MagicMock()
+            monkeypatch.setattr(panel, "input", send)
+            assert (await post()).status == 200
+            send.assert_called_once_with({**body, "action": "reset"})
+            status["state"] = "stopping"
+            assert (await post()).status == 409
+            status.update(state="running", workflow="skill-server", name="skill-server:real")
+            assert (await post()).status == 409
+            reset.assert_called_once()
+
+    asyncio.run(run())
+
+
+def test_ring_sync_preserves_healthy_streams(cfg):
+    from openarm_runtime.camera_bridge import CameraCapture, V4L2CameraSet
+
+    group = V4L2CameraSet(cfg.system)
+    now = time.monotonic_ns()
+    group._executor = MagicMock()
+    for i, stream in enumerate(group._streams):
+        group._epochs[stream.role] = "fake"
+        reader = MagicMock()
+        reader.history.return_value = (
+            [CameraCapture(11, now - 40_000_000, b"next")]
+            if i == 0
+            else [
+                CameraCapture(10, now - 65_000_000, b"first"),
+                CameraCapture(11, now - 32_000_000, b"second"),
+            ]
+        )
+        group._readers[stream.role] = reader
+    after = dict.fromkeys(group._readers, 9)
+    result = group.sync_snapshot(after=after)
+    assert [s.metadata.source_sequence for s in result.values()] == [11] + [10] * 6
+    # Phase drift wider than a period. Advance only the laggard.
+    group._readers["wrist_left"].history.return_value = [
+        CameraCapture(10, now - 110_000_000, b"old"),
+        CameraCapture(11, now - 77_000_000, b"next"),
+    ]
+    result = group.sync_snapshot(after=after)
+    assert [s.metadata.source_sequence for s in result.values()] == [11] + [10] * 6
+
+
+def test_external_drift_does_not_force_early_slips(cfg, monkeypatch):
+    from openarm_runtime.camera_bridge import CameraCapture, V4L2CameraSet
+
+    group = V4L2CameraSet(cfg.system)
+    group._executor = MagicMock()
+    now = time.monotonic_ns()
+    monkeypatch.setattr(time, "monotonic_ns", lambda: now)
+    # Thor's measured relative phases, with two independent external clocks.
+    streams = {}
+    for stream, phase, period in zip(
+        group._streams,
+        (-1.7, 16.1, 0, 6.75, 8.03, 14.36, 20.89),
+        (33337000, 33337000, 33344000, 33344000, 33353500, 33353500, 33353500),
+        strict=True,
+    ):
+        role = stream.role
+        streams[role] = (round(phase * 1e6), period)
+        group._epochs[role] = "test"
+        reader = MagicMock()
+        reader.stats.return_value.effective_fps = 1e9 / period
+        group._readers[role] = reader
+    after = dict.fromkeys(streams, -1)
+    base = now - 55_000_000
+    for index in range(3600):
+        now = base + 55_000_000 + index * 33353500
+        for role, (phase, period) in streams.items():
+            reader = group._readers[role]
+            reader.history.return_value = tuple(
+                CameraCapture(i + 10, base + phase + i * period, b"test")
+                for i in range(index - 4, index + 3)
+                if base + phase + i * period < now
+            )
+        selected = group.sync_snapshot(after=after)
+        assert selected
+        stamps = [s.metadata.monotonic_ns for s in selected.values()]
+        assert max(stamps) - min(stamps) <= 35_333_333
+        for role, sample in selected.items():
+            if index and role.startswith("agent"):
+                assert sample.metadata.source_sequence == after[role] + 1
+            after[role] = sample.metadata.source_sequence

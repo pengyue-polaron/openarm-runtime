@@ -23,6 +23,7 @@ class CaptureWriter:
         self.n = 0
         self.started = time.monotonic()
         self.last_good = self.started
+        self.paused_s = 0.0
         self.last_progress = 0
         self.pointer = sink.data_root / ".active_recording.json"
         self.published = False
@@ -70,6 +71,16 @@ class CaptureWriter:
         self.event(reason=str(error))
         if time.monotonic() - self.last_good >= self.sink.config.system.cameras.startup_timeout_s:
             raise RuntimeError("Persistent acquisition failure") from error
+
+    def resume_after_reset(self, started):
+        # VL1S pairing restarts at sequence one. Ignore deliberate camera
+        # omissions here. The reset event remains a hard slicing boundary.
+        self.previous.clear()
+        self.previous_sides.clear()
+        self.last_good = time.monotonic()
+        self.paused_s += self.last_good - started
+        self.health["reset_count"] = self.health.get("reset_count", 0) + 1
+        self.health["reset_seconds"] = round(self.paused_s, 3)
 
     def submit(self, sample, validated, now):
         while self.pending and (self.pending[0].done() or len(self.pending) >= self.limit):
@@ -132,7 +143,7 @@ class CaptureWriter:
         if now - self.last_progress < 0.5:
             return None
         self.last_progress = now
-        elapsed = now - self.started
+        elapsed = now - self.started - self.paused_s
         info = {
             "bag_id": self.sink.bag_id,
             "experiment": self.sink.experiment,

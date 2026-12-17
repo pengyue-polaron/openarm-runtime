@@ -28,7 +28,9 @@ def main():
         data = recover_recording(take)
     elif args.action == "detect":
         if data["segments"]:
-            parser.error("Annotations already exist. Use Web review to replace them.")
+            parser.error(
+                "Annotations already exist. Use show, edit the JSON, then use save --json FILE."
+            )
         data = seg.save_segments(take, seg.propose_segments(take), data["revision"])
     elif args.action == "filmstrips":
         data = {"path": str(seg.export_segment_filmstrips(take, args.output))}

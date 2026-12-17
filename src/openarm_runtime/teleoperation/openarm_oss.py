@@ -16,6 +16,7 @@ import subprocess
 import threading
 import time
 from collections import deque
+from collections.abc import Callable
 from pathlib import Path
 from typing import TYPE_CHECKING
 
@@ -102,6 +103,22 @@ def _pump_output(stream, buffer: deque[str]) -> None:
                 buffer.append(line)
     finally:
         stream.close()
+
+
+def request_ready_position(timeout_s: float, check_active: Callable[[], None]) -> None:
+    """Ask the existing unified controller to home its selected sides, once."""
+    with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as client:
+        client.settimeout(timeout_s)
+        client.connect(str(CONTROL_SOCKET_PATH))
+        # Recheck ownership after connect so a concurrent session change cannot
+        # redirect a pending reset to a new controller.
+        check_active()
+        client.sendall(b"ADJUST_POSITION\n")
+        client.shutdown(socket.SHUT_WR)
+        with client.makefile("rb") as reply:
+            response = reply.readline(1024).strip()
+    if response != b"OK":
+        raise RuntimeError(f"OpenArm ADJUST_POSITION failed: {response!r}")
 
 
 class ManagedOpenArmRuntime:
@@ -220,12 +237,14 @@ class ManagedOpenArmRuntime:
         self._pump.start()
         return self
 
-    def wait_until_ready(self, receiver: TeleopStateReceiver) -> None:
+    def wait_until_ready(
+        self, receiver: TeleopStateReceiver, *, stopping: Callable[[], bool] = lambda: False
+    ) -> None:
         timeout_s = self._config.system.teleoperation.startup_timeout_s
         deadline = time.monotonic() + timeout_s
         status = console.LiveStatusLine()
         try:
-            while True:
+            while not stopping():
                 self.require_running()
                 remaining = deadline - time.monotonic()
                 if remaining <= 0:
@@ -249,23 +268,7 @@ class ManagedOpenArmRuntime:
         self.require_running()
         console.step("Resetting OpenArm OSS arms to v4 desk-safe READY pose")
         timeout_s = self._config.system.teleoperation.startup_timeout_s
-        client = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
-        client.settimeout(timeout_s)
-        try:
-            client.connect(str(CONTROL_SOCKET_PATH))
-            client.sendall(b"ADJUST_POSITION\n")
-            client.shutdown(socket.SHUT_WR)
-            chunks: list[bytes] = []
-            while True:
-                chunk = client.recv(1024)
-                if not chunk:
-                    break
-                chunks.append(chunk)
-            resp = b"".join(chunks).decode("utf-8", errors="replace").strip()
-        finally:
-            client.close()
-        if resp != "OK":
-            raise RuntimeError(f"OpenArm ADJUST_POSITION failed: {resp or 'empty response'}")
+        request_ready_position(timeout_s, self.require_running)
         self.require_running()
         receiver.reset_pairing()
         deadline = time.monotonic() + min(timeout_s, 10.0)
@@ -328,10 +331,7 @@ class ManagedOpenArmRuntime:
             console.success("OpenArm OSS 150 Hz teleoperation stopped (verified 8/8 DISABLED)")
             return
         detail = self._output[-1] if self._output else "no output"
-        msg = (
-            f"OpenArm OSS shutdown did not verify clean disable "
-            f"(rc={rc}): {detail}"
-        )
+        msg = f"OpenArm OSS shutdown did not verify clean disable (rc={rc}): {detail}"
         console.warning(msg)
         if raise_on_error:
             raise RuntimeError(msg)

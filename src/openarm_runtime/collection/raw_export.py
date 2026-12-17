@@ -100,7 +100,7 @@ def export_raw_recording(
 
     _validate_manifest_against_config(manifest, config)
     if manifest.get("recording_mode") == "long_take":
-        raise ValueError("Use Slicer to export selected long-take segments")
+        raise ValueError("Use scripts/slice_recording.py to export selected long-take segments")
 
     bag_id = str(manifest["bag_id"])
     experiment = str(manifest["experiment"])

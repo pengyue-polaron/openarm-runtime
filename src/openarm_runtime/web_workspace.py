@@ -42,6 +42,7 @@ from embodied_ops.workspace import (
 from embodied_ops.workspace.auth import AuthPolicy, NoAuth, PasswordCookieAuth, require_same_origin
 
 from .collection.export_queue import create_idle_export_worker, export_overview_for_repo
+from .teleoperation.openarm_oss import request_ready_position
 
 DEFAULT_WEB_VL1S_SOCKET = Path(
     os.environ.get("OPENARM_WEB_VL1S_SOCKET", "/tmp/openarm-teleop-web.sock")
@@ -84,6 +85,7 @@ def _parse_url_host_port(url: str) -> tuple[str, int]:
 @dataclass
 class _SideTelemetry:
     last_rx_mono: float = 0.0
+    source_ns: int = 0
     last_seq: int = 0
     packet_count: int = 0
     leader_deg: list[float] = field(default_factory=lambda: [0.0] * 8)
@@ -243,6 +245,7 @@ class Vl1sTelemetryHub:
         with self._lock:
             st = self._sides[side]
             st.last_rx_mono = now
+            st.source_ns = int(unpacked[5])
             st.last_seq = seq
             st.packet_count += 1
             st.leader_deg = leader_deg
@@ -334,6 +337,13 @@ class Vl1sTelemetryHub:
                 except OSError:
                     return
                 self.ingest_packet(data)
+
+    def require_fresh(self, sides: tuple[str, ...], max_age_s: float) -> None:
+        with self._lock:
+            now = time.monotonic_ns()
+            for side in sides:
+                if not 0 <= now - self._sides[side].source_ns <= max_age_s * 1e9:
+                    raise RuntimeError(f"Waiting for fresh {side} teleoperation feedback")
 
     def snapshot(self) -> dict[str, Any]:
         now = time.monotonic()
@@ -1004,6 +1014,70 @@ def _build_state_payload(
     }
 
 
+def _mount_teleop_reset(app, panel, hub, config):
+    # Keep the lock in the worker so a disconnected browser cannot free it
+    # while the controller is still executing the request.
+    busy = threading.Lock()
+
+    def reset(payload):
+        if not busy.acquire(blocking=False):
+            raise RuntimeError("Reset already in progress")
+        try:
+            run_id = payload["run_id"]
+
+            def current():
+                status = panel.workflow.snapshot()
+                if (
+                    not run_id
+                    or not status["active"]
+                    or status["run_id"] != run_id
+                    or status["state"] == "stopping"
+                ):
+                    raise RuntimeError("Teleoperation session changed or stopped")
+                return status
+
+            status = current()
+            if status["workflow"] == "collect" and status["input_phase"] == "recording":
+                # Only the recorder may pause ingestion and reset VL1S pairing.
+                panel.input(
+                    {
+                        "action": "reset",
+                        "run_id": run_id,
+                        "input_revision": payload["input_revision"],
+                    }
+                )
+                return {"state": "requested"}
+            sides = {
+                "teleop:both": ("left", "right"),
+                "teleop:left": ("left",),
+                "teleop:right": ("right",),
+            }
+            if status["workflow"] != "teleop" or status["name"] not in sides:
+                raise RuntimeError("No active teleoperation session")
+
+            def check_active():
+                current()
+                hub.require_fresh(sides[status["name"]], config.max_sample_age_s)
+
+            check_active()
+            request_ready_position(config.system.teleoperation.startup_timeout_s, check_active)
+            return {"state": "ready"}
+        finally:
+            busy.release()
+
+    async def handle(request):
+        require_same_origin(request, strict=True)
+        try:
+            payload = await request.json()
+            if not isinstance(payload, dict) or set(payload) - {"run_id", "input_revision"}:
+                raise ValueError("Expected session identity")
+            return web.json_response(await asyncio.to_thread(reset, payload))
+        except (KeyError, ValueError, RuntimeError, OSError) as error:
+            return web.json_response({"error": str(error)}, status=409)
+
+    app.router.add_post("/api/teleop/reset", handle)
+
+
 def create_openarm_workspace_app(
     adapter: PanelAdapter,
     *,
@@ -1079,9 +1153,7 @@ def create_openarm_workspace_app(
 
         mount(web_app, active_auth)
         if col_cfg is not None:
-            from . import slicer_dashboard
-
-            slicer_dashboard.mount(web_app, active_auth, col_cfg)
+            _mount_teleop_reset(web_app, panel_app, hub, col_cfg)
         # The packaged workspace has no custom tab API. Decorate only its authenticated
         # index response, leaving asset URLs, the React tab list and login page intact.
         index = cfg.asset_root / "index.html"
@@ -1090,50 +1162,44 @@ def create_openarm_workspace_app(
           const brand = document.querySelector('header.topbar .brand');
           if (!brand) return;
           calibrationLink.disconnect();
-          for (const name of ['Calibration','Slicer']) {
-            const link = document.createElement('a');
-            link.href = name==='Calibration' ? '/calibration' : '/slicer';
-            link.textContent = name;
-            link.style.cssText = 'margin-left:12px;font-size:13px;font-weight:500;color:inherit;text-decoration:underline;text-underline-offset:3px';
-            // Release the long-lived MJPEG requests before same-origin navigation.
-            link.addEventListener('click', event => {
-              if (event.ctrlKey || event.metaKey || event.shiftKey || event.altKey) return;
-              for (const image of document.querySelectorAll('img[src^="/camera/"]')) {
-                image.removeAttribute('src');
-              }
-            });
-            brand.append(link);
-          }
-          const mark = document.createElement('button');
-          mark.hidden=true;
-          brand.append(mark);
-          let active;
-          const update = async () => {
-            try {
-              const r=await fetch('/api/slicer/active',{cache:'no-store'});
-              active=(await r.json()).active;
-              mark.hidden=!active;
-              if (active) {
-                mark.textContent='Mark Segment (M) · '+active.fps+' fps · '+active.durable+' durable';
-                mark.title=JSON.stringify(active);
-              }
-            } catch { active=null; mark.hidden=true; }
-          };
-          setInterval(update,1500); update();
-          mark.onclick=async()=>{
-            if (!active || mark.disabled) return;
-            mark.disabled=true;
-            try {
-              const r=await fetch('/api/slicer/active/mark',{method:'POST',
-                headers:{'Content-Type':'application/json'},body:JSON.stringify({bag_id:active.bag_id})});
-              mark.textContent=r.ok?'Marked':'Mark failed';
-            } catch { mark.textContent='Mark failed'; }
-            finally { mark.disabled=false; }
-          };
-          document.addEventListener('keydown',e=>{
-            if (active && !e.repeat && !e.ctrlKey && !e.metaKey && !e.altKey &&
-                e.key.toLowerCase()==='m' && !e.target.closest('input,select,textarea,[contenteditable]')) mark.click();
+          const link = document.createElement('a');
+          link.href = '/calibration';
+          link.textContent = 'Calibration';
+          link.style.cssText = 'margin-left:12px;font-size:13px;font-weight:500;color:inherit;text-decoration:underline;text-underline-offset:3px';
+          link.addEventListener('click', event => {
+            if (event.ctrlKey || event.metaKey || event.shiftKey || event.altKey) return;
+            for (const image of document.querySelectorAll('img[src^="/camera/"]')) {
+              image.removeAttribute('src');
+            }
           });
+          brand.append(link);
+          // Collection already renders the reset input. Only plain teleop needs a button.
+          const reset = document.createElement('button');
+          reset.hidden = true;
+          reset.type = 'button';
+          reset.style.marginLeft = '12px';
+          brand.append(reset);
+          async function update() {
+            try {
+              const status = await (await fetch('/api/status',{cache:'no-store'})).json();
+              reset.hidden = !(status.active && status.workflow === 'teleop' && status.state === 'running');
+              reset.dataset.run = status.run_id;
+              if (!reset.disabled) reset.textContent = 'Reset to Ready';
+            } catch { reset.hidden = true; }
+            setTimeout(update, 1500);
+          }
+          update();
+          reset.onclick = async () => {
+            if (reset.disabled || reset.hidden) return;
+            reset.disabled = true;
+            reset.textContent = 'Returning to Ready…';
+            try {
+              const response = await fetch('/api/teleop/reset', {method:'POST',
+                headers:{'Content-Type':'application/json'},body:JSON.stringify({run_id:reset.dataset.run})});
+              if (!response.ok) throw Error((await response.json()).error);
+            } catch (error) { window.alert(error.message); }
+            finally { reset.disabled = false; reset.textContent = 'Reset to Ready'; }
+          };
         });
         calibrationLink.observe(document.getElementById('root'), {childList:true,subtree:true});
         </script>"""

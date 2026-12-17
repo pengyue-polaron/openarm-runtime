@@ -314,6 +314,10 @@ class RawCameraBridgeClient:
         if client is not None:
             client.close()
 
+    def rephase(self) -> None:
+        """Begin a fresh ring search after homing, without reconnecting."""
+        self._after = dict.fromkeys(self._roles, -1)
+
     def capture(self, *, timeout_s: float) -> dict[str, CameraSample]:
         client = self._socket
         if client is None:

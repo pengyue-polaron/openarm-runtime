@@ -66,6 +66,34 @@ class CameraHealthReport:
     streams: dict[str, CameraHealthStream]
 
 
+def _external_drift(readers, period_ns):
+    """Project external phase offsets until the fastest clock gains one frame.
+
+    Use the rolling kernel timestamp rates only for choosing the first bundle.
+    A sparse or drop-contaminated rate window falls back to current timestamps.
+    """
+    periods = {}
+    for role, reader in readers:
+        if not role.startswith("agent"):
+            continue
+        stats = getattr(reader, "stats", None)
+        if not callable(stats):
+            return {}
+        fps = getattr(stats(), "effective_fps", None)
+        if not isinstance(fps, (int, float)) or not fps > 0:
+            return {}
+        periods[role] = 1e9 / fps
+        if abs(periods[role] - period_ns) > 0.005 * period_ns:
+            return {}
+    if not periods:
+        return {}
+    fastest = min(periods.values())
+    difference = max(periods.values()) - fastest
+    if difference < period_ns * 0.0001:  # avoid projecting sub-100 ppm jitter
+        return {}
+    return {r: round((p - fastest) * period_ns / difference) for r, p in periods.items()}
+
+
 class V4L2CameraSet:
     """Open each configured V4L2 stream once and return role-keyed RGB frames."""
 
@@ -171,7 +199,12 @@ class V4L2CameraSet:
             stream.role: (-1 if after is None else int(after.get(stream.role, -1)))
             for stream in self._streams
         }
-        matched = self._match_from_rings(after=min_seq, max_skew_ns=limit_skew_ns)
+        # The configured 50 ms is a rejection ceiling, not a matching target.
+        # Allow two milliseconds for drift around a single native frame period.
+        period = round(1e9 / min(stream.fps for stream in self._streams))
+        matched = self._match_from_rings(
+            after=min_seq, max_skew_ns=min(limit_skew_ns, period + 2_000_000)
+        )
         if matched is None:
             return None
         return self._wrap_samples(matched)
@@ -227,51 +260,72 @@ class V4L2CameraSet:
                 return None
             candidates_by_role[role] = frames
 
-        # A faster camera may already have the following frame when the last
-        # one arrives. Preserve continuity for an active, up-to-date reader.
-        # New readers and readers falling behind still jump to the fresh set.
-        contiguous = {role: frames[0] for role, frames in candidates_by_role.items()}
-        if contiguous and all(
-            after[r] >= 0 and f.source_sequence == after[r] + 1 for r, f in contiguous.items()
-        ):
-            stamps = [f.monotonic_ns for f in contiguous.values()]
-            period_ns = 1e9 / min(s.fps for s in self._streams)
-            if (
-                max(stamps) - min(stamps) <= max_skew_ns
-                and time.monotonic_ns() - min(stamps) <= 3 * period_ns
-            ):
-                return contiguous
+        period = round(1e9 / min(s.fps for s in self._streams))
+        first = {role: frames[0] for role, frames in candidates_by_role.items()}
+        oldest = min(f.monotonic_ns for f in first.values())
+        newest = min(frames[-1].monotonic_ns for frames in candidates_by_role.values())
+        now = time.monotonic_ns()
+        live = all(n > 0 for n in after.values()) and now - oldest <= 3 * period
+        if live:
+            # Even if one kernel counter jumped, the next unread frames on the
+            # other six streams remain valid. Never fast-forward the entire set.
+            span = max(f.monotonic_ns for f in first.values()) - oldest
+            if span <= max_skew_ns:
+                return first
 
-        # When starting, choose a tight phase across free-running cameras.
-        # Search at most one frame behind the freshest set. Once started
-        # never re-phase a contiguous stream just to reduce timestamp skew.
-        if all(n < 0 for n in after.values()) and all(
-            len(frames) >= 2 for frames in candidates_by_role.values()
+        if live or (
+            all(len(v) >= 2 for v in candidates_by_role.values())
+            and all(n < 0 for n in after.values())
         ):
-            period = round(1e9 / min(s.fps for s in self._streams))
-            newest = min(frames[-1].monotonic_ns for frames in candidates_by_role.values())
-            floor = max(newest - period, time.monotonic_ns() - 2 * period)
-            best = None
-            best_span = max_skew_ns + 1
+            # Find the minimum covering interval. For each possible lower
+            # bound the first eligible frame of each role minimizes its end.
+            # On reacquisition prefer a fresh match. For a live reader search
+            # one period ahead and break ties in favour of continuity.
+            floor = oldest if live else max(newest - period, now - 3 * period)
+            ceiling = min(newest, oldest + period + 2_000_000) if live else newest
             starts = sorted(
                 {
                     f.monotonic_ns
                     for frames in candidates_by_role.values()
                     for f in frames
-                    if floor <= f.monotonic_ns <= newest
+                    if floor <= f.monotonic_ns <= ceiling
                 },
-                reverse=True,
+                reverse=not live,
             )
+            best = None
+            best_score = None
+            drift = {} if live else _external_drift(readers_snapshot, period)
             for start in starts:
-                initial = {
+                selection = {
                     role: next(f for f in frames if f.monotonic_ns >= start)
                     for role, frames in candidates_by_role.items()
                 }
-                span = max(f.monotonic_ns for f in initial.values()) - start
-                if span < best_span:
-                    best, best_span = initial, span
+                span = max(f.monotonic_ns for f in selection.values()) - start
+                if span > max_skew_ns:
+                    continue
+                # A tight initial bundle may already be diverging. Minimize
+                # the worst current/projected spread without retiming frames.
+                projected = [selection[r].monotonic_ns + offset for r, offset in drift.items()]
+                worst = max(span, max(projected) - min(projected)) if projected else span
+                # A wrist slip must not pull an otherwise aligned external
+                # camera ahead. Only skip a frame if needed to meet the bound.
+                skips = (
+                    sum(
+                        frame.source_sequence - first[r].source_sequence
+                        for r, frame in selection.items()
+                        if r.startswith("agent")
+                    )
+                    if live
+                    else 0
+                )
+                score = (skips, worst, span)
+                if best_score is None or score < best_score:
+                    best, best_score = selection, score
             if best:
                 return best
+            if live:
+                # The slowest camera may not have delivered the next frame yet.
+                return None
 
         # Walk backwards only when a camera is too far ahead of the slowest.
         # The first feasible tuple maximizes the oldest timestamp.

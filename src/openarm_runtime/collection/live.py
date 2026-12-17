@@ -89,6 +89,13 @@ class LiveCollectionSource:
             else None
         )
         self._stack: ExitStack | None = None
+        self._resume_ns = 0
+
+    def resume_after_home(self):
+        """Discard ring history predating the fresh post-home VL1S handoff."""
+        self._resume_ns = time.monotonic_ns()
+        if isinstance(self.camera_source, RawCameraBridgeClient):
+            self.camera_source.rephase()
 
     def __enter__(self) -> LiveCollectionSource:
         if self._stack is not None:
@@ -143,6 +150,10 @@ class LiveCollectionSource:
             except KeyError as exc:
                 raise RuntimeError(f"recording camera is missing: {exc.args[0]}") from exc
             camera_timestamps = [sample.metadata.monotonic_ns for sample in cameras.values()]
+            if min(camera_timestamps) < self._resume_ns:
+                if time.monotonic_ns() - self._resume_ns > timeout_s * 1e9:
+                    raise TimeoutError("Camera timestamps failed to advance after homing")
+                continue
             target_monotonic_ns = (min(camera_timestamps) + max(camera_timestamps)) // 2
             robot = self._state_source.receive_closest(
                 target_monotonic_ns=target_monotonic_ns,

@@ -3,9 +3,12 @@
 from __future__ import annotations
 
 import select
+import signal
 import sys
+import threading
 import time
 from collections.abc import Callable
+from contextlib import contextmanager
 from typing import Protocol
 
 from embodied_ops import (
@@ -36,8 +39,9 @@ from .dataset import (
     provenance_from_config,
 )
 from .export_queue import pending_exports, run_job
-from .interaction import L1_COLLECTION_INTERACTION
+from .interaction import L1_COLLECTION_INTERACTION, LONG_TAKE_ACTIONS
 from .orchestration import EpisodeResult
+from .raw_index import append_event
 from .raw_recording import RawEpisodeRecorder
 from .schema import (
     CameraSample,
@@ -98,6 +102,26 @@ def collect_managed_session(
     return results
 
 
+@contextmanager
+def _finish_on_signal(enabled):
+    """Let the capture loop stop between samples. Do not interrupt fsync or parking."""
+    requested = False
+
+    def request_stop(signum, frame):
+        nonlocal requested
+        requested = True
+
+    previous = {}
+    try:
+        if enabled and threading.current_thread() is threading.main_thread():
+            for sig in (signal.SIGINT, signal.SIGTERM):
+                previous[sig] = signal.signal(sig, request_stop)
+        yield lambda: requested
+    finally:
+        for sig, handler in previous.items():
+            signal.signal(sig, handler)
+
+
 def _collect_managed_session_locked(
     config: CollectionConfig,
     *,
@@ -150,21 +174,29 @@ def _collect_managed_session_locked(
     with source:
         _preflight_cameras(source.camera_source, config)
         console.success("Recorded cameras are fresh, synchronized, and ready")
-        with runtime_factory(config) as runtimes:
-            runtimes.wait_until_ready(receiver)
-            if config.reset_policy.before_collection:
+        with _finish_on_signal(long_take) as stopping, runtime_factory(config) as runtimes:
+            if long_take and isinstance(runtimes, ManagedOpenArmRuntime):
+                runtimes.wait_until_ready(receiver, stopping=stopping)
+            else:
+                runtimes.wait_until_ready(receiver)
+            if stopping():
+                return ()
+            if long_take:
+                source.resume_after_home()
+            elif config.reset_policy.before_collection:
                 runtimes.adjust_position(receiver)
                 console.success("Pre-collection Reset complete")
-            while True:
-                if not _wait_for_episode_start(
-                    lambda: runtimes.adjust_position(receiver),
-                    runtimes.require_running,
-                    episode_index=episode_index,
-                ):
-                    break
-                console.step("Rechecking cameras after operator confirmation")
-                _preflight_cameras(source.camera_source, config)
-                console.success("Recorded cameras are fresh, synchronized, and ready to record")
+            while not stopping():
+                if not long_take:
+                    if not _wait_for_episode_start(
+                        lambda: runtimes.adjust_position(receiver),
+                        runtimes.require_running,
+                        episode_index=episode_index,
+                    ):
+                        break
+                    console.step("Rechecking cameras after operator confirmation")
+                    _preflight_cameras(source.camera_source, config)
+                    console.success("Recorded cameras are fresh, synchronized, and ready to record")
                 sink = RawEpisodeRecorder(
                     config=config,
                     experiment=experiment,
@@ -176,6 +208,8 @@ def _collect_managed_session_locked(
                 with sink:
                     capture = _record_interactive_episode(
                         samples=source,
+                        stopping=stopping,
+                        reset_position=lambda: runtimes.adjust_position(receiver),
                         require_running=runtimes.require_running,
                         assembler=SampleAssembler(config),
                         sink=sink,
@@ -191,7 +225,7 @@ def _collect_managed_session_locked(
                         captured_frames=capture.sampled_frames,
                         decision=decision,
                     )
-                if config.reset_policy.required_after(result.decision):
+                if not long_take and config.reset_policy.required_after(result.decision):
                     runtimes.adjust_position(receiver)
                 _report_episode_result(result, episode_index=episode_index)
                 if result.decision is EpisodeDecision.SAVE:
@@ -204,7 +238,7 @@ def _collect_managed_session_locked(
                         detail=(
                             f"Saved raw take ({result.frame_count} frames) · "
                             + (
-                                "ready for Slicer"
+                                "ready for offline slicing"
                                 if long_take
                                 else "queued for background LeRobot export"
                             )
@@ -214,6 +248,8 @@ def _collect_managed_session_locked(
                 if result.decision is EpisodeDecision.QUIT:
                     break
                 results.append(result)
+                if long_take:
+                    break
                 if result.decision is EpisodeDecision.SAVE:
                     episode_index += 1
 
@@ -320,6 +356,8 @@ def reset_managed_teleoperation(config: CollectionConfig) -> None:
 def _record_interactive_episode(
     *,
     samples,
+    stopping: Callable[[], bool] = lambda: False,
+    reset_position: Callable[[], None] | None = None,
     read_command: Callable[[], str | None] | None = None,
     require_running: Callable[[], None] | None = None,
     assembler: SampleAssembler,
@@ -336,11 +374,13 @@ def _record_interactive_episode(
 
     del task
     console.warning(
-        "Recording long take · Enter saves · q stops and retains the take for review"
+        "Recording long take · r returns to Ready · Enter or q saves and stops"
         if sink.long_take
         else L1_COLLECTION_INTERACTION.recording_notice(episode_index)
     )
-    actions = ("save",) if sink.long_take else L1_COLLECTION_INTERACTION.recording_action_ids
+    actions = L1_COLLECTION_INTERACTION.recording_action_ids
+    if sink.long_take:
+        actions = LONG_TAKE_ACTIONS if reset_position else ("save",)
     announce_input(actions, phase="recording")
     trimmer = LeadingStillnessTrimmer[None](leading_stillness)
     announce_progress("collection", "Recording", episode_index, None, phase="recording", force=True)
@@ -354,23 +394,55 @@ def _record_interactive_episode(
                     require_running()
                 writer.reject(error)
 
-            if isinstance(samples, LiveCollectionSource):
+            live = samples if isinstance(samples, LiveCollectionSource) else None
+            if live is not None:
                 samples = samples.samples(
                     camera_paced=all(
                         s.fps == target_fps for s in sink.config.recording_camera_streams
                     ),
                     on_camera_timeout=timeout if sink.long_take else None,
                 )
-            for sample, now_ns in samples:
+            stream = iter(samples)
+            while not stopping():
+                try:
+                    sample, now_ns = next(stream)
+                except StopIteration:
+                    break
+                except TimeoutError:
+                    if stopping():
+                        break
+                    raise
                 if require_running:
                     require_running()
-                command = (read_command or _poll_stdin_line)()
+                command = "save" if stopping() else (read_command or _poll_stdin_line)()
+                if sink.long_take and command in ("r", "reset") and reset_position:
+                    announce_input((), phase="preparing", detail="Returning to Ready")
+                    writer.drain()
+                    sink.checkpoint()
+                    if stopping():
+                        break
+                    started = time.monotonic()
+                    boundary = {"frame": writer.n}
+                    append_event(sink.recording_dir, {"kind": "reset_start", **boundary}, sync=True)
+                    reset_position()
+                    if live is not None:
+                        live.resume_after_home()
+                    assembler = SampleAssembler(sink.config)
+                    writer.resume_after_reset(started)
+                    append_event(sink.recording_dir, {"kind": "reset_end", **boundary}, sync=True)
+                    if stopping():
+                        decision = EpisodeDecision.SAVE
+                        break
+                    announce_input(actions, phase="recording")
+                    continue
                 if command is not None:
                     try:
                         decision = normalize_episode_decision(command)
                     except ValueError:
                         announce_input(actions, phase="recording")
                     else:
+                        if sink.long_take and decision is EpisodeDecision.QUIT:
+                            decision = EpisodeDecision.SAVE
                         announce_input((), phase="saving")
                         break
                 try:
@@ -407,7 +479,10 @@ def _record_interactive_episode(
                         phase="recording",
                         detail=detail,
                     )
-            elapsed = time.monotonic() - writer.started
+            if stopping() and decision is None:
+                decision = EpisodeDecision.SAVE
+                announce_input((), phase="saving")
+            elapsed = time.monotonic() - writer.started - writer.paused_s
             fps = writer.n / elapsed if elapsed else 0.0
             writer.health.update(effective_fps=round(fps, 3), low_fps=fps < minimum_fps)
     finally:

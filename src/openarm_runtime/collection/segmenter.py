@@ -147,7 +147,10 @@ def signals(take):
                 event = json.loads(line)
                 if event["kind"] == "mark":
                     markers.add(int(np.searchsorted(times, event["t_ns"])))
-                elif event["kind"] == "discontinuity" and 0 < event["frame"] < n:
+                elif (
+                    event["kind"] in ("discontinuity", "reset_start", "reset_end")
+                    and 0 < event["frame"] < n
+                ):
                     gaps.add(event["frame"])
     dt = np.maximum(np.diff(times, prepend=times[0]) * 1e-9, 0.001)
     energy = np.zeros(n)
