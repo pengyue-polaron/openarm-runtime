@@ -1202,11 +1202,47 @@ def create_openarm_workspace_app(
         # polling (<=2 concurrent fetches) so 7+ cameras never exhaust Chrome/Safari's
         # 6-connection-per-origin HTTP/1.1 pool and starve /api/state into Disconnected.
         index = cfg.asset_root / "index.html"
-        link = r"""<script>
+        link = r"""<style>
+        .oa-nav-btn{display:inline-flex;align-items:center;gap:6px;margin-left:10px;padding:4px 10px;border-radius:7px;border:1px solid var(--border);background:var(--surface);color:var(--foreground);font-size:12px;font-weight:550;text-decoration:none;cursor:pointer;line-height:1.3;transition:background .15s ease,border-color .15s ease,transform .1s ease}
+        .oa-nav-btn:hover{background:var(--accent);border-color:var(--input)}
+        .oa-nav-btn:active{transform:translateY(0.5px)}
+        .oa-nav-btn[disabled]{opacity:.55;cursor:wait}
+        .oa-nav-btn svg{width:13px;height:13px;flex-shrink:0;opacity:.8}
+        .oa-nav-btn--accent{border-color:color-mix(in srgb,var(--online) 40%,var(--border));background:var(--online-soft);color:var(--foreground)}
+        .oa-cam-bar{display:flex;flex-wrap:wrap;align-items:center;justify-content:space-between;gap:8px 12px;margin:0 0 10px 0;padding:6px 10px;border-radius:10px;border:1px solid var(--border);background:var(--surface)}
+        .oa-cam-group{display:flex;align-items:center;gap:6px;flex-wrap:wrap;min-width:0}
+        .oa-seg{display:inline-flex;align-items:center;padding:2px;border-radius:8px;background:var(--muted);border:1px solid var(--border)}
+        .oa-seg-btn{display:inline-flex;align-items:center;gap:5px;padding:4px 9px;border:0;border-radius:6px;background:transparent;color:var(--muted-foreground);font-size:12px;font-weight:550;cursor:pointer;transition:background .15s ease,color .15s ease,box-shadow .15s ease}
+        .oa-seg-btn svg{width:13px;height:13px;flex-shrink:0}
+        .oa-seg-btn[aria-pressed="true"]{background:var(--background);color:var(--foreground);box-shadow:0 1px 2px rgba(0,0,0,.08)}
+        .oa-seg-btn:hover:not([aria-pressed="true"]){color:var(--foreground)}
+        .oa-chip{display:inline-flex;align-items:center;gap:5px;padding:3px 9px;border-radius:999px;border:1px solid var(--border);background:transparent;color:var(--muted-foreground);font-size:11.5px;font-weight:550;cursor:pointer;transition:all .15s ease;user-select:none}
+        .oa-chip:hover{border-color:var(--input);color:var(--foreground);background:var(--accent)}
+        .oa-chip[aria-pressed="true"]{background:var(--background);border-color:var(--input);color:var(--foreground);box-shadow:0 1px 2px rgba(0,0,0,.06)}
+        .oa-chip-dot{width:6px;height:6px;border-radius:999px;background:var(--muted-foreground);opacity:.38;transition:all .15s ease}
+        .oa-chip[aria-pressed="true"] .oa-chip-dot{background:var(--online);opacity:1;box-shadow:0 0 0 2px var(--online-soft)}
+        .oa-rec-pill{display:inline-flex;align-items:center;gap:6px;padding:3px 9px;border-radius:999px;border:1px solid color-mix(in srgb,var(--online) 30%,var(--border));background:var(--online-soft);color:var(--foreground);font-size:11.5px;font-weight:550;font-variant-numeric:tabular-nums;white-space:nowrap}
+        .oa-rec-dot{width:6px;height:6px;border-radius:999px;background:var(--online)}
+        .camera-previews .camera-frame{aspect-ratio:4/3;background:#0d0d10;border-radius:8px;overflow:hidden}
+        .camera-previews .camera-frame img{width:100%;height:100%;object-fit:cover;display:block}
+        .camera-previews.oa-focus-layout{grid-template-columns:minmax(0,1.85fr) minmax(0,0.9fr);grid-template-rows:auto auto;gap:12px;align-items:stretch}
+        .camera-previews.oa-focus-layout section.workspace-section.camera[aria-label="Agent 5"]{grid-column:1;grid-row:1 / span 2;display:flex;flex-direction:column}
+        .camera-previews.oa-focus-layout section.workspace-section.camera[aria-label="Agent 5"] .camera-frame{flex:1;aspect-ratio:4/3;min-height:0}
+        .camera-previews.oa-focus-layout section.workspace-section.camera[aria-label="Left wrist"]{grid-column:2;grid-row:1}
+        .camera-previews.oa-focus-layout section.workspace-section.camera[aria-label="Right wrist"]{grid-column:2;grid-row:2}
+        @media (max-width:860px){.camera-previews.oa-focus-layout{grid-template-columns:minmax(0,1fr);grid-template-rows:auto}.camera-previews.oa-focus-layout section.workspace-section.camera{grid-column:auto !important;grid-row:auto !important}}
+        </style><script>
         (() => {
-          const EXTRA_AGENT_LABELS = new Set(['Agent 1', 'Agent 2', 'Agent 3', 'Agent 4']);
-          const EXTRA_AGENT_ROLES = new Set(['agent', 'agent_2', 'agent_3', 'agent_4']);
-          let showAllAgents = false;
+          const AGENT_CHIPS = [
+            {role: 'agent_5', label: 'Agent 5', short: 'Center · A5'},
+            {role: 'agent',   label: 'Agent 1', short: 'A1'},
+            {role: 'agent_2', label: 'Agent 2', short: 'A2'},
+            {role: 'agent_3', label: 'Agent 3', short: 'A3'},
+            {role: 'agent_4', label: 'Agent 4', short: 'A4'},
+          ];
+          const LABEL_TO_ROLE = new Map(AGENT_CHIPS.map(c => [c.label, c.role]));
+          const ALL_AGENT_ROLES = AGENT_CHIPS.map(c => c.role);
+          const enabledAgents = new Set(['agent_5']);
           const tracked = new Map();
           const queue = [];
           let inFlight = 0;
@@ -1214,7 +1250,15 @@ def create_openarm_workspace_app(
           const INTERVAL_MS = 120;
 
           function isRoleHidden(role) {
-            return !showAllAgents && EXTRA_AGENT_ROLES.has(role);
+            return ALL_AGENT_ROLES.includes(role) && !enabledAgents.has(role);
+          }
+
+          function isFocusMode() {
+            return enabledAgents.size === 1 && enabledAgents.has('agent_5');
+          }
+
+          function isAllMode() {
+            return ALL_AGENT_ROLES.every(r => enabledAgents.has(r));
           }
 
           function applyAgentVisibility() {
@@ -1223,52 +1267,85 @@ def create_openarm_workspace_app(
             const grid = container.querySelector('.camera-previews');
             if (!grid) return;
             const cards = Array.from(grid.querySelectorAll('section.workspace-section.camera'));
-            let extraCount = 0;
+            let agentCardCount = 0;
             let visibleCount = 0;
             for (const card of cards) {
               const label = card.getAttribute('aria-label') || '';
-              const isExtra = EXTRA_AGENT_LABELS.has(label);
-              if (isExtra) extraCount += 1;
-              const hide = isExtra && !showAllAgents;
+              const role = LABEL_TO_ROLE.get(label);
+              if (role) agentCardCount += 1;
+              const hide = role ? !enabledAgents.has(role) : false;
               card.style.display = hide ? 'none' : '';
               if (!hide) visibleCount += 1;
             }
-            if (extraCount > 0) {
-              grid.setAttribute('data-count', String(visibleCount));
-              let bar = container.querySelector('.openarm-cam-toggle-bar');
-              if (!bar) {
-                bar = document.createElement('div');
-                bar.className = 'openarm-cam-toggle-bar';
-                bar.style.cssText = 'display:flex;align-items:center;justify-content:flex-end;gap:10px;margin:0 0 8px 0;font-size:12px';
-                const hint = document.createElement('span');
-                hint.className = 'openarm-cam-toggle-hint';
-                hint.style.cssText = 'opacity:0.72';
-                const btn = document.createElement('button');
-                btn.type = 'button';
-                btn.className = 'openarm-cam-toggle-btn';
-                btn.style.cssText = 'padding:4px 10px;border-radius:6px;border:1px solid currentColor;background:transparent;color:inherit;cursor:pointer;font-size:12px;font-weight:500;opacity:0.9';
-                btn.addEventListener('click', () => {
-                  showAllAgents = !showAllAgents;
-                  applyAgentVisibility();
-                  if (showAllAgents) {
-                    for (const entry of tracked.values()) enqueue(entry);
+            if (agentCardCount <= 1) return;
+
+            const focus = isFocusMode();
+            grid.classList.toggle('oa-focus-layout', focus);
+            grid.setAttribute('data-count', String(visibleCount));
+            grid.setAttribute('data-multi', visibleCount >= 5 ? 'true' : 'false');
+
+            let bar = container.querySelector('.oa-cam-bar');
+            if (!bar) {
+              bar = document.createElement('div');
+              bar.className = 'oa-cam-bar';
+              bar.innerHTML = `
+                <div class="oa-cam-group">
+                  <div class="oa-seg" role="group" aria-label="Camera layout preset">
+                    <button type="button" class="oa-seg-btn" data-preset="focus">
+                      <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><rect x="3" y="3" width="18" height="10" rx="2"/><rect x="3" y="16" width="8" height="5" rx="1.5"/><rect x="13" y="16" width="8" height="5" rx="1.5"/></svg>
+                      <span>Focus (3)</span>
+                    </button>
+                    <button type="button" class="oa-seg-btn" data-preset="all">
+                      <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><rect x="3" y="3" width="7" height="7" rx="1.5"/><rect x="14" y="3" width="7" height="7" rx="1.5"/><rect x="3" y="14" width="7" height="7" rx="1.5"/><rect x="14" y="14" width="7" height="7" rx="1.5"/></svg>
+                      <span>All 7</span>
+                    </button>
+                  </div>
+                  <div class="oa-cam-group oa-chips" role="group" aria-label="Agent camera toggles"></div>
+                </div>
+                <span class="oa-rec-pill" title="All 7 cameras record at 30 fps regardless of preview visibility">
+                  <span class="oa-rec-dot"></span>
+                  <span>7/7 Rec Ready</span>
+                </span>
+              `;
+              const chipsWrap = bar.querySelector('.oa-chips');
+              for (const item of AGENT_CHIPS) {
+                const chip = document.createElement('button');
+                chip.type = 'button';
+                chip.className = 'oa-chip';
+                chip.dataset.role = item.role;
+                chip.innerHTML = `<span class="oa-chip-dot"></span><span>${item.short}</span>`;
+                chip.addEventListener('click', () => {
+                  if (enabledAgents.has(item.role)) {
+                    if (enabledAgents.size > 1) enabledAgents.delete(item.role);
+                  } else {
+                    enabledAgents.add(item.role);
                   }
+                  applyAgentVisibility();
+                  for (const entry of tracked.values()) enqueue(entry);
                 });
-                bar.append(hint, btn);
-                container.insertBefore(bar, grid);
+                chipsWrap.append(chip);
               }
-              const hint = bar.querySelector('.openarm-cam-toggle-hint');
-              const btn = bar.querySelector('.openarm-cam-toggle-btn');
-              if (hint) {
-                hint.textContent = showAllAgents
-                  ? `Showing all ${cards.length} cameras`
-                  : `Showing wrists + center view (all ${cards.length} cameras still record)`;
-              }
-              if (btn) {
-                btn.textContent = showAllAgents
-                  ? 'Center Agent view only'
-                  : `Show all Agent views (+${extraCount})`;
-              }
+              bar.querySelector('[data-preset="focus"]').addEventListener('click', () => {
+                enabledAgents.clear();
+                enabledAgents.add('agent_5');
+                applyAgentVisibility();
+                for (const entry of tracked.values()) enqueue(entry);
+              });
+              bar.querySelector('[data-preset="all"]').addEventListener('click', () => {
+                for (const r of ALL_AGENT_ROLES) enabledAgents.add(r);
+                applyAgentVisibility();
+                for (const entry of tracked.values()) enqueue(entry);
+              });
+              container.insertBefore(bar, grid);
+            }
+
+            const focusBtn = bar.querySelector('[data-preset="focus"]');
+            const allBtn = bar.querySelector('[data-preset="all"]');
+            if (focusBtn) focusBtn.setAttribute('aria-pressed', String(focus));
+            if (allBtn) allBtn.setAttribute('aria-pressed', String(isAllMode()));
+            for (const chip of bar.querySelectorAll('.oa-chip')) {
+              const on = enabledAgents.has(chip.dataset.role);
+              chip.setAttribute('aria-pressed', String(on));
             }
           }
 
@@ -1385,8 +1462,8 @@ def create_openarm_workspace_app(
           calibrationLink.disconnect();
           const link = document.createElement('a');
           link.href = '/calibration';
-          link.textContent = 'Calibration';
-          link.style.cssText = 'margin-left:12px;font-size:13px;font-weight:500;color:inherit;text-decoration:underline;text-underline-offset:3px';
+          link.className = 'oa-nav-btn';
+          link.innerHTML = '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><circle cx="12" cy="12" r="8"/><line x1="22" y1="12" x2="18" y2="12"/><line x1="6" y1="12" x2="2" y2="12"/><line x1="12" y1="6" x2="12" y2="2"/><line x1="12" y1="22" x2="12" y2="18"/></svg><span>Calibration</span>';
           link.addEventListener('click', event => {
             if (event.ctrlKey || event.metaKey || event.shiftKey || event.altKey) return;
             for (const image of document.querySelectorAll('img[src^="/camera/"]')) {
@@ -1398,14 +1475,16 @@ def create_openarm_workspace_app(
           const reset = document.createElement('button');
           reset.hidden = true;
           reset.type = 'button';
-          reset.style.marginLeft = '12px';
+          reset.className = 'oa-nav-btn oa-nav-btn--accent';
+          const resetLabel = (txt) => `<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M3 12a9 9 0 1 0 3-6.7L3 8"/><path d="M3 3v5h5"/></svg><span>${txt}</span>`;
+          reset.innerHTML = resetLabel('Reset to Ready');
           brand.append(reset);
           async function update() {
             try {
               const status = await (await fetch('/api/status',{cache:'no-store'})).json();
               reset.hidden = !(status.active && status.workflow === 'teleop' && status.state === 'running');
               reset.dataset.run = status.run_id;
-              if (!reset.disabled) reset.textContent = 'Reset to Ready';
+              if (!reset.disabled) reset.innerHTML = resetLabel('Reset to Ready');
             } catch { reset.hidden = true; }
             setTimeout(update, 1500);
           }
@@ -1413,13 +1492,13 @@ def create_openarm_workspace_app(
           reset.onclick = async () => {
             if (reset.disabled || reset.hidden) return;
             reset.disabled = true;
-            reset.textContent = 'Returning to Ready…';
+            reset.innerHTML = resetLabel('Returning to Ready…');
             try {
               const response = await fetch('/api/teleop/reset', {method:'POST',
                 headers:{'Content-Type':'application/json'},body:JSON.stringify({run_id:reset.dataset.run})});
               if (!response.ok) throw Error((await response.json()).error);
             } catch (error) { window.alert(error.message); }
-            finally { reset.disabled = false; reset.textContent = 'Reset to Ready'; }
+            finally { reset.disabled = false; reset.innerHTML = resetLabel('Reset to Ready'); }
           };
         });
         calibrationLink.observe(document.getElementById('root'), {childList:true,subtree:true});
