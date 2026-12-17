@@ -1204,11 +1204,73 @@ def create_openarm_workspace_app(
         index = cfg.asset_root / "index.html"
         link = r"""<script>
         (() => {
+          const EXTRA_AGENT_LABELS = new Set(['Agent 1', 'Agent 2', 'Agent 3', 'Agent 4']);
+          const EXTRA_AGENT_ROLES = new Set(['agent', 'agent_2', 'agent_3', 'agent_4']);
+          let showAllAgents = false;
           const tracked = new Map();
           const queue = [];
           let inFlight = 0;
           const MAX_IN_FLIGHT = 2;
-          const INTERVAL_MS = 160;
+          const INTERVAL_MS = 120;
+
+          function isRoleHidden(role) {
+            return !showAllAgents && EXTRA_AGENT_ROLES.has(role);
+          }
+
+          function applyAgentVisibility() {
+            const container = document.querySelector('section[aria-label="Camera views"]');
+            if (!container) return;
+            const grid = container.querySelector('.camera-previews');
+            if (!grid) return;
+            const cards = Array.from(grid.querySelectorAll('section.workspace-section.camera'));
+            let extraCount = 0;
+            let visibleCount = 0;
+            for (const card of cards) {
+              const label = card.getAttribute('aria-label') || '';
+              const isExtra = EXTRA_AGENT_LABELS.has(label);
+              if (isExtra) extraCount += 1;
+              const hide = isExtra && !showAllAgents;
+              card.style.display = hide ? 'none' : '';
+              if (!hide) visibleCount += 1;
+            }
+            if (extraCount > 0) {
+              grid.setAttribute('data-count', String(visibleCount));
+              let bar = container.querySelector('.openarm-cam-toggle-bar');
+              if (!bar) {
+                bar = document.createElement('div');
+                bar.className = 'openarm-cam-toggle-bar';
+                bar.style.cssText = 'display:flex;align-items:center;justify-content:flex-end;gap:10px;margin:0 0 8px 0;font-size:12px';
+                const hint = document.createElement('span');
+                hint.className = 'openarm-cam-toggle-hint';
+                hint.style.cssText = 'opacity:0.72';
+                const btn = document.createElement('button');
+                btn.type = 'button';
+                btn.className = 'openarm-cam-toggle-btn';
+                btn.style.cssText = 'padding:4px 10px;border-radius:6px;border:1px solid currentColor;background:transparent;color:inherit;cursor:pointer;font-size:12px;font-weight:500;opacity:0.9';
+                btn.addEventListener('click', () => {
+                  showAllAgents = !showAllAgents;
+                  applyAgentVisibility();
+                  if (showAllAgents) {
+                    for (const entry of tracked.values()) enqueue(entry);
+                  }
+                });
+                bar.append(hint, btn);
+                container.insertBefore(bar, grid);
+              }
+              const hint = bar.querySelector('.openarm-cam-toggle-hint');
+              const btn = bar.querySelector('.openarm-cam-toggle-btn');
+              if (hint) {
+                hint.textContent = showAllAgents
+                  ? `Showing all ${cards.length} cameras`
+                  : `Showing wrists + center view (all ${cards.length} cameras still record)`;
+              }
+              if (btn) {
+                btn.textContent = showAllAgents
+                  ? 'Center Agent view only'
+                  : `Show all Agent views (+${extraCount})`;
+              }
+            }
+          }
 
           function pump() {
             if (document.hidden) return;
@@ -1219,6 +1281,7 @@ def create_openarm_workspace_app(
                 continue;
               }
               entry.queued = false;
+              if (isRoleHidden(entry.role)) continue;
               entry.busy = true;
               inFlight += 1;
               fetch(`/api/camera/${encodeURIComponent(entry.role)}.jpg`, {cache: 'no-store'})
@@ -1235,9 +1298,9 @@ def create_openarm_workspace_app(
                 .finally(() => {
                   inFlight -= 1;
                   entry.busy = false;
-                  if (entry.img.isConnected) {
+                  if (entry.img.isConnected && !isRoleHidden(entry.role)) {
                     entry.timer = setTimeout(() => enqueue(entry), INTERVAL_MS);
-                  } else {
+                  } else if (!entry.img.isConnected) {
                     cleanup(entry.img);
                   }
                   pump();
@@ -1247,6 +1310,7 @@ def create_openarm_workspace_app(
 
           function enqueue(entry) {
             if (!entry.img.isConnected) { cleanup(entry.img); return; }
+            if (isRoleHidden(entry.role)) return;
             if (entry.busy || entry.queued) return;
             entry.queued = true;
             queue.push(entry);
@@ -1286,6 +1350,7 @@ def create_openarm_workspace_app(
             for (const img of Array.from(tracked.keys())) {
               if (!img.isConnected) cleanup(img);
             }
+            applyAgentVisibility();
           }
 
           document.addEventListener('visibilitychange', () => {
