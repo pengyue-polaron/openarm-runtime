@@ -1221,13 +1221,7 @@ def create_openarm_workspace_app(
         .oa-chip[aria-pressed="true"]{background:var(--background);border-color:var(--input);color:var(--foreground);box-shadow:0 1px 2px rgba(0,0,0,.06)}
         .oa-chip-dot{width:6px;height:6px;border-radius:999px;background:var(--muted-foreground);opacity:.38;transition:all .15s ease}
         .oa-chip[aria-pressed="true"] .oa-chip-dot{background:var(--online);opacity:1;box-shadow:0 0 0 2px var(--online-soft)}
-        .oa-rec-pill{display:inline-flex;align-items:center;gap:6px;padding:3px 10px;border-radius:999px;border:1px solid color-mix(in srgb,var(--online) 30%,var(--border));background:var(--online-soft);color:var(--foreground);font-size:11.5px;font-weight:600;font-variant-numeric:tabular-nums;white-space:nowrap;transition:all .15s ease}
-        .oa-rec-pill[data-mode="recording"]{border-color:color-mix(in srgb,var(--destructive) 45%,var(--border));background:var(--destructive-soft);color:var(--destructive)}
-        .oa-rec-pill[data-mode="busy"]{border-color:color-mix(in srgb,var(--warning) 45%,var(--border));background:color-mix(in srgb,var(--warning) 14%,transparent);color:var(--warning)}
-        .oa-rec-dot{width:7px;height:7px;border-radius:999px;background:var(--online);flex-shrink:0}
-        .oa-rec-pill[data-mode="recording"] .oa-rec-dot{background:var(--destructive);animation:oa-rec-pulse 1.1s ease-in-out infinite}
-        .oa-rec-pill[data-mode="busy"] .oa-rec-dot{background:var(--warning)}
-        @keyframes oa-rec-pulse{0%,100%{opacity:1;transform:scale(1)}50%{opacity:.35;transform:scale(.82)}}
+        .active-run-pill{display:none !important}
         .camera-previews .camera-frame{aspect-ratio:4/3;background:#0d0d10;border-radius:8px;overflow:hidden}
         .camera-previews .camera-frame img{width:100%;height:100%;object-fit:cover;display:block}
         .camera-previews.oa-focus-layout{grid-template-columns:minmax(0,1.85fr) minmax(0,0.9fr);grid-template-rows:auto auto;gap:12px;align-items:stretch}
@@ -1307,10 +1301,6 @@ def create_openarm_workspace_app(
                   </div>
                   <div class="oa-cam-group oa-chips" role="group" aria-label="Agent camera toggles"></div>
                 </div>
-                <span class="oa-rec-pill" data-mode="ready" title="All 7 cameras record at 30 fps regardless of preview visibility">
-                  <span class="oa-rec-dot"></span>
-                  <span class="oa-rec-text">7/7 Rec Ready</span>
-                </span>
               `;
               const chipsWrap = bar.querySelector('.oa-chips');
               for (const item of AGENT_CHIPS) {
@@ -1425,54 +1415,19 @@ def create_openarm_workspace_app(
 
           let latestStatus = null;
 
-          function fmtDuration(sec) {
-            const s = Math.max(0, Math.floor(sec || 0));
-            const h = Math.floor(s / 3600);
-            const m = Math.floor((s % 3600) / 60);
-            const r = s % 60;
-            const pad = n => String(n).padStart(2, '0');
-            return h > 0 ? `${pad(h)}:${pad(m)}:${pad(r)}` : `${pad(m)}:${pad(r)}`;
-          }
-
           function applySessionPolish() {
             const st = latestStatus;
             const isCollect = !!(st && st.active && st.workflow === 'collect');
             const phase = (st && st.input_phase) || '';
-            const state = (st && st.state) || '';
             const isRec = isCollect && phase === 'recording';
 
-            // 1. Update prominent live status pill in the camera bar
-            const pill = document.querySelector('.oa-rec-pill');
-            const pillText = pill && pill.querySelector('.oa-rec-text');
-            if (pill && pillText) {
-              if (isRec) {
-                const cap = (st.progress || []).find(p => p.id === 'capture');
-                const elapsed = cap && typeof cap.current === 'number' ? fmtDuration(cap.current) : '';
-                const fpsMatch = cap && cap.detail ? cap.detail.match(/(\d+(?:\.\d+)?\s*fps)/i) : null;
-                const parts = ['REC'];
-                if (elapsed) parts.push(elapsed);
-                if (fpsMatch) parts.push(fpsMatch[1]);
-                pill.dataset.mode = 'recording';
-                pillText.textContent = parts.join(' · ');
-              } else if (isCollect && (phase === 'saving' || state === 'stopping')) {
-                pill.dataset.mode = 'busy';
-                pillText.textContent = 'Saving & Parking…';
-              } else if (isCollect && (phase === 'resetting' || state === 'starting' || state === 'running')) {
-                pill.dataset.mode = 'busy';
-                pillText.textContent = phase === 'resetting' ? 'Resetting to Ready…' : 'Homing to Ready…';
-              } else {
-                pill.dataset.mode = 'ready';
-                pillText.textContent = '7/7 Rec Ready';
-              }
-            }
-
-            // 2. Merge Save episode + End session into one clear "Stop & Save" button while recording
+            // Merge Save episode + End session into one clear "Save & End" button while recording
             const primaryBtn = document.querySelector('.collection-primary');
             const footer = document.querySelector('.collection-footer');
             if (primaryBtn && isRec) {
               for (const node of primaryBtn.childNodes) {
-                if (node.nodeType === 3 && node.textContent.trim() === 'Save episode') {
-                  node.textContent = 'Stop & Save';
+                if (node.nodeType === 3 && (node.textContent.trim() === 'Save episode' || node.textContent.trim() === 'Stop & Save')) {
+                  node.textContent = 'Save & End';
                 }
               }
             }
