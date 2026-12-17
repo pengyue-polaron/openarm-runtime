@@ -5,7 +5,6 @@ from __future__ import annotations
 import logging
 import math
 import threading
-from collections import deque
 from collections.abc import Iterator
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import contextmanager
@@ -15,6 +14,7 @@ from typing import TYPE_CHECKING
 from embodied_ops import collection_export_lock
 
 from ..contracts import FEATURE_NAMES, NamedJointVector, SampleMetadata
+from .capture import CaptureWriter
 from .configuration import CollectionConfig
 from .export_queue import run_job
 from .live import LiveCollectionSource
@@ -85,67 +85,27 @@ def record_episode(
         samples = source.samples(
             camera_paced=all(s.fps == config.fps for s in config.recording_camera_streams)
         )
-        previous = {}
-        health = {
-            "max_state_action_skew_ns": 0,
-            "max_robot_camera_skew_ns": 0,
-            "max_camera_age_ns": 0,
-            "camera_sequence_gaps": dict.fromkeys(config.record_camera_roles, 0),
-        }
+        with CaptureWriter(sink) as writer:
 
-        def capture():
-            sample, now = next(samples)
-            validated = assembler.validate(sample, now_ns=now)
-            state_ns = sample.observation.metadata.monotonic_ns
-            health["max_state_action_skew_ns"] = max(
-                health["max_state_action_skew_ns"],
-                abs(state_ns - sample.action.metadata.monotonic_ns),
-            )
-            timestamps = [cam.metadata.monotonic_ns for cam in sample.cameras.values()]
-            for role, cam in sample.cameras.items():
-                seq = cam.metadata.source_sequence
-                if role in previous:
-                    health["camera_sequence_gaps"][role] += max(0, seq - previous[role] - 1)
-                previous[role] = seq
-            health["max_camera_age_ns"] = max(health["max_camera_age_ns"], now - min(timestamps))
-            health["max_robot_camera_skew_ns"] = max(
-                health["max_robot_camera_skew_ns"],
-                *(abs(state_ns - stamp) for stamp in timestamps),
-            )
-            return validated, now, {
-                "state_ns": state_ns,
-                "action_ns": sample.action.metadata.monotonic_ns,
-                "camera_ns": {r: c.metadata.monotonic_ns for r, c in sample.cameras.items()},
-                "camera_sequence": previous.copy(),
-            }
+            def capture():
+                sample, now = next(samples)
+                writer.submit(sample, assembler.validate(sample, now_ns=now), now)
 
-        def write(item):
-            validated, now, timing = item
-            sink.add_sample(validated, monotonic_ns=now, timing=timing)
-
-        def loop() -> None:
-            # The bridge returns owned images. Keep JPEG and disk work off
-            # the camera clock, with one ordered writer and bounded memory.
-            pending = deque()
-            with ThreadPoolExecutor(max_workers=1, thread_name_prefix="raw-jpeg") as writer:
+            def loop():
                 while not stop.is_set():
-                    while pending and (pending[0].done() or len(pending) >= 6):
-                        pending.popleft().result()
-                    pending.append(writer.submit(write, capture()))
-                for job in pending:
-                    job.result()
+                    capture()
 
-        write(capture())  # Confirm command, camera and sink before picking.
-        with ThreadPoolExecutor(max_workers=1) as worker:
-            recording = worker.submit(loop)
-            try:
-                yield sink.recording_dir
-            finally:
-                stop.set()
-        recording.result()
-        sink.set_episode_health(health)
+            capture()
+            writer.drain()  # Confirm source and sink before yielding.
+            with ThreadPoolExecutor(max_workers=1) as worker:
+                recording = worker.submit(loop)
+                try:
+                    yield sink.recording_dir
+                finally:
+                    stop.set()
+            recording.result()
         take = sink.commit()
-    if defer_export:
+    if defer_export or sink.long_take:
         return
     result = run_job(config, take)
     if result is None:

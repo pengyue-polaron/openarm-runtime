@@ -1078,6 +1078,10 @@ def create_openarm_workspace_app(
         from .calibration_dashboard import mount
 
         mount(web_app, active_auth)
+        if col_cfg is not None:
+            from . import slicer_dashboard
+
+            slicer_dashboard.mount(web_app, active_auth, col_cfg)
         # The packaged workspace has no custom tab API. Decorate only its authenticated
         # index response, leaving asset URLs, the React tab list and login page intact.
         index = cfg.asset_root / "index.html"
@@ -1086,18 +1090,50 @@ def create_openarm_workspace_app(
           const brand = document.querySelector('header.topbar .brand');
           if (!brand) return;
           calibrationLink.disconnect();
-          const link = document.createElement('a');
-          link.href = '/calibration';
-          link.textContent = 'Calibration';
-          link.style.cssText = 'margin-left:12px;font-size:13px;font-weight:500;color:inherit;text-decoration:underline;text-underline-offset:3px';
-          // Release the long-lived MJPEG requests before same-origin navigation.
-          link.addEventListener('click', event => {
-            if (event.ctrlKey || event.metaKey || event.shiftKey || event.altKey) return;
-            for (const image of document.querySelectorAll('img[src^="/camera/"]')) {
-              image.removeAttribute('src');
-            }
+          for (const name of ['Calibration','Slicer']) {
+            const link = document.createElement('a');
+            link.href = name==='Calibration' ? '/calibration' : '/slicer';
+            link.textContent = name;
+            link.style.cssText = 'margin-left:12px;font-size:13px;font-weight:500;color:inherit;text-decoration:underline;text-underline-offset:3px';
+            // Release the long-lived MJPEG requests before same-origin navigation.
+            link.addEventListener('click', event => {
+              if (event.ctrlKey || event.metaKey || event.shiftKey || event.altKey) return;
+              for (const image of document.querySelectorAll('img[src^="/camera/"]')) {
+                image.removeAttribute('src');
+              }
+            });
+            brand.append(link);
+          }
+          const mark = document.createElement('button');
+          mark.hidden=true;
+          brand.append(mark);
+          let active;
+          const update = async () => {
+            try {
+              const r=await fetch('/api/slicer/active',{cache:'no-store'});
+              active=(await r.json()).active;
+              mark.hidden=!active;
+              if (active) {
+                mark.textContent='Mark Segment (M) · '+active.fps+' fps · '+active.durable+' durable';
+                mark.title=JSON.stringify(active);
+              }
+            } catch { active=null; mark.hidden=true; }
+          };
+          setInterval(update,1500); update();
+          mark.onclick=async()=>{
+            if (!active || mark.disabled) return;
+            mark.disabled=true;
+            try {
+              const r=await fetch('/api/slicer/active/mark',{method:'POST',
+                headers:{'Content-Type':'application/json'},body:JSON.stringify({bag_id:active.bag_id})});
+              mark.textContent=r.ok?'Marked':'Mark failed';
+            } catch { mark.textContent='Mark failed'; }
+            finally { mark.disabled=false; }
+          };
+          document.addEventListener('keydown',e=>{
+            if (active && !e.repeat && !e.ctrlKey && !e.metaKey && !e.altKey &&
+                e.key.toLowerCase()==='m' && !e.target.closest('input,select,textarea,[contenteditable]')) mark.click();
           });
-          brand.append(link);
         });
         calibrationLink.observe(document.getElementById('root'), {childList:true,subtree:true});
         </script>"""

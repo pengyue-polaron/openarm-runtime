@@ -1,0 +1,7 @@
+{
+  "schema_version": 1,
+  "order": 10,
+  "id": "pour_beads",
+  "prompt": "Pour the beads from the white cup into the yellow cup.",
+  "distribution": "train"
+}

@@ -97,7 +97,7 @@ class L1OperatorPanelAdapter:
                     placeholder="place the fruit in the bowl",
                     help_text=(
                         "Select a tracked training prompt or type an exact new prompt. "
-                        "One experiment may contain episodes from multiple prompts."
+                        "Each dataset uses one exact prompt."
                     ),
                 ),
             ],

@@ -94,6 +94,7 @@ class Vl1sBimanualAssembler:
         self._max_side_skew_ns = int(max_side_skew_s * 1_000_000_000)
         self._latest: dict[str, TeleopStatePacket] = {}
         self._last_received: dict[str, int] = {}
+        self._missing = dict.fromkeys(SIDES, 0)
         self._last_emitted: dict[str, int] = {}
         self._output_sequence = 0
 
@@ -103,6 +104,8 @@ class Vl1sBimanualAssembler:
         previous = self._last_received.get(packet.side)
         if previous is not None and packet.source_sequence <= previous:
             raise ValueError(f"non-increasing VL1S sequence for {packet.side}")
+        if previous is not None:
+            self._missing[packet.side] += packet.source_sequence - previous - 1
         self._last_received[packet.side] = packet.source_sequence
         self._latest[packet.side] = packet
         if len(self._latest) != len(SIDES):
@@ -122,6 +125,10 @@ class Vl1sBimanualAssembler:
         metadata = SampleMetadata(
             source_sequence=self._output_sequence,
             monotonic_ns=max(left.monotonic_ns, right.monotonic_ns),
+            side_packets=tuple(
+                (p.side, p.source_sequence, p.monotonic_ns, self._missing[p.side])
+                for p in (left, right)
+            ),
         )
         names = feature_names_for_sides(SIDES)
         follower = NamedJointVector(

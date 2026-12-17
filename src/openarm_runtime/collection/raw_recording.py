@@ -1,17 +1,4 @@
-"""Fast, non-blocking raw episode recorder for OpenArm two-stage collection.
-
-Live teleoperation appends validated sensor samples and high-quality JPEG camera
-frames into a compact 3-file recording directory:
-
-    <data_root>/recordings/<experiment>/<bag_id>/
-        episode.json    # canonical manifest matching embodied_ops.export_queue
-        samples.jsonl   # per-frame joint/action/FT/scale + frame offsets
-        frames.bin      # sequential JPEG frame blobs (zero inode explosion)
-
-Operator ``Save`` flushes and atomically finalizes ``episode.json`` in <20 ms so
-the operator can immediately begin the next episode while ``IdleExportWorker``
-converts queued recordings to canonical LeRobot v3.0 offline.
-"""
+"""Ordered raw JPEG storage with durable frame and metadata watermarks."""
 
 from __future__ import annotations
 
@@ -21,6 +8,7 @@ import os
 import shutil
 import time
 from collections.abc import Iterator, Mapping
+from contextlib import ExitStack
 from pathlib import Path
 from typing import Any
 from uuid import uuid4
@@ -29,6 +17,7 @@ from embodied_ops import atomic_write_json, validate_experiment_name
 from embodied_ops.export_queue import MANIFEST_NAME, recordings_root, sync_path
 
 from .configuration import CollectionConfig
+from .raw_index import OFFSET, exclusive, iter_rows, publish, read_blob, recover_recording
 from .schema import ValidatedSample, normalize_task
 
 RAW_CAPTURE_CONTRACT = "openarm_raw_recording_v1"
@@ -97,8 +86,9 @@ class RawEpisodeRecorder:
         self.task = normalize_task(task)
         self.bag_id = bag_id or uuid4().hex
         self.jpeg_quality = int(jpeg_quality)
-        self._preserve_on_error = preserve_on_error
-        self._automatic_export = automatic_export
+        self.long_take = config.recording_mode == "long_take"
+        self._preserve_on_error = preserve_on_error or self.long_take
+        self._automatic_export = automatic_export and not self.long_take
         self.data_root = config.dataset_root.parent
         self.recording_dir = recordings_root(self.data_root) / self.experiment / self.bag_id
         self._samples_fp: Any = None
@@ -107,17 +97,30 @@ class RawEpisodeRecorder:
         self._sampled_frames = 0
         self._start_ns = 0
         self._episode_health: dict[str, Any] | None = None
+        self.durable_frames = 0
+        self._last_ns = 0
+        self._stack = ExitStack()
         self._committed = False
         self._discarded = False
 
     def __enter__(self) -> RawEpisodeRecorder:
         self.recording_dir.mkdir(parents=True, exist_ok=False)
-        self._start_ns = time.time_ns()
-        self._write_manifest(status="recording", disposition="pending", end_ns=None)
-        self._samples_fp = (self.recording_dir / SAMPLES_FILENAME).open(
-            "w", encoding="utf-8", buffering=65536
-        )
-        self._frames_fp = (self.recording_dir / FRAMES_FILENAME).open("wb", buffering=262144)
+        with ExitStack() as stack:
+            stack.enter_context(exclusive(self.recording_dir))
+            self._start_ns = time.time_ns()
+            self._last_sync = time.monotonic()
+            self._samples_fp = stack.enter_context(
+                (self.recording_dir / SAMPLES_FILENAME).open("wb", buffering=65536)
+            )
+            self._frames_fp = stack.enter_context(
+                (self.recording_dir / FRAMES_FILENAME).open("wb", buffering=262144)
+            )
+            self._index = stack.enter_context((self.recording_dir / "samples.idx").open("wb"))
+            (self.recording_dir / "events.jsonl").touch()
+            self._write_manifest(status="recording", disposition="pending", end_ns=None)
+            sync_path(self.recording_dir.parent)
+            sync_path(self.recording_dir.parent.parent)
+            self._stack = stack.pop_all()
         return self
 
     def add_sample(
@@ -162,21 +165,40 @@ class RawEpisodeRecorder:
             row["scale_tared"] = bool(sample.scale_tared)
             row["scale_net"] = bool(sample.scale_net)
 
-        self._samples_fp.write(json.dumps(row, separators=(",", ":"), allow_nan=False) + "\n")
+        payload = (json.dumps(row, separators=(",", ":"), allow_nan=False) + "\n").encode()
+        self._index.write(OFFSET.pack(self._samples_fp.tell()))
+        self._samples_fp.write(payload)
+        self._last_ns = row["t_ns"]
         self._sampled_frames += 1
+        self._complete_bytes = (self._frames_offset, self._samples_fp.tell())
+        if time.monotonic() - self._last_sync >= self.config.checkpoint_interval_s:
+            self.checkpoint()
+
+    @property
+    def written_frames(self):
+        return self._sampled_frames
+
+    def checkpoint(self):
+        if not self._sampled_frames:
+            return
+        for fp in (self._frames_fp, self._samples_fp, self._index):
+            fp.flush()
+            os.fsync(fp.fileno())
+        sync_path(self.recording_dir / "events.jsonl")
+        publish(
+            self.recording_dir / "checkpoint.json",
+            {
+                "durable_frames": self._sampled_frames,
+                "frames_bytes": self._complete_bytes[0],
+                "samples_bytes": self._complete_bytes[1],
+                "last_monotonic_ns": self._last_ns,
+            },
+        )
+        self.durable_frames = self._sampled_frames
+        self._last_sync = time.monotonic()
 
     def set_episode_health(self, health: Mapping[str, Any]) -> None:
         self._episode_health = json.loads(json.dumps(dict(health), allow_nan=False))
-
-    def _close_streams(self, *, fsync: bool) -> None:
-        for fp in (self._samples_fp, self._frames_fp):
-            if fp is not None:
-                fp.flush()
-                if fsync:
-                    os.fsync(fp.fileno())
-                fp.close()
-        self._samples_fp = None
-        self._frames_fp = None
 
     def _write_manifest(
         self,
@@ -194,6 +216,7 @@ class RawEpisodeRecorder:
         payload: dict[str, Any] = {
             "bag_id": self.bag_id,
             "capture_contract": RAW_CAPTURE_CONTRACT,
+            "recording_mode": self.config.recording_mode,
             "experiment": self.experiment,
             "task": self.task,
             "status": status,
@@ -224,7 +247,7 @@ class RawEpisodeRecorder:
             raise RuntimeError("cannot commit a discarded raw episode")
         if self._sampled_frames <= 0:
             raise ValueError("an episode must contain at least one frame")
-        self._close_streams(fsync=True)
+        self.checkpoint()
         end_ns = max(time.time_ns(), self._start_ns + 1)
         self._write_manifest(status="finalized", disposition="save", end_ns=end_ns)
         self._committed = True
@@ -233,44 +256,45 @@ class RawEpisodeRecorder:
     def discard(self) -> None:
         if self._committed or self._discarded:
             return
-        self._close_streams(fsync=False)
+        if self.long_take and self._sampled_frames:
+            self.interrupt()
+            return
         self._discarded = True
         shutil.rmtree(self.recording_dir, ignore_errors=True)
 
-    def __exit__(self, exc_type, exc, traceback) -> None:
+    def interrupt(self):
         if self._committed or self._discarded:
             return
-        if exc_type is not None and self._preserve_on_error and self._sampled_frames:
-            # Retain validated frames for inspection without queuing a partial episode.
-            self._close_streams(fsync=True)
-            self._write_manifest(status="incomplete", disposition="review", end_ns=time.time_ns())
-            if exc is not None:
-                exc.add_note(f"Incomplete raw recording retained at {self.recording_dir}")
-            return
-        self.discard()
+        self.checkpoint()
+        self._write_manifest(status="incomplete", disposition="review", end_ns=time.time_ns())
+        self._committed = True
+
+    def __exit__(self, exc_type, exc, traceback):
+        try:
+            if not self._committed and not self._discarded:
+                if self._preserve_on_error and (self._sampled_frames or self.long_take):
+                    self.interrupt()
+                else:
+                    self.discard()
+        except OSError as error:
+            if exc is None:
+                raise
+            exc.add_note(f"Checkpoint unavailable: {error}. Recover {self.recording_dir}")
+        finally:
+            self._stack.close()
+            self._frames_fp = self._samples_fp = None
 
 
-def iter_raw_samples(recording_dir: Path) -> Iterator[ValidatedSample]:
-    """Stream ``ValidatedSample`` objects from a finalized raw recording directory."""
-    samples_path = Path(recording_dir) / SAMPLES_FILENAME
-    frames_path = Path(recording_dir) / FRAMES_FILENAME
-    with (
-        samples_path.open("r", encoding="utf-8") as samples_fp,
-        frames_path.open("rb") as frames_fp,
-    ):
-        for line in samples_fp:
-            line = line.strip()
-            if not line:
-                continue
-            row = json.loads(line)
-            images: dict[str, Any] = {}
-            for key, span in row["images"].items():
-                offset, length, _h, _w = span
-                frames_fp.seek(int(offset))
-                blob = frames_fp.read(int(length))
-                if len(blob) != int(length):
-                    raise ValueError(f"truncated raw frame blob in {frames_path} at {offset}")
-                images[key] = _decode_rgb_jpeg(blob)
+def iter_raw_samples(
+    recording_dir: Path, start_frame=0, end_frame=None, index=None
+) -> Iterator[ValidatedSample]:
+    """Seek to a half-open sample range without decoding preceding images."""
+    with (Path(recording_dir) / FRAMES_FILENAME).open("rb") as frames_fp:
+        for row in iter_rows(recording_dir, start_frame, end_frame, index):
+            images = {
+                key: _decode_rgb_jpeg(read_blob(frames_fp, span))
+                for key, span in row["images"].items()
+            }
             yield ValidatedSample(
                 state=tuple(float(v) for v in row["state"]),
                 action=tuple(float(v) for v in row["action"]),
@@ -294,4 +318,5 @@ __all__ = [
     "SAMPLES_FILENAME",
     "RawEpisodeRecorder",
     "iter_raw_samples",
+    "recover_recording",
 ]

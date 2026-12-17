@@ -67,6 +67,8 @@ class CollectionConfig:
     system_config_sha256: str
     record_ft: bool = True
     record_scale: bool = True
+    recording_mode: str = "episode"
+    checkpoint_interval_s: float = 2.0
 
     @property
     def feature_names(self) -> tuple[str, ...]:
@@ -140,7 +142,7 @@ def load_collection_config(path: Path) -> CollectionConfig:
         "teleoperation_sides",
         "record_camera_roles",
     }
-    optional_keys = {"record_ft", "record_scale"}
+    optional_keys = {"record_ft", "record_scale", "recording_mode", "checkpoint_interval_s"}
     missing = sorted(keys - set(root))
     extra = sorted(set(root) - (keys | optional_keys))
     if missing or extra:
@@ -269,7 +271,14 @@ def load_collection_config(path: Path) -> CollectionConfig:
             minimum=0,
         ),
     )
+    mode = root.get("recording_mode", "episode")
+    if mode not in ("episode", "long_take"):
+        raise ConfigError("recording_mode must be episode or long_take")
     return CollectionConfig(
+        recording_mode=mode,
+        checkpoint_interval_s=_positive_number(
+            root.get("checkpoint_interval_s", 2.0), "checkpoint_interval_s"
+        ),
         path=resolved,
         repo_root=repo_root,
         schema_version=schema_version,

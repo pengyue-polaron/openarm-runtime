@@ -1,0 +1,7 @@
+{
+  "schema_version": 1,
+  "order": 10,
+  "id": "hang_teal_mug",
+  "prompt": "Hang the teal mug by its handle on the wooden mug tree.",
+  "distribution": "train"
+}

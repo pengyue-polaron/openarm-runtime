@@ -345,11 +345,14 @@ class SampleAssembler:
         metadata = {role: camera.metadata for role, camera in sample.cameras.items()}
         self._camera_validator.validate(metadata, now_ns=now_ns)
         max_robot_camera_skew_ns = int(self._config.max_robot_camera_skew_s * 1_000_000_000)
+        state_times = [ts for _, _, ts, _ in sample.observation.metadata.side_packets] or [
+            sample.observation.metadata.monotonic_ns
+        ]
         camera, actual_skew_ns = max(
             (
                 (
                     camera,
-                    abs(camera.monotonic_ns - sample.observation.metadata.monotonic_ns),
+                    max(abs(camera.monotonic_ns - t) for t in state_times),
                 )
                 for camera in metadata.values()
             ),

@@ -13,11 +13,18 @@ from typing import Any, Protocol
 from embodied_ops import atomic_write_text
 from embodied_ops.datasets import (
     AtomicLeRobotEpisode,
-    EpisodeDatasetBackend as DatasetBackend,
-    copy_dataset_snapshot,
-    non_negative_json_int as _non_negative_int,
-    read_json_object as read_json,
     validate_no_transaction_leftovers,
+)
+from embodied_ops.datasets import (
+    EpisodeDatasetBackend as DatasetBackend,
+)
+from embodied_ops.datasets import (
+    non_negative_json_int as _non_negative_int,
+)
+from embodied_ops.datasets import (
+    read_json_object as read_json,
+)
+from embodied_ops.datasets import (
     validate_real_dataset_tree as _validate_real_dataset_tree,
 )
 
@@ -141,6 +148,33 @@ def _lerobot_dataset_type() -> type:
     return LeRobotDataset
 
 
+def write_dataset_provenance(
+    staging: Path,
+    info: dict[str, Any],
+    *,
+    identity: DirectDatasetIdentity,
+    task: str,
+    provenance: Mapping[str, Any],
+) -> int:
+    """Publish the same dataset identity for single episodes and segment batches."""
+    total_episodes = _non_negative_int(info, "total_episodes")
+    total_frames = _non_negative_int(info, "total_frames")
+    payload = {
+        **provenance,
+        "dataset_schema": DATASET_SCHEMA,
+        "repo_id": identity.repo_id,
+        "experiment": identity.experiment,
+        "task": task,
+        "total_episodes": total_episodes,
+        "total_frames": total_frames,
+    }
+    atomic_write_text(
+        staging / PROVENANCE_PATH,
+        json.dumps(payload, indent=2, sort_keys=True) + "\n",
+    )
+    return total_episodes
+
+
 class DirectLeRobotEpisode:
     """Append one episode through a hidden sibling snapshot and atomic rename."""
 
@@ -212,20 +246,8 @@ class DirectLeRobotEpisode:
         return state.total_episodes
 
     def _write_metadata(self, staging: Path, info: dict[str, Any]) -> None:
-        total_episodes = _non_negative_int(info, "total_episodes")
-        total_frames = _non_negative_int(info, "total_frames")
-        payload = {
-            **self.provenance,
-            "dataset_schema": DATASET_SCHEMA,
-            "repo_id": self.identity.repo_id,
-            "experiment": self.identity.experiment,
-            "task": self.task,
-            "total_episodes": total_episodes,
-            "total_frames": total_frames,
-        }
-        atomic_write_text(
-            staging / PROVENANCE_PATH,
-            json.dumps(payload, indent=2, sort_keys=True) + "\n",
+        total_episodes = write_dataset_provenance(
+            staging, info, identity=self.identity, task=self.task, provenance=self.provenance
         )
         if self._episode_health is not None:
             health_path = staging / SYNC_HEALTH_PATH

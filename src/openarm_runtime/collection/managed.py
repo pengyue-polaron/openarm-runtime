@@ -5,7 +5,7 @@ from __future__ import annotations
 import select
 import sys
 import time
-from collections.abc import Callable, Iterable
+from collections.abc import Callable
 from typing import Protocol
 
 from embodied_ops import (
@@ -21,12 +21,14 @@ from embodied_ops import (
     normalize_collection_start,
     normalize_episode_decision,
 )
+from embodied_ops.export_queue import load_recording_manifest
 from embodied_ops.operator_panel import announce_input, announce_progress
 
 from .. import console
 from ..camera_service import CameraServiceController
-from ..cameras import CameraSetValidator
+from ..cameras import CameraContractError, CameraSetValidator
 from ..teleoperation import ManagedOpenArmRuntime, TeleopStateReceiver
+from .capture import CaptureWriter
 from .configuration import CollectionConfig
 from .dataset import (
     identity_from_config,
@@ -37,8 +39,12 @@ from .export_queue import pending_exports, run_job
 from .interaction import L1_COLLECTION_INTERACTION
 from .orchestration import EpisodeResult
 from .raw_recording import RawEpisodeRecorder
-from .schema import CameraSample, CollectionSample, SampleAssembler, normalize_task
-from embodied_ops.export_queue import load_recording_manifest
+from .schema import (
+    CameraSample,
+    CollectionContractError,
+    SampleAssembler,
+    normalize_task,
+)
 
 
 class RuntimeSession(Protocol):
@@ -85,7 +91,7 @@ def collect_managed_session(
         for item in results
         if item.decision is EpisodeDecision.SAVE and item.dataset_root is not None
     ]
-    if saved_takes and sys.stdin.isatty():
+    if config.recording_mode == "episode" and saved_takes and sys.stdin.isatty():
         console.step(f"Exporting {len(saved_takes)} saved raw take(s) to LeRobot v3")
         for take in saved_takes:
             run_job(config, take)
@@ -104,24 +110,13 @@ def _collect_managed_session_locked(
     task = normalize_task(task)
     identity = identity_from_config(config, experiment)
     provenance = provenance_from_config(config)
-    console.step("Validating the atomic dataset destination")
-    existing = inspect_direct_dataset(
-        identity,
-        expected_task=task,
-        expected_provenance=provenance,
-    )
-    queued_for_experiment = 0
-    for path in pending_exports(config):
-        if path.parent.name != experiment:
-            continue
-        manifest = load_recording_manifest(path)
-        if manifest is not None and manifest.get("task") not in (None, task):
-            raise ValueError(
-                f"experiment '{experiment}' already has pending raw takes for task "
-                f"{manifest.get('task')!r} (requested {task!r}); use a new experiment name"
-            )
-        queued_for_experiment += 1
-    episode_index = existing.total_episodes + queued_for_experiment
+    long_take = config.recording_mode == "long_take"
+    if long_take:
+        # A previous export failure must not prevent acquisition.
+        episode_index = 0
+    else:
+        episode_index = _next_episode(config, experiment, task, identity, provenance)
+
     announce_collection_session(
         experiment=experiment,
         task=task,
@@ -174,11 +169,14 @@ def _collect_managed_session_locked(
                     config=config,
                     experiment=experiment,
                     task=task,
+                    preserve_on_error=True,
+                    automatic_export=not long_take,
                 )
                 console.step("Preparing raw episode recording")
                 with sink:
                     capture = _record_interactive_episode(
-                        samples=source.samples(),
+                        samples=source,
+                        require_running=runtimes.require_running,
                         assembler=SampleAssembler(config),
                         sink=sink,
                         task=task,
@@ -188,25 +186,28 @@ def _collect_managed_session_locked(
                         leading_stillness=config.leading_stillness,
                     )
                     decision = capture.decision
-                    if config.reset_policy.required_after(decision):
-                        runtimes.adjust_position(receiver)
-                        console.success("Robot is at Reset position; finalizing the raw take")
                     result = _complete_interactive_episode(
                         sink,
                         captured_frames=capture.sampled_frames,
                         decision=decision,
                     )
+                if config.reset_policy.required_after(result.decision):
+                    runtimes.adjust_position(receiver)
                 _report_episode_result(result, episode_index=episode_index)
                 if result.decision is EpisodeDecision.SAVE:
                     announce_progress(
                         "raw-saved",
                         "Raw recording saved",
-                        None,
+                        result.frame_count,
                         None,
                         phase="saved",
                         detail=(
                             f"Saved raw take ({result.frame_count} frames) · "
-                            "queued for background LeRobot export"
+                            + (
+                                "ready for Slicer"
+                                if long_take
+                                else "queued for background LeRobot export"
+                            )
                         ),
                         force=True,
                     )
@@ -239,14 +240,20 @@ def _complete_interactive_episode(
             decision = EpisodeDecision.DISCARD
         return EpisodeResult(decision, 0, None)
     if decision is EpisodeDecision.SAVE:
-        console.step(f"Finalizing raw take ({captured_frames} frames) and queueing LeRobot export")
+        console.step(f"Finalizing raw take ({captured_frames} frames)")
         return EpisodeResult(decision, captured_frames, sink.commit())
+    if sink.long_take:
+        sink.interrupt()
+        console.warning(f"Interrupted take retained for review at {sink.recording_dir}")
+        return EpisodeResult(decision, captured_frames, sink.recording_dir)
     console.step(f"Discarding {captured_frames} captured frames")
     sink.discard()
     return EpisodeResult(decision, captured_frames, None)
 
 
 def _report_episode_result(result: EpisodeResult, *, episode_index: int) -> None:
+    if result.dataset_root is not None and result.decision is not EpisodeDecision.SAVE:
+        return  # The shared discard message assumes the staging directory was removed.
     announce_episode_outcome(
         episode_index=episode_index,
         decision=result.decision,
@@ -273,8 +280,8 @@ def _wait_for_episode_start(
     if read_command is None:
         read_command = _poll_stdin_line
     console.step(L1_COLLECTION_INTERACTION.start_notice(episode_index))
+    announce_input(L1_COLLECTION_INTERACTION.start_action_ids, phase="ready")
     while True:
-        announce_input(L1_COLLECTION_INTERACTION.start_action_ids)
         require_runtime()
         command = read_command()
         if command is None:
@@ -283,15 +290,18 @@ def _wait_for_episode_start(
         command = command.strip().lower()
         if command in {"r", "reset"}:
             reset_position()
+            announce_input(L1_COLLECTION_INTERACTION.start_action_ids, phase="ready")
             console.step(L1_COLLECTION_INTERACTION.start_notice(episode_index))
             continue
         try:
             decision = normalize_collection_start(command)
         except ValueError:
+            announce_input(L1_COLLECTION_INTERACTION.start_action_ids, phase="ready")
             console.warning("Press Enter to start, enter r to reset, or enter q to quit")
             continue
         if decision is EpisodeDecision.QUIT:
             return False
+        announce_input((), phase="preparing")
         console.success("Operator confirmed the episode start pose")
         return True
 
@@ -309,7 +319,9 @@ def reset_managed_teleoperation(config: CollectionConfig) -> None:
 
 def _record_interactive_episode(
     *,
-    samples: Iterable[tuple[CollectionSample, int]],
+    samples,
+    read_command: Callable[[], str | None] | None = None,
+    require_running: Callable[[], None] | None = None,
     assembler: SampleAssembler,
     sink: RawEpisodeRecorder,
     task: str,
@@ -320,114 +332,100 @@ def _record_interactive_episode(
 ) -> EpisodeCaptureReport:
     """Record raw samples until the operator explicitly saves, discards, or quits."""
 
-    del task, target_fps
-    console.warning(L1_COLLECTION_INTERACTION.recording_notice(episode_index))
-    announce_input(L1_COLLECTION_INTERACTION.recording_action_ids, phase="recording")
-    status = console.LiveStatusLine()
-    started = time.monotonic()
-    motion_frames = 0
-    sampled = 0
-    cam_skews_ms: list[float] = []
-    robot_cam_skews_ms: list[float] = []
-    decision: EpisodeDecision | None = None
-    trimmer = LeadingStillnessTrimmer[None](leading_stillness)
-    announce_progress(
-        "collection",
-        "Recording episode",
-        episode_index,
-        None,
-        phase="recording",
-        detail=f"minimum {minimum_fps:.2f} FPS",
-        force=True,
+    from .live import LiveCollectionSource
+
+    del task
+    console.warning(
+        "Recording long take · Enter saves · q stops and retains the take for review"
+        if sink.long_take
+        else L1_COLLECTION_INTERACTION.recording_notice(episode_index)
     )
-    announce_progress("capture", "Elapsed", 0, None, phase="recording", force=True)
+    actions = ("save",) if sink.long_take else L1_COLLECTION_INTERACTION.recording_action_ids
+    announce_input(actions, phase="recording")
+    trimmer = LeadingStillnessTrimmer[None](leading_stillness)
+    announce_progress("collection", "Recording", episode_index, None, phase="recording", force=True)
+    status = console.LiveStatusLine()
+    decision = None
     try:
-        for sample, now_ns in samples:
-            command = _poll_stdin_line()
-            if command is not None:
+        with CaptureWriter(sink) as writer:
+
+            def timeout(error):
+                if require_running:
+                    require_running()
+                writer.reject(error)
+
+            if isinstance(samples, LiveCollectionSource):
+                samples = samples.samples(
+                    camera_paced=all(
+                        s.fps == target_fps for s in sink.config.recording_camera_streams
+                    ),
+                    on_camera_timeout=timeout if sink.long_take else None,
+                )
+            for sample, now_ns in samples:
+                if require_running:
+                    require_running()
+                command = (read_command or _poll_stdin_line)()
+                if command is not None:
+                    try:
+                        decision = normalize_episode_decision(command)
+                    except ValueError:
+                        announce_input(actions, phase="recording")
+                    else:
+                        announce_input((), phase="saving")
+                        break
                 try:
-                    decision = normalize_episode_decision(command)
-                except ValueError:
-                    console.warning("Press Enter to save, enter d to discard, or enter q to quit")
-                    announce_input(L1_COLLECTION_INTERACTION.recording_action_ids, phase="recording")
-                else:
-                    break
-            validated = assembler.validate(sample, now_ns=now_ns)
-            sampled += 1
-            cam_ts = [cam.metadata.monotonic_ns for cam in sample.cameras.values()]
-            if cam_ts:
-                cam_skews_ms.append((max(cam_ts) - min(cam_ts)) / 1_000_000.0)
-                obs_ns = sample.observation.metadata.monotonic_ns
-                robot_cam_skews_ms.append(max(abs(ts - obs_ns) for ts in cam_ts) / 1_000_000.0)
-            sink.add_sample(validated, monotonic_ns=now_ns)
-            motion_frames += len(trimmer.push(None, validated.action))
-            elapsed_now = int(time.monotonic() - started)
-            phase = "recording" if trimmer.result.started else "waiting for motion"
-            status.update(f"{phase.title()} · raw {sampled} · active {motion_frames}")
-            announce_progress(
-                "capture",
-                "Elapsed",
-                elapsed_now,
-                None,
-                phase="recording",
-                detail=f"{sampled} raw frames",
-            )
+                    validated = assembler.validate(sample, now_ns=now_ns)
+                except (CameraContractError, CollectionContractError, RuntimeError) as error:
+                    if not sink.long_take or not any(
+                        s in str(error)
+                        for s in (
+                            "stale",
+                            "skew",
+                            "not synchronized",
+                            "did not increase",
+                            "in the future",
+                        )
+                    ):
+                        raise
+                    writer.reject(error)
+                    continue
+                writer.submit(sample, validated, now_ns)
+                trimmer.push(None, validated.action)
+                info = writer.progress()
+                if info:
+                    detail = (
+                        f"{info['fps']:.1f} fps · {writer.n} acquired · {info['durable']} durable · "
+                        f"queue {info['queue']} · {info['free_gb']} GB free · "
+                        + " ".join(f"{r}={n}" for r, n in info["gaps"].items())
+                    )
+                    status.update(detail)
+                    announce_progress(
+                        "capture",
+                        "Elapsed",
+                        int(info["elapsed_s"]),
+                        None,
+                        phase="recording",
+                        detail=detail,
+                    )
+            elapsed = time.monotonic() - writer.started
+            fps = writer.n / elapsed if elapsed else 0.0
+            writer.health.update(effective_fps=round(fps, 3), low_fps=fps < minimum_fps)
     finally:
         status.close()
-    elapsed_s = time.monotonic() - started
-    effective_fps = sampled / elapsed_s if elapsed_s > 0 else 0.0
     if decision is None:
         raise RuntimeError("live sample stream ended before an operator decision")
-    announce_progress(
-        "collection",
-        "Recording episode",
-        episode_index,
-        None,
-        phase="complete" if decision is EpisodeDecision.SAVE else decision.value,
-        detail=f"{effective_fps:.2f} FPS · {sampled} raw frames",
-        force=True,
-    )
     report = EpisodeCaptureReport(
-        episode_index=episode_index,
-        sampled_frames=sampled,
-        stored_frames=motion_frames,
-        trimmed_frames=trimmer.result.trimmed_frames,
-        elapsed_s=elapsed_s,
-        effective_fps=effective_fps,
-        decision=decision,
+        episode_index,
+        writer.n,
+        trimmer.result.emitted_frames,
+        trimmer.result.trimmed_frames,
+        elapsed,
+        fps,
+        decision,
     )
-    if cam_skews_ms:
-        sorted_cam = sorted(cam_skews_ms)
-        sorted_rc = sorted(robot_cam_skews_ms)
-        p50_cam = sorted_cam[len(sorted_cam) // 2]
-        p95_cam = sorted_cam[min(len(sorted_cam) - 1, round(0.95 * (len(sorted_cam) - 1)))]
-        max_cam = sorted_cam[-1]
-        p95_rc = sorted_rc[min(len(sorted_rc) - 1, round(0.95 * (len(sorted_rc) - 1)))]
-        max_rc = sorted_rc[-1]
-        console.step(
-            f"Sync health · cam skew p50={p50_cam:.2f}ms p95={p95_cam:.2f}ms max={max_cam:.2f}ms "
-            f"· robot-cam p95={p95_rc:.2f}ms max={max_rc:.2f}ms"
-        )
-        set_health = getattr(sink, "set_episode_health", None)
-        if callable(set_health):
-            set_health(
-                {
-                    "sampled_frames": sampled,
-                    "stored_frames": motion_frames,
-                    "effective_fps": round(effective_fps, 2),
-                    "cam_skew_p50_ms": round(p50_cam, 3),
-                    "cam_skew_p95_ms": round(p95_cam, 3),
-                    "cam_skew_max_ms": round(max_cam, 3),
-                    "robot_cam_skew_p95_ms": round(p95_rc, 3),
-                    "robot_cam_skew_max_ms": round(max_rc, 3),
-                }
-            )
     announce_episode_capture(report)
-    if sampled > 0 and effective_fps < minimum_fps:
-        raise RuntimeError(
-            f"capture rate {effective_fps:.2f} FPS is below the tracked "
-            f"minimum {minimum_fps:.2f} FPS"
-        )
+    if writer.n and fps < minimum_fps and not sink.long_take:
+        raise RuntimeError(f"capture rate {fps:.2f} FPS is below {minimum_fps:.2f} FPS")
     return report
 
 
@@ -459,3 +457,23 @@ def _preflight_cameras(cameras: CameraCaptureSource, config: CollectionConfig) -
             {role: sample.metadata for role, sample in samples.items()},
             now_ns=time.monotonic_ns(),
         )
+
+
+def _next_episode(config, experiment, task, identity, provenance):
+    existing = inspect_direct_dataset(
+        identity,
+        expected_task=task,
+        expected_provenance=provenance,
+    )
+    queued_for_experiment = 0
+    for path in pending_exports(config):
+        if path.parent.name != experiment:
+            continue
+        manifest = load_recording_manifest(path)
+        if manifest is not None and manifest.get("task") not in (None, task):
+            raise ValueError(
+                f"experiment '{experiment}' already has pending raw takes for task "
+                f"{manifest.get('task')!r} (requested {task!r}); use a new experiment name"
+            )
+        queued_for_experiment += 1
+    return existing.total_episodes + queued_for_experiment

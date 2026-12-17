@@ -1,0 +1,7 @@
+{
+  "schema_version": 1,
+  "order": 10,
+  "id": "insert_tube",
+  "prompt": "Insert the tube into the matching hole in the rack.",
+  "distribution": "train"
+}

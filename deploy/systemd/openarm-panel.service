@@ -9,12 +9,13 @@ User=@USER@
 Group=@GROUP@
 WorkingDirectory=@REPO_DIR@
 Environment=PYTHONUNBUFFERED=1
+Environment=OPENARM_NO_SUDO=1
 Environment=MUJOCO_GL=egl
 Environment=OPENARM_INFER_SSH_HOST=@INFER_HOST@
 Environment=PATH=@HOME@/.local/bin:/usr/local/bin:/usr/bin:/bin
 LimitRTPRIO=90
 LimitMEMLOCK=infinity
-ExecStart=@REPO_DIR@/.venv/bin/python -m openarm_runtime.cli panel
+ExecStart=@REPO_DIR@/.venv/bin/python -m openarm_runtime.cli panel --config @REPO_DIR@/configs/collection/g3vla_long_7cam.toml
 KillMode=mixed
 SendSIGKILL=no
 Restart=on-failure

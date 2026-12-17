@@ -53,7 +53,7 @@ build-backend = "setuptools.build_meta"
 where = ["src"]
 
 [tool.setuptools.package-data]
-openarm_runtime = ["py.typed", "calibration.html"]
+openarm_runtime = ["py.typed", "calibration.html", "slicer.html"]
 
 [tool.uv.sources]
 torch = { index = "pytorch-cpu" }

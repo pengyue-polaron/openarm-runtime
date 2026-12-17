@@ -121,14 +121,23 @@ class LiveCollectionSource:
             raise RuntimeError("live collection source is not open")
         return self._camera_source
 
-    def samples(self, *, camera_paced: bool = False) -> Iterator[tuple[CollectionSample, int]]:
+    def samples(
+        self, *, camera_paced: bool = False, on_camera_timeout=None
+    ) -> Iterator[tuple[CollectionSample, int]]:
         if self._stack is None:
             raise RuntimeError("live collection source is not open")
         timeout_s = self._config.max_sample_age_s
         period_ns = round(1_000_000_000 / self._config.fps)
         next_tick = time.monotonic_ns()
         while True:
-            available = self._camera_source.capture(timeout_s=timeout_s)
+            try:
+                available = self._camera_source.capture(timeout_s=timeout_s)
+            except TimeoutError as error:
+                # Only retry a complete IPC exchange. A partial socket read loses framing.
+                if on_camera_timeout is None or "no synchronized frame set" not in str(error):
+                    raise
+                on_camera_timeout(error)
+                continue
             try:
                 cameras = {role: available[role] for role in self._config.record_camera_roles}
             except KeyError as exc:

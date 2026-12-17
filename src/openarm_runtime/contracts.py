@@ -40,6 +40,8 @@ class RobotDescription:
 class SampleMetadata:
     source_sequence: int
     monotonic_ns: int
+    # (side, original sequence, timestamp, cumulative missing packets)
+    side_packets: tuple[tuple[str, int, int, int], ...] = ()
 
     def __post_init__(self) -> None:
         if (
