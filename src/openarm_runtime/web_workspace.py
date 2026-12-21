@@ -1152,6 +1152,7 @@ def create_openarm_workspace_app(
         import aiohttp
 
         from .calibration_dashboard import mount
+        from .scene_align import mount_scene_align
 
         mount(web_app, active_auth)
         if col_cfg is not None:
@@ -1172,15 +1173,21 @@ def create_openarm_workspace_app(
 
         web_app.on_cleanup.append(_close_snapshot_client)
 
+        def _snapshot_session() -> aiohttp.ClientSession:
+            sess = snapshot_client.get("session")
+            if sess is None or sess.closed:
+                sess = aiohttp.ClientSession(timeout=aiohttp.ClientTimeout(total=2.0))
+                snapshot_client["session"] = sess
+            return sess
+
+        mount_scene_align(web_app, active_auth, adapter.repo_root, snapshot_urls, _snapshot_session)
+
         async def _camera_snapshot(request: web.Request) -> web.Response:
             role = request.match_info["role"]
             upstream = snapshot_urls.get(role)
             if upstream is None:
                 raise web.HTTPNotFound(text=f"unknown camera: {role}")
-            sess = snapshot_client.get("session")
-            if sess is None or sess.closed:
-                sess = aiohttp.ClientSession(timeout=aiohttp.ClientTimeout(total=2.0))
-                snapshot_client["session"] = sess
+            sess = _snapshot_session()
             try:
                 async with sess.get(upstream) as upstream_resp:
                     if upstream_resp.status != 200:
@@ -1222,8 +1229,23 @@ def create_openarm_workspace_app(
         .oa-chip-dot{width:6px;height:6px;border-radius:999px;background:var(--muted-foreground);opacity:.38;transition:all .15s ease}
         .oa-chip[aria-pressed="true"] .oa-chip-dot{background:var(--online);opacity:1;box-shadow:0 0 0 2px var(--online-soft)}
         .active-run-pill{display:none !important}
-        .camera-previews .camera-frame{aspect-ratio:4/3;background:#0d0d10;border-radius:8px;overflow:hidden}
+        .camera-previews .camera-frame{position:relative;aspect-ratio:4/3;background:#0d0d10;border-radius:8px;overflow:hidden}
         .camera-previews .camera-frame img{width:100%;height:100%;object-fit:cover;display:block}
+        .oa-align-toggle{margin-left:auto}
+        .oa-align-toggle[aria-pressed=true]{background:var(--muted);border-color:var(--input)}
+        .oa-align-bar:not([hidden]){display:flex;flex-wrap:wrap;align-items:center;gap:6px 10px;padding:0 2px 8px;font-size:12px;font-variant-numeric:tabular-nums}
+        .oa-align-bar select{width:clamp(110px,14vw,180px);min-width:0;color:var(--foreground);background:var(--surface);border:1px solid var(--border);border-radius:6px;padding:4px 6px;text-overflow:ellipsis}
+        .oa-align-bar label{display:flex;align-items:center;gap:6px;color:var(--muted-foreground)}
+        .oa-align-bar input[type=range]{width:84px;accent-color:var(--foreground);cursor:pointer;padding:0}
+        .oa-align-bar output{width:4ch}
+        .oa-align-bar .oa-nav-btn{margin-left:auto}
+        .oa-align-status{border-radius:12px;padding:3px 9px;background:var(--muted);color:var(--muted-foreground)}
+        .oa-align-status[data-state=aligned]{color:var(--online);background:var(--online-soft)}
+        .oa-align-status[data-state=offset]{color:var(--warning);background:color-mix(in srgb,#f4a62a 14%,var(--surface))}
+        .camera-frame:has(.oa-align-layer){isolation:isolate}
+        .oa-align-layer{position:absolute;inset:0;width:100%;height:100%;pointer-events:none}
+        svg.oa-align-layer{filter:drop-shadow(0 1px 1px #000b)}
+        .oa-align-badge{position:absolute;max-width:calc(100% - 12px);width:fit-content;height:auto;inset:6px auto auto 6px;padding:3px 6px;border-radius:5px;font:550 11px/1.4 ui-monospace,monospace;background:#080e17cc;color:#fff}
         .camera-previews.oa-focus-layout{grid-template-columns:minmax(0,1.85fr) minmax(0,0.9fr);grid-template-rows:auto auto;gap:12px;align-items:stretch}
         .camera-previews.oa-focus-layout section.workspace-section.camera[aria-label="Agent 5"]{grid-column:1;grid-row:1 / span 2;display:flex;flex-direction:column}
         .camera-previews.oa-focus-layout section.workspace-section.camera[aria-label="Agent 5"] .camera-frame{flex:1;aspect-ratio:4/3;min-height:0}
@@ -1247,6 +1269,8 @@ def create_openarm_workspace_app(
           let inFlight = 0;
           const MAX_IN_FLIGHT = 2;
           const INTERVAL_MS = 120;
+
+          /* SCENE_ALIGN */
 
           function isRoleHidden(role) {
             return ALL_AGENT_ROLES.includes(role) && !enabledAgents.has(role);
@@ -1332,6 +1356,7 @@ def create_openarm_workspace_app(
                 for (const entry of tracked.values()) enqueue(entry);
               });
               container.insertBefore(bar, grid);
+              mountSceneAlign(bar, grid, AGENT_CHIPS);
             }
 
             const focusBtn = bar.querySelector('[data-preset="focus"]');
@@ -1448,6 +1473,7 @@ def create_openarm_workspace_app(
 
           function scanCameras(root) {
             if (!root || root.nodeType !== 1) return;
+            if (root.closest('.oa-align-layer, .oa-align-bar')) return;
             if (root.tagName === 'IMG') hijackCameraImg(root);
             for (const img of root.querySelectorAll('img[src^="/camera/"]')) {
               hijackCameraImg(img);
@@ -1533,6 +1559,8 @@ def create_openarm_workspace_app(
         });
         calibrationLink.observe(document.getElementById('root'), {childList:true,subtree:true});
         </script>"""
+        align_script = Path(__file__).with_name("scene_align.js").read_text(encoding="utf-8")
+        link = link.replace("/* SCENE_ALIGN */", align_script)
 
         @web.middleware
         async def _navigation(request, handler):

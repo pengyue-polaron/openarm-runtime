@@ -127,7 +127,9 @@ def http_transport(request, monkeypatch):
 
 @pytest.fixture(autouse=True)
 def aiohttp_transport(request, monkeypatch):
-    if request.path.name != "test_calibration_dashboard.py":
+    if request.path.name not in {"test_calibration_dashboard.py", "test_scene_align.py"} and (
+        request.node.name != "test_teleop_reset_route"
+    ):
         return
     import asyncio
     import json as codec
@@ -170,6 +172,9 @@ def aiohttp_transport(request, monkeypatch):
         def __init__(self, server):
             self.app = server.app
 
+        def make_url(self, path):
+            return "http://127.0.0.1" + path
+
         async def __aenter__(self):
             self.app.on_startup.freeze()
             await self.app.startup()
@@ -208,4 +213,7 @@ def aiohttp_transport(request, monkeypatch):
         async def post(self, *a, **kw):
             return await self.call("POST", *a, **kw)
 
-    monkeypatch.setattr(request.module, "TestClient", Client)
+    # Some tests import TestClient inside the test function.
+    monkeypatch.setattr("aiohttp.test_utils.TestClient", Client)
+    if hasattr(request.module, "TestClient"):
+        monkeypatch.setattr(request.module, "TestClient", Client)
