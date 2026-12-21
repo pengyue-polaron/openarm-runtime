@@ -18,18 +18,52 @@ using namespace openarm_unified;
         }                                                                                       \
     } while (0)
 
-int main(int argc, char** argv) {
-    CHECK(jaw_gain_scale(2.08, 0.0, 1.9) == 1.0);
-    for (double p : {-6.0, -2.8, 0.0, 2.1, 4.0, 8.0}) {
-        for (double d : {-0.28, 0.0, 1.1}) {
-            for (double measured : {-2.4, 0.0, 2.25}) {
-                const double gain = jaw_gain_scale(p, d, measured);
-                CHECK(gain > 0 && gain <= 1);
-                CHECK(gain * (std::abs(p) + std::abs(d)) <=
-                      (std::abs(measured) >= 2.25 ? 1.8 : 2.12) + 1e-9);
+static void test_jaw_torque_limit() {
+    CHECK(jaw_gain_scale(1.80, 0.0, 1.94) == 1.0);
+    CHECK(jaw_gain_scale(6.0, 0.0, 1.94) == 1.80 / 6.0);
+    CHECK(jaw_gain_scale(6.0, 0.0, -1.95) == 1.50 / 6.0);
+    const auto defaults = parse_jaw_torque_limit(nullptr);
+    CHECK(defaults.enabled() && defaults.ceiling_nm == 1.80);
+    CHECK(defaults.step_down_nm == 1.50 && defaults.measured_threshold_nm == 1.95);
+    const auto custom = parse_jaw_torque_limit("2.0");
+    CHECK(custom.ceiling_nm == 2.0 && custom.step_down_nm == 1.70);
+    CHECK(custom.measured_threshold_nm == 2.15);
+    CHECK(parse_jaw_torque_limit("0.1").ceiling_nm == 0.5);
+    const auto high = parse_jaw_torque_limit("99");
+    CHECK(high.ceiling_nm == 2.5 && high.step_down_nm == 2.125 && high.measured_threshold_nm == 2.65);
+    const auto off = parse_jaw_torque_limit("0");
+    CHECK(!off.enabled() && jaw_gain_scale(8.0, 1.0, 3.0, off) == 1.0);
+    for (const char* bad : {"", "-1", "nan", "inf", "0junk", "2Nm", "1e-999"}) {
+        bool rejected = false;
+        try {
+            (void)parse_jaw_torque_limit(bad);
+        } catch (const std::invalid_argument&) {
+            rejected = true;
+        }
+        CHECK(rejected);
+    }
+
+    // A rigid jaw at 45 Nm/rad, including opposing PD terms and large velocity spikes.
+    const double stall = 45.0 * 25.0 * M_PI / 180.0;
+    for (const auto& limit : {defaults, custom, high}) {
+        const double threshold = limit.measured_threshold_nm;
+        for (double p : {-stall, -6.0, 0.0, 1.2, 4.0, stall}) {
+            for (double d : {-stall, -0.28, 0.0, 1.1, stall}) {
+                for (double measured : {-3.0, -threshold, 0.0, threshold - 0.01, threshold, 3.0}) {
+                    const double gain = jaw_gain_scale(p, d, measured, limit);
+                    const double cap = std::abs(measured) >= threshold ? limit.step_down_nm : limit.ceiling_nm;
+                    const double demand = std::abs(p) + std::abs(d);
+                    CHECK(gain > 0.0 && gain <= 1.0);
+                    CHECK(std::abs(gain * demand - std::min(demand, cap)) < 1e-12);
+                }
             }
         }
     }
+    std::cout << "[PASS] Follower J8 combined PD demand and torque limit overrides\n";
+}
+
+int main(int argc, char** argv) {
+    test_jaw_torque_limit();
     const std::string cfg_path =
         (argc > 1) ? argv[1]
                    : "configs/openarm/calibrated_openarm_params.json";
@@ -98,6 +132,29 @@ int main(int argc, char** argv) {
     CHECK(inspect_8axis_reply(base, cur, true, ExpectedMotorState::kEnabled, &reason) == FrameCheckStatus::kComplete);
     cur[2].error_code = 0xA;
     CHECK(inspect_8axis_reply(base, cur, true, ExpectedMotorState::kEnabled, &reason) == FrameCheckStatus::kMalformedOrFault);
+    CHECK(reason == "J3 motor hardware fault code 0x0A (over-current)");
+    cur[2].error_code = kMotorEnabled;
+    cur[7].error_code = 12;
+    MotorFault fault;
+    CHECK(inspect_8axis_reply(base, cur, true, ExpectedMotorState::kEnabled, &reason, &fault) ==
+          FrameCheckStatus::kMalformedOrFault);
+    CHECK(reason == "J8 motor hardware fault code 0x0C (coil/rotor over-temperature)");
+    CHECK(fault.thermal() && fault.label() == "Gripper (J8)");
+    cur[7].error_code = 0x0B;
+    CHECK(inspect_8axis_reply(base, cur, true, ExpectedMotorState::kEnabled, &reason, &fault) ==
+          FrameCheckStatus::kMalformedOrFault);
+    CHECK(fault.thermal() && fault.code == 0x0B);
+    cur[7].error_code = kMotorEnabled;
+    CHECK(inspect_8axis_reply(base, cur, true, ExpectedMotorState::kEnabled, &reason, &fault) ==
+          FrameCheckStatus::kComplete);
+    CHECK(!fault.thermal() && fault.joint == 0);
+    CHECK(damiao_fault_label(0x08) == "0x08 (over-voltage)");
+    CHECK(damiao_fault_label(0x09) == "0x09 (under-voltage)");
+    CHECK(damiao_fault_label(0x0B) == "0x0B (MOS over-temperature)");
+    CHECK(damiao_fault_label(0x0D) == "0x0D (communication lost)");
+    CHECK(damiao_fault_label(0x0E) == "0x0E (overload)");
+    CHECK(damiao_fault_label(0x0F) == "0x0F");
+    CHECK(damiao_fault_label(0xAF) == "0xAF");
     std::cout << "[PASS] 3. 8-axis completeness, stale-cache DISABLED, live drop-to-DISABLED, malformed & bus faults\n";
 
     // 4. Pre-enable pose validation & MIT final safety envelope

@@ -4,8 +4,11 @@
 
 #include <algorithm>
 #include <array>
+#include <atomic>
 #include <cmath>
 #include <cstdint>
+#include <cstdio>
+#include <cstdlib>
 #include <cstring>
 #include <stdexcept>
 #include <string>
@@ -22,13 +25,61 @@ inline constexpr std::array<double, kTotalDof> kMaxSafeTauNm = {
     25.0, 25.0, 18.0, 18.0, 6.0, 6.0, 6.0, 3.0};
 inline constexpr double kMaxSafeVelRadS = 12.0;
 
-// Right jaw positioning with zero feedforward. Bound the two MIT terms even
-// when they currently cancel. Retain margin for sensor and command latency.
-inline double jaw_gain_scale(double proportional, double derivative, double measured) {
+struct JawTorqueLimit {
+    double ceiling_nm = 1.80;
+    double step_down_nm = 1.50;
+    double measured_threshold_nm = 1.95;
+
+    bool enabled() const { return ceiling_nm > 0.0; }
+};
+
+inline JawTorqueLimit parse_jaw_torque_limit(const char* value) {
+    if (!value) return {};
+    // Only an explicit "0" may disable protection, never malformed input or underflow.
+    if (std::strcmp(value, "0") == 0) return {0.0, 0.0, 0.0};
+    char* end = nullptr;
+    const double parsed = std::strtod(value, &end);
+    if (*end != '\0' || !std::isfinite(parsed) || parsed <= 0.0) {
+        throw std::invalid_argument("OPENARM_GRIPPER_MAX_TAU_NM must be positive and finite or 0");
+    }
+    const double cap = std::clamp(parsed, 0.5, 2.5);
+    return {cap, 0.85 * cap, cap + 0.15};
+}
+
+// With zero feedforward, scale both MIT terms together even when their signs cancel.
+inline double jaw_gain_scale(double proportional, double derivative, double measured,
+                             const JawTorqueLimit& limit = {}) {
+    if (!limit.enabled()) return 1.0;
     const double demand = std::abs(proportional) + std::abs(derivative);
-    const double ceiling = std::abs(measured) >= 2.25 ? 1.8 : 2.12;
+    const double ceiling = std::abs(measured) >= limit.measured_threshold_nm
+                               ? limit.step_down_nm : limit.ceiling_nm;
     return demand > ceiling ? ceiling / demand : 1.0;
 }
+
+inline std::string damiao_fault_label(uint8_t code) {
+    switch (code) {
+        case 0x08: return "0x08 (over-voltage)";
+        case 0x09: return "0x09 (under-voltage)";
+        case 0x0A: return "0x0A (over-current)";
+        case 0x0B: return "0x0B (MOS over-temperature)";
+        case 0x0C: return "0x0C (coil/rotor over-temperature)";
+        case 0x0D: return "0x0D (communication lost)";
+        case 0x0E: return "0x0E (overload)";
+        default: {
+            char hex[5];
+            std::snprintf(hex, sizeof(hex), "0x%02X", static_cast<unsigned>(code));
+            return hex;
+        }
+    }
+}
+
+struct MotorFault {
+    std::size_t joint = 0;  // One-based, zero if no hardware fault.
+    uint8_t code = 0;
+
+    bool thermal() const { return code == 0x0B || code == 0x0C; }
+    std::string label() const { return joint == 8 ? "Gripper (J8)" : "J" + std::to_string(joint); }
+};
 
 struct AxisStatsSnapshot {
     uint64_t responses = 0;
@@ -80,7 +131,9 @@ inline FrameCheckStatus inspect_8axis_reply(const FrameBaseline& base,
                                             const std::array<AxisStatsSnapshot, kTotalDof>& cur,
                                             bool bus_ok,
                                             ExpectedMotorState expected_state,
-                                            std::string* reason_out = nullptr) {
+                                            std::string* reason_out = nullptr,
+                                            MotorFault* fault_out = nullptr) {
+    if (fault_out) *fault_out = {};
     if (!bus_ok) {
         if (reason_out) *reason_out = "CAN BusStatus unhealthy (bus-off / overflow / write error)";
         return FrameCheckStatus::kMalformedOrFault;
@@ -104,9 +157,10 @@ inline FrameCheckStatus inspect_8axis_reply(const FrameBaseline& base,
             return FrameCheckStatus::kMalformedOrFault;
         }
         if (cur[i].error_code >= kMotorErrorThreshold) {
+            if (fault_out) *fault_out = {i + 1, cur[i].error_code};
             if (reason_out) {
-                *reason_out = "J" + std::to_string(i + 1) + " motor hardware fault code 0x" +
-                              std::to_string(cur[i].error_code);
+                *reason_out = "J" + std::to_string(i + 1) + " motor hardware fault code " +
+                              damiao_fault_label(cur[i].error_code);
             }
             return FrameCheckStatus::kMalformedOrFault;
         }

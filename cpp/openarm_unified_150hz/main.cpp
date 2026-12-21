@@ -39,10 +39,12 @@ namespace dm = openarm::damiao_motor;
 namespace fs = std::filesystem;
 
 StopSignalTracker g_stop_tracker{};
-const bool limit_right_jaw = [] {
-    const char* flag = std::getenv("OPENARM_LIMIT_RIGHT_JAW");
-    return flag && std::strcmp(flag, "1") == 0;
-}();
+
+const JawTorqueLimit& follower_jaw_limit() {
+    // OPENARM_LIMIT_RIGHT_JAW=1 is now covered by the default for both followers.
+    static const auto limit = parse_jaw_torque_limit(std::getenv("OPENARM_GRIPPER_MAX_TAU_NM"));
+    return limit;
+}
 
 void signal_handler(int) {
     struct timespec ts {};
@@ -528,10 +530,11 @@ void send_mit_checked(oa::OpenArm& arm,
         arm_cmds.push_back(dm::MITParam{kp[i], kd[i], q[i], dq[i], tau[i]});
     }
     double gain = 1.0;
-    if (limit_right_jaw && arm_name == "right_follower") {
+    const auto& limit = follower_jaw_limit();
+    if (limit.enabled() && (arm_name == "left_follower" || arm_name == "right_follower")) {
         const auto motor = arm.get_gripper().get_motors().at(0);
         gain = jaw_gain_scale(kp[7] * (q[7] - motor.get_position()),
-                              kd[7] * (dq[7] - motor.get_velocity()), motor.get_torque());
+                              kd[7] * (dq[7] - motor.get_velocity()), motor.get_torque(), limit);
         tau[7] = 0.0;
     }
     std::vector<dm::MITParam> grip_cmds = {dm::MITParam{gain * kp[7], gain * kd[7], q[7], dq[7], tau[7]}};
@@ -925,7 +928,8 @@ bool run_staggered_pose_phase(std::vector<std::unique_ptr<ManagedArm>>& arms,
                               const UnifiedConfig& cfg,
                               const FourBusScheduleNs& sched,
                               bool is_park_phase,
-                              std::string& fault_reason) {
+                              std::string& fault_reason,
+                              MotorFault& motor_fault) {
     constexpr int64_t kRxDeadlineNs = 6200000LL;
     constexpr int64_t kMaxSlotLatenessNs = 800000LL;
     constexpr std::array<double, kTotalDof> kLeaderHomeKp = {90.0, 90.0, 80.0, 90.0, 20.0, 24.0, 20.0, 10.0};
@@ -990,7 +994,7 @@ bool run_staggered_pose_phase(std::vector<std::unique_ptr<ManagedArm>>& arms,
             const auto cur = read_axis_stats(*m->hw);
             std::string rx_reason;
             const auto st = inspect_8axis_reply(m->baseline, cur, m->hw->get_bus_status().healthy(),
-                                                ExpectedMotorState::kEnabled, &rx_reason);
+                                                ExpectedMotorState::kEnabled, &rx_reason, &motor_fault);
             if (st == FrameCheckStatus::kComplete) {
                 commit_snapshot(*m, cur, rx_now_ns);
                 m->in_flight = false;
@@ -1154,7 +1158,8 @@ std::vector<std::string> diagnose_fault_joints(const ManagedArm& m) {
 
 void write_runtime_alert(const ManagedArm* fault_arm,
                          const std::vector<std::string>& fault_joints,
-                         const std::string& reason) noexcept {
+                         const std::string& reason,
+                         const MotorFault& motor_fault) noexcept {
     try {
         std::string title = "Runtime safety stop";
         std::string message = "Fault detected. Check controller output for the shutdown result.";
@@ -1163,7 +1168,17 @@ void write_runtime_alert(const ManagedArm* fault_arm,
         std::string side = fault_arm ? fault_arm->side : "";
         std::string can_if = fault_arm ? fault_arm->can_if : "";
 
-        if (fault_arm) {
+        if (motor_fault.joint != 0) {
+            const std::string prefix = fault_arm ? pretty_arm_label(*fault_arm) + " · " : "";
+            title = prefix + motor_fault.label();
+            if (motor_fault.thermal()) {
+                title += " over-temperature protection";
+                message = "Let the motor cool for 3-5 min or longer. Power-cycle only after "
+                          "shutdown, with the arm supported and the motor cool.";
+            } else {
+                title += " motor fault " + damiao_fault_label(motor_fault.code);
+            }
+        } else if (fault_arm) {
             const std::string label = pretty_arm_label(*fault_arm);
             if (!fault_joints.empty()) {
                 std::string jlist;
@@ -1354,8 +1369,16 @@ void run_fault_graceful_descent(std::vector<std::unique_ptr<ManagedArm>>& arms,
 }  // namespace
 
 int main(int argc, char** argv) {
-    if (limit_right_jaw) std::cout << "[J8] right jaw PD limit 2.12 Nm, zero feedforward\n";
     try {
+        const auto& limit = follower_jaw_limit();
+        if (limit.enabled()) {
+            std::printf("[J8] follower gripper torque cap active: %.2f Nm "
+                        "(step-down %.2f Nm @ >=%.2f Nm), zero feedforward\n",
+                        limit.ceiling_nm, limit.step_down_nm, limit.measured_threshold_nm);
+            std::fflush(stdout);
+        } else {
+            std::cerr << "[J8] WARNING: follower gripper torque cap disabled for diagnostics\n";
+        }
         std::string config_path =
             "configs/openarm/calibrated_openarm_params.json";
         std::string side_arg = "left";
@@ -1624,13 +1647,14 @@ int main(int argc, char** argv) {
 
         // All arms now have verified hold replies. A stop can use normal parking.
         std::string fault_reason;
+        MotorFault motor_fault;
         std::size_t fault_arm_idx = arms.size();
         std::vector<std::string> fault_joints;
         SafetyConfig live_safety = cfg.safety;
 
         if (home_first && !stop_requested()) {
             std::cout << "[HOME] Running two-stage Lift->Ready homing + leader handoff...\n";
-            if (run_staggered_pose_phase(arms, cfg, sched, false, fault_reason)) {
+            if (run_staggered_pose_phase(arms, cfg, sched, false, fault_reason, motor_fault)) {
                 std::cout << "[HOME OK] All arms at READY pose & leaders floating smoothly.\n";
                 clear_runtime_alert();
                 for (auto& m : arms) m->policy_hold_q = m->latest.q;
@@ -1641,6 +1665,7 @@ int main(int argc, char** argv) {
                 std::cout << "[HOME ABORTED] Stop requested during homing.\n";
             } else {
                 const bool disabled_ok = shutdown_guard.shutdown_now();
+                if (motor_fault.joint != 0) write_runtime_alert(nullptr, {}, fault_reason, motor_fault);
                 std::cerr << "[HOME FAULT] " << fault_reason << "\n";
                 std::cout << "  verified_8axis_disabled=" << (disabled_ok ? "ALL_OK" : "INCOMPLETE") << "\n";
                 return 1;
@@ -1698,7 +1723,8 @@ int main(int argc, char** argv) {
                 if (cfd >= 0) {
                     std::cout << "[CONTROL] ADJUST_POSITION requested -> running v4 desk-safe home...\n";
                     std::string adj_fault;
-                    const bool adj_ok = run_staggered_pose_phase(arms, cfg, sched, false, adj_fault);
+                    const bool adj_ok = run_staggered_pose_phase(arms, cfg, sched, false, adj_fault,
+                                                                 motor_fault);
                     NonBlockingControlServer::reply_and_close(cfd, adj_ok, adj_fault);
                     if (!adj_ok) {
                         if (adj_fault.empty() && stop_requested()) break;
@@ -1741,7 +1767,7 @@ int main(int argc, char** argv) {
                 const auto cur = read_axis_stats(*m->hw);
                 std::string rx_reason;
                 const auto st = inspect_8axis_reply(m->baseline, cur, m->hw->get_bus_status().healthy(),
-                                                    ExpectedMotorState::kEnabled, &rx_reason);
+                                                    ExpectedMotorState::kEnabled, &rx_reason, &motor_fault);
                 if (st == FrameCheckStatus::kComplete) {
                     const double rtt_ms = static_cast<double>(rx_now_ns - m->send_time_ns) / 1e6;
                     if (rtt_ms > m->rtt_max_ms) m->rtt_max_ms = rtt_ms;
@@ -1910,17 +1936,17 @@ int main(int argc, char** argv) {
         // Fault-isolated graceful descent OR clean reverse park (deliberate 2nd Ctrl+C = instant E-stop!).
         if (!fault_reason.empty()) {
             const ManagedArm* fault_arm = (fault_arm_idx < arms.size()) ? arms[fault_arm_idx].get() : nullptr;
-            write_runtime_alert(fault_arm, fault_joints, fault_reason);
+            write_runtime_alert(fault_arm, fault_joints, fault_reason, motor_fault);
             const int abort_on_count = g_stop_tracker.count() + 1;
             run_fault_graceful_descent(arms, fault_arm_idx, cfg, sched, abort_on_count);
         } else if (park_on_exit && g_stop_tracker.count() <= 1) {
             std::cout << "\n[PARK] Smoothly parking all arms to park_deg (Ctrl+C again for instant E-stop)...\n";
             std::string park_fault;
-            if (run_staggered_pose_phase(arms, cfg, sched, true, park_fault)) {
+            if (run_staggered_pose_phase(arms, cfg, sched, true, park_fault, motor_fault)) {
                 std::cout << "[PARK OK] All arms smoothly parked.\n";
             } else if (!park_fault.empty()) {
                 fault_reason = park_fault;
-                write_runtime_alert(nullptr, {}, fault_reason);
+                write_runtime_alert(nullptr, {}, fault_reason, motor_fault);
                 run_fault_graceful_descent(arms, arms.size(), cfg, sched, g_stop_tracker.count() + 1);
             } else {
                 std::cout << "[PARK ABORTED] 2nd Ctrl+C received -> instant parallel disable!\n";
