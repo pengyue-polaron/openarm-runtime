@@ -11,10 +11,12 @@ import select
 import struct
 import threading
 import time
+import zlib
 from collections import deque
 from collections.abc import Callable
 from contextlib import suppress
-from dataclasses import dataclass
+from copy import deepcopy
+from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
 
@@ -40,10 +42,33 @@ _VIDIOC_G_PARM = 0xC0CC5615
 _VIDIOC_S_PARM = 0xC0CC5616
 _VIDIOC_G_CTRL = 0xC008561B
 _VIDIOC_S_CTRL = 0xC008561C
+_VIDIOC_QUERYCTRL = 0xC0445624
+_V4L2_CTRL_FLAG_DISABLED = 0x0001
+_V4L2_CTRL_FLAG_READ_ONLY = 0x0004
+_V4L2_CTRL_FLAG_WRITE_ONLY = 0x0040
 
 _V4L2_CID_EXPOSURE_AUTO = 0x009A0901
 _V4L2_CID_EXPOSURE_ABSOLUTE = 0x009A0902
 _V4L2_CID_EXPOSURE_AUTO_PRIORITY = 0x009A0903
+_V4L2_CID_AUTO_WHITE_BALANCE = 0x0098090C
+_V4L2_CID_AUTOGAIN = 0x00980912
+_V4L2_CID_GAIN = 0x00980913
+_V4L2_CID_POWER_LINE_FREQUENCY = 0x00980918
+_V4L2_CID_WHITE_BALANCE_TEMPERATURE = 0x0098091A
+
+_CONTROL_IDS = {
+    "exposure_auto_priority": _V4L2_CID_EXPOSURE_AUTO_PRIORITY,
+    "power_line_frequency": _V4L2_CID_POWER_LINE_FREQUENCY,
+    "exposure_auto": _V4L2_CID_EXPOSURE_AUTO,
+    "autogain": _V4L2_CID_AUTOGAIN,
+    "auto_white_balance": _V4L2_CID_AUTO_WHITE_BALANCE,
+    "exposure_absolute": _V4L2_CID_EXPOSURE_ABSOLUTE,
+    "gain": _V4L2_CID_GAIN,
+    "white_balance_temperature": _V4L2_CID_WHITE_BALANCE_TEMPERATURE,
+}
+_MANUAL_CONTROLS = ("exposure_absolute", "gain", "white_balance_temperature")
+_CONTROL_CHECK_INTERVAL_S = 3.0
+_CONTROL_ATTEMPTS = 3
 
 _V4L2_BUF_FLAG_ERROR = 0x00000040
 _V4L2_BUF_FLAG_TIMESTAMP_MASK = 0x0000E000
@@ -87,8 +112,12 @@ class V4L2StreamStats:
     effective_fps: float
     last_kernel_sequence: int | None
     last_error: str | None
+    controls: dict[str, Any] = field(default_factory=dict)
 
     def as_dict(self) -> dict[str, Any]:
+        return self.to_dict()
+
+    def to_dict(self) -> dict[str, Any]:
         return {
             "role": self.role,
             "device": self.device,
@@ -103,6 +132,7 @@ class V4L2StreamStats:
             "effective_fps": round(self.effective_fps, 2),
             "last_kernel_sequence": self.last_kernel_sequence,
             "last_error": self.last_error,
+            "controls": self.controls,
         }
 
 
@@ -286,6 +316,75 @@ def _get_ctrl(fd: int, ctrl_id: int) -> int:
     return int(struct.unpack("Ii", buf)[1])
 
 
+@dataclass(frozen=True)
+class _ControlInfo:
+    minimum: int
+    maximum: int
+    flags: int
+
+
+def _query_ctrl(fd: int, ctrl_id: int) -> _ControlInfo | None:
+    buf = bytearray(68)
+    struct.pack_into("<I", buf, 0, ctrl_id)
+    try:
+        fcntl.ioctl(fd, _VIDIOC_QUERYCTRL, buf, True)
+    except OSError as exc:
+        if exc.errno in (errno.EINVAL, errno.ENOTTY):
+            return None
+        raise
+    minimum, maximum, flags = struct.unpack_from("<ii8xI", buf, 40)
+    # INACTIVE is normal for manual controls before the mode switch.
+    if flags & _V4L2_CTRL_FLAG_DISABLED:
+        return None
+    return _ControlInfo(minimum, maximum, flags)
+
+
+def _control_targets(
+    exposure_mode: str,
+    exposure_absolute: int | None,
+    gain: int | None,
+    white_balance_mode: str,
+    white_balance_temperature: int | None,
+    power_line_frequency: int | None,
+) -> dict[str, int]:
+    """Map configured settings to the raw V4L2 values used for writes and telemetry."""
+    targets = {}
+    if power_line_frequency is not None:
+        targets["power_line_frequency"] = {0: 0, 50: 1, 60: 2}[power_line_frequency]
+    if exposure_mode != "device":
+        targets["exposure_auto"] = {"manual": 1, "auto": 3}[exposure_mode]
+    if white_balance_mode != "device":
+        targets["auto_white_balance"] = {"manual": 0, "auto": 1}[white_balance_mode]
+    if (exposure_mode == "manual") != (exposure_absolute is not None):
+        raise ValueError("manual exposure requires exposure_absolute and vice versa")
+    if (white_balance_mode == "manual") != (white_balance_temperature is not None):
+        raise ValueError("manual white balance requires white_balance_temperature and vice versa")
+    if exposure_absolute is not None:
+        targets["exposure_absolute"] = exposure_absolute
+    if gain is not None:
+        if exposure_mode != "manual":
+            raise ValueError("gain requires manual exposure")
+        targets["gain"] = gain
+    if white_balance_temperature is not None:
+        targets["white_balance_temperature"] = white_balance_temperature
+    return targets
+
+
+def _dequeue_buffer(fd: int) -> bytearray:
+    buf = bytearray(88)
+    struct.pack_into("<I", buf, 4, _V4L2_BUF_TYPE_VIDEO_CAPTURE)
+    struct.pack_into("<I", buf, 60, _V4L2_MEMORY_MMAP)
+    fcntl.ioctl(fd, _VIDIOC_DQBUF, buf, True)
+    return buf
+
+
+def _queue_buffer(fd: int, index: int) -> None:
+    buf = bytearray(88)
+    struct.pack_into("<II", buf, 0, index, _V4L2_BUF_TYPE_VIDEO_CAPTURE)
+    struct.pack_into("<I", buf, 60, _V4L2_MEMORY_MMAP)
+    fcntl.ioctl(fd, _VIDIOC_QBUF, buf, True)
+
+
 class NativeV4L2Stream:
     """Background V4L2 mmap capture thread with kernel timestamps, ring buffer, and watchdog."""
 
@@ -300,6 +399,10 @@ class NativeV4L2Stream:
         pixel_format: str = "YUYV",
         exposure_mode: str = "device",
         exposure_absolute: int | None = None,
+        gain: int | None = None,
+        white_balance_mode: str = "device",
+        white_balance_temperature: int | None = None,
+        power_line_frequency: int | None = None,
         buffer_count: int = _DEFAULT_MMAP_BUFFERS,
         ring_size: int = _DEFAULT_RING_SIZE,
         stall_timeout_s: float = _DEFAULT_STALL_TIMEOUT_S,
@@ -315,8 +418,31 @@ class NativeV4L2Stream:
         self._height = height
         self._fps = fps
         self._pixel_format = pixel_format
-        self._exposure_mode = exposure_mode
-        self._exposure_absolute = exposure_absolute
+        self._targets = (
+            _control_targets(
+                exposure_mode,
+                exposure_absolute,
+                gain,
+                white_balance_mode,
+                white_balance_temperature,
+                power_line_frequency,
+            )
+            if pixel_format == "YUYV"
+            else {}
+        )
+        self._supported: dict[str, _ControlInfo] = {}
+        self._next_control_check = float("inf")
+        self._controls: dict[str, Any] = {
+            "state": "unverified",
+            "generation": 0,
+            "requested": self._targets,
+            "actual": {},
+            "unsupported": [],
+            "reapply_count": 0,
+            "mismatch_count": 0,
+            "last_verified_monotonic_ns": None,
+            "last_error": None,
+        }
         self._buffer_count = max(2, int(buffer_count))
         self._stall_timeout_s = max(0.1, float(stall_timeout_s))
         self._startup_stall_timeout_s = max(self._stall_timeout_s, float(startup_stall_timeout_s))
@@ -511,6 +637,7 @@ class NativeV4L2Stream:
                 effective_fps=fps,
                 last_kernel_sequence=self._last_kernel_seq,
                 last_error=self._last_error_text,
+                controls=deepcopy(self._controls),
             )
 
     def close(self) -> None:
@@ -665,11 +792,7 @@ class NativeV4L2Stream:
                         f"{self._role} V4L2 fps is {actual_fps} ({den}/{num}), expected {self._fps}"
                     )
 
-            # 3. Configure exposure controls (RGB YUYV streams)
-            if self._pixel_format == "YUYV":
-                self._configure_exposure(fd)
-
-            # 4. Request kernel MMAP buffers (VIDIOC_REQBUFS)
+            # 3. Request kernel MMAP buffers (VIDIOC_REQBUFS)
             req = bytearray(
                 struct.pack(
                     "<III8x", self._buffer_count, _V4L2_BUF_TYPE_VIDEO_CAPTURE, _V4L2_MEMORY_MMAP
@@ -680,7 +803,7 @@ class NativeV4L2Stream:
             if granted < 2:
                 raise RuntimeError(f"{self._role} V4L2 granted only {granted} mmap buffer(s)")
 
-            # 5. Query, mmap, and queue every buffer
+            # 4. Query, mmap, and queue every buffer
             min_buf_bytes = self._height * bytesperline
             for idx in range(granted):
                 qbuf = bytearray(88)
@@ -713,26 +836,160 @@ class NativeV4L2Stream:
         self._bytesperline = bytesperline
         self._streaming = False
 
-    def _configure_exposure(self, fd: int) -> None:
-        # Disable auto-exposure-priority to prevent silent 30->15fps drops in dim light.
-        with suppress(OSError):
-            _set_ctrl(fd, _V4L2_CID_EXPOSURE_AUTO_PRIORITY, 0)
-        if self._exposure_mode != "manual":
-            return
-        if self._exposure_absolute is None:
-            raise RuntimeError(f"{self._role} manual exposure requires exposure_absolute")
+    def _drain_controls(self, fd: int, *, delay_s: float = 0.0, frames: int = 0) -> None:
+        """Keep MMAP circulating during mode changes without decoding or publishing."""
+        if frames:
+            # A ready buffer may predate the last write. Flush the existing queue
+            # before counting four new, complete frames, even without kernel timestamps.
+            for _ in self._mmaps:
+                if not select.select([fd], [], [], 0)[0]:
+                    break
+                self._discard_buffer(fd)
+        timeout = self._startup_stall_timeout_s if frames else delay_s
+        deadline = time.monotonic() + timeout
+        while not self._stop.is_set():
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                if frames:
+                    raise TimeoutError(f"{self._role} stalled while verifying controls")
+                return
+            ready, _, _ = select.select([fd, self._wake_r], [], [], remaining)
+            if fd not in ready:
+                continue
+            valid = self._discard_buffer(fd)
+            if valid and frames:
+                frames -= 1
+                if not frames:
+                    return
+        raise RuntimeError(f"{self._role} cancelled during control configuration")
+
+    def _discard_buffer(self, fd: int) -> bool:
         try:
-            _set_ctrl(fd, _V4L2_CID_EXPOSURE_AUTO, 1)
-            _set_ctrl(fd, _V4L2_CID_EXPOSURE_ABSOLUTE, self._exposure_absolute)
-            actual_mode = _get_ctrl(fd, _V4L2_CID_EXPOSURE_AUTO)
-            actual_exposure = _get_ctrl(fd, _V4L2_CID_EXPOSURE_ABSOLUTE)
-        except OSError as exc:
-            raise RuntimeError(f"{self._role} could not configure manual exposure: {exc}") from exc
-        if (actual_mode, actual_exposure) != (1, self._exposure_absolute):
-            raise RuntimeError(
-                f"{self._role} manual exposure is {(actual_mode, actual_exposure)}, "
-                f"expected {(1, self._exposure_absolute)}"
+            buf = _dequeue_buffer(fd)
+        except (BlockingIOError, InterruptedError):
+            return False
+        index, _, used, flags = struct.unpack_from("<IIII", buf)
+        _queue_buffer(fd, index)
+        return not flags & _V4L2_BUF_FLAG_ERROR and used >= self._height * self._bytesperline
+
+    def _query_controls(self, fd: int) -> dict[str, int]:
+        self._supported = {
+            name: info
+            for name, cid in _CONTROL_IDS.items()
+            if (info := _query_ctrl(fd, cid)) is not None
+        }
+        requested = self._targets.copy()
+        if "gain" in requested and "autogain" in self._supported:
+            requested["autogain"] = 0
+        with self._condition:
+            self._controls.update(
+                requested=requested,
+                unsupported=sorted(_CONTROL_IDS.keys() - self._supported.keys()),
             )
+        for name, value in requested.items():
+            info = self._supported.get(name)
+            if info is None:
+                raise RuntimeError(f"{self._role} unsupported V4L2 control: {name}")
+            if info.flags & (_V4L2_CTRL_FLAG_READ_ONLY | _V4L2_CTRL_FLAG_WRITE_ONLY):
+                raise RuntimeError(f"{self._role} cannot set and verify {name}")
+            if not info.minimum <= value <= info.maximum:
+                raise RuntimeError(
+                    f"{self._role} {name}={value} outside [{info.minimum}, {info.maximum}]"
+                )
+        return requested
+
+    def _write_control(self, fd: int, name: str, value: int) -> None:
+        for attempt in range(_CONTROL_ATTEMPTS):
+            try:
+                _set_ctrl(fd, _CONTROL_IDS[name], value)
+                return
+            except OSError as exc:
+                if (
+                    name not in _MANUAL_CONTROLS
+                    or exc.errno not in (errno.EACCES, errno.EBUSY)
+                    or attempt + 1 == _CONTROL_ATTEMPTS
+                ):
+                    raise RuntimeError(f"{self._role} could not set {name}={value}: {exc}") from exc
+                self._drain_controls(fd, delay_s=0.04)
+
+    def _verify_controls(self, fd: int, *, applying: bool) -> bool:
+        """Only the reader performs ioctls. Publish a coherent snapshot under the lock."""
+        requested = self._controls["requested"]
+        actual = {}
+        for name in self._supported:
+            try:
+                actual[name] = _get_ctrl(fd, _CONTROL_IDS[name])
+            except OSError as exc:
+                if name in requested:
+                    raise RuntimeError(f"{self._role} could not read {name}: {exc}") from exc
+                # Some UVC devices cannot read inactive, unmanaged controls.
+        mismatches = [
+            f"{name}={actual[name]} (expected {value})"
+            for name, value in requested.items()
+            if actual[name] != value
+        ]
+        with self._condition:
+            self._controls["actual"] = actual
+            if mismatches:
+                self._latest = None
+                self._ring.clear()
+                self._controls["mismatch_count"] += 1
+                self._controls.update(state="mismatch", last_error=", ".join(mismatches))
+                return False
+            if applying:
+                if self._controls["generation"]:
+                    self._controls["reapply_count"] += 1
+                self._controls["generation"] += 1
+            self._controls.update(
+                state="verified", last_verified_monotonic_ns=time.monotonic_ns(), last_error=None
+            )
+        return True
+
+    def _apply_controls(self, fd: int) -> None:
+        """Apply after STREAMON or drift, before making any RGB frames available."""
+        if self._pixel_format != "YUYV":
+            return
+        for _ in range(_CONTROL_ATTEMPTS):
+            requested = self._query_controls(fd)
+            if "exposure_auto_priority" in self._supported:
+                # Best effort only. Avoid 30 -> 15 fps drops in dim light.
+                with suppress(OSError):
+                    _set_ctrl(fd, _V4L2_CID_EXPOSURE_AUTO_PRIORITY, 0)
+            for name in ("power_line_frequency", "exposure_auto", "autogain", "auto_white_balance"):
+                if name in requested:
+                    self._write_control(fd, name, requested[name])
+            if any(name in requested for name in _MANUAL_CONTROLS):
+                # RealSense firmware needs time after disabling AE/AWB to unlock dependents.
+                self._drain_controls(fd, delay_s=0.1)
+                for name in _MANUAL_CONTROLS:
+                    if name in requested:
+                        self._write_control(fd, name, requested[name])
+            self._drain_controls(fd, frames=4)
+            if self._verify_controls(fd, applying=True):
+                # Spread the first poll across roles, then maintain a three-second cadence.
+                offset = (zlib.crc32(self._role.encode()) % 1000) / 1000 - 0.5
+                self._next_control_check = time.monotonic() + _CONTROL_CHECK_INTERVAL_S + offset
+                return
+        raise RuntimeError(f"{self._role} V4L2 control mismatch: {self._controls['last_error']}")
+
+    def _check_controls(self, fd: int) -> bool:
+        """Return True when a drift repair consumed the ready buffer."""
+        if self._pixel_format != "YUYV" or time.monotonic() < self._next_control_check:
+            return False
+        if self._verify_controls(fd, applying=False):
+            self._next_control_check = time.monotonic() + _CONTROL_CHECK_INTERVAL_S
+            return False
+        self._apply_controls(fd)
+        return True
+
+    def _invalidate_stream(self, reason: str) -> None:
+        with self._condition:
+            self._latest = None
+            self._ring.clear()
+            self._last_kernel_seq = None
+            self._last_error_text = reason
+            if self._pixel_format == "YUYV":
+                self._controls.update(state="fault", last_error=reason)
 
     def _close_device(self) -> None:
         fd, self._fd = self._fd, None
@@ -756,8 +1013,24 @@ class NativeV4L2Stream:
         source_sequence = 0
         consecutive_failures = 0
         awaiting_first_frame = True
-        last_valid_m = time.monotonic()
         try:
+            # Each camera settles concurrently while the bridge opens the other devices.
+            assert self._fd is not None
+            try:
+                self._apply_controls(self._fd)
+            except RuntimeError as exc:
+                if not self._stop.is_set():
+                    self._fail(exc)
+                return
+            except OSError as exc:
+                if self._stop.is_set():
+                    return
+                consecutive_failures += 1
+                if not self._handle_stream_fault(
+                    f"control setup failed: {exc}", consecutive_failures
+                ):
+                    return
+            last_valid_m = time.monotonic()
             while not self._stop.is_set():
                 fd = self._fd
                 if fd is None:
@@ -803,11 +1076,24 @@ class NativeV4L2Stream:
                 if not ready or fd not in ready:
                     continue
 
-                dqbuf = bytearray(88)
-                struct.pack_into("<I", dqbuf, 4, _V4L2_BUF_TYPE_VIDEO_CAPTURE)
-                struct.pack_into("<I", dqbuf, 60, _V4L2_MEMORY_MMAP)
                 try:
-                    fcntl.ioctl(fd, _VIDIOC_DQBUF, dqbuf, True)
+                    if self._check_controls(fd):
+                        last_valid_m = time.monotonic()
+                        continue
+                except (OSError, RuntimeError, ValueError) as exc:
+                    if self._stop.is_set():
+                        return
+                    consecutive_failures += 1
+                    if not self._handle_stream_fault(
+                        f"control verification failed: {exc}", consecutive_failures
+                    ):
+                        return
+                    awaiting_first_frame = True
+                    last_valid_m = time.monotonic()
+                    continue
+
+                try:
+                    dqbuf = _dequeue_buffer(fd)
                 except BlockingIOError:
                     continue
                 except OSError as exc:
@@ -863,11 +1149,8 @@ class NativeV4L2Stream:
                         raw_view.release()
 
                 # Always re-queue the MMAP buffer immediately so the kernel never starves.
-                qbuf = bytearray(88)
-                struct.pack_into("<II", qbuf, 0, buf_index, _V4L2_BUF_TYPE_VIDEO_CAPTURE)
-                struct.pack_into("<I", qbuf, 60, _V4L2_MEMORY_MMAP)
                 try:
-                    fcntl.ioctl(fd, _VIDIOC_QBUF, qbuf, True)
+                    _queue_buffer(fd, buf_index)
                 except OSError as exc:
                     if self._stop.is_set():
                         return
@@ -952,10 +1235,8 @@ class NativeV4L2Stream:
             self._close_device()
 
     def _handle_stream_fault(self, reason: str, failures: int) -> bool:
+        self._invalidate_stream(reason)
         self._close_device()
-        with self._condition:
-            self._last_error_text = reason
-            self._last_kernel_seq = None
         if failures > self._max_reconnects:
             self._fail(
                 RuntimeError(
@@ -987,9 +1268,11 @@ class NativeV4L2Stream:
             return False
         try:
             self._open_and_start_device()
+            assert self._fd is not None
+            self._apply_controls(self._fd)
         except Exception as exc:
-            with self._condition:
-                self._last_error_text = f"reopen failed: {exc}"
+            self._invalidate_stream(f"reopen failed: {exc}")
+            self._close_device()
             if attempt >= self._max_reconnects:
                 self._fail(
                     RuntimeError(
@@ -1006,7 +1289,7 @@ class NativeV4L2Stream:
         return True
 
     def _fail(self, error: RuntimeError) -> None:
+        self._invalidate_stream(str(error))
         with self._condition:
             self._error = error
-            self._last_error_text = str(error)
             self._condition.notify_all()

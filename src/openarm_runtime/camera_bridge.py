@@ -680,13 +680,21 @@ class _NativeV4L2Backend:
             height=stream.height,
             fps=stream.fps,
             pixel_format="YUYV",
-            exposure_mode=stream.exposure_mode,
-            exposure_absolute=stream.exposure_absolute,
+            **stream.control_settings,
         )
 
 
 class _OpenCvBackend:
     def open(self, stream: CameraConfig) -> CameraDeviceReader:
+        if (
+            stream.gain is not None
+            or stream.white_balance_mode != "device"
+            or stream.power_line_frequency is not None
+        ):
+            raise RuntimeError(
+                f"{stream.role} OpenCV backend cannot lock gain, white balance or power-line "
+                "frequency. Use native V4L2."
+            )
         try:
             import cv2
         except ModuleNotFoundError as exc:  # pragma: no cover - environment dependent
@@ -703,7 +711,13 @@ class _OpenCvBackend:
             capture.set(cv2.CAP_PROP_FRAME_HEIGHT, stream.height)
             capture.set(cv2.CAP_PROP_FPS, stream.fps)
             capture.set(cv2.CAP_PROP_BUFFERSIZE, 1)
-            if stream.exposure_mode == "manual":
+            if stream.exposure_mode == "auto":
+                if (
+                    not capture.set(cv2.CAP_PROP_AUTO_EXPOSURE, 3)
+                    or round(capture.get(cv2.CAP_PROP_AUTO_EXPOSURE)) != 3
+                ):
+                    raise RuntimeError(f"{stream.role} could not enter auto exposure mode")
+            elif stream.exposure_mode == "manual":
                 if not capture.set(cv2.CAP_PROP_AUTO_EXPOSURE, 1):
                     raise RuntimeError(f"{stream.role} could not enter manual exposure mode")
                 if not capture.set(cv2.CAP_PROP_EXPOSURE, stream.exposure_absolute):

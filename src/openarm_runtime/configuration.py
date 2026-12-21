@@ -92,6 +92,22 @@ class CameraConfig:
     crop: ImageRoi | None = None
     exposure_mode: str = "device"
     exposure_absolute: int | None = None
+    gain: int | None = None
+    white_balance_mode: str = "device"
+    white_balance_temperature: int | None = None
+    power_line_frequency: int | None = None
+
+    @property
+    def control_settings(self) -> dict[str, Any]:
+        """Configured camera controls in TOML units, including power-line frequency in Hz."""
+        return {
+            "exposure_mode": self.exposure_mode,
+            "exposure_absolute": self.exposure_absolute,
+            "gain": self.gain,
+            "white_balance_mode": self.white_balance_mode,
+            "white_balance_temperature": self.white_balance_temperature,
+            "power_line_frequency": self.power_line_frequency,
+        }
 
     def __post_init__(self) -> None:
         if self.role not in CAMERA_ROLES:
@@ -127,19 +143,35 @@ class CameraConfig:
             raise ConfigError(f"camera {self.role} requires a video_index for v4l2")
         if self.driver != "v4l2" and self.video_index is not None:
             raise ConfigError(f"camera {self.role} video_index is only valid for v4l2")
-        if self.exposure_mode not in {"device", "manual"}:
-            raise ConfigError(f"camera {self.role} exposure_mode must be device or manual")
-        if self.exposure_mode == "manual":
+        for name, mode, key, value in (
+            ("exposure", self.exposure_mode, "exposure_absolute", self.exposure_absolute),
+            (
+                "white_balance",
+                self.white_balance_mode,
+                "white_balance_temperature",
+                self.white_balance_temperature,
+            ),
+        ):
+            if mode not in ("device", "auto", "manual"):
+                raise ConfigError(f"camera {self.role} {name}_mode must be device, auto or manual")
+            if mode != "device" and (self.driver != "v4l2" or not self.enabled):
+                raise ConfigError(f"camera {self.role} {mode} {name} requires enabled v4l2")
+            if mode == "manual":
+                if isinstance(value, bool) or not isinstance(value, int) or value <= 0:
+                    raise ConfigError(f"camera {self.role} {key} must be a positive integer")
+            elif value is not None:
+                raise ConfigError(f"camera {self.role} {key} requires manual mode")
+        if self.gain is not None:
+            if self.exposure_mode != "manual":
+                raise ConfigError(f"camera {self.role} gain requires manual exposure")
+            if isinstance(self.gain, bool) or not isinstance(self.gain, int) or self.gain < 0:
+                raise ConfigError(f"camera {self.role} gain must be a non-negative integer")
+        if self.power_line_frequency is not None:
+            hz = self.power_line_frequency
             if self.driver != "v4l2" or not self.enabled:
-                raise ConfigError(f"camera {self.role} manual exposure requires enabled v4l2")
-            if (
-                isinstance(self.exposure_absolute, bool)
-                or not isinstance(self.exposure_absolute, int)
-                or self.exposure_absolute <= 0
-            ):
-                raise ConfigError(f"camera {self.role} exposure_absolute must be positive")
-        elif self.exposure_absolute is not None:
-            raise ConfigError(f"camera {self.role} exposure_absolute requires manual mode")
+                raise ConfigError(f"camera {self.role} power_line_frequency requires enabled v4l2")
+            if isinstance(hz, bool) or not isinstance(hz, int) or hz not in (0, 50, 60):
+                raise ConfigError(f"camera {self.role} power_line_frequency must be 0, 50 or 60 Hz")
         if self.crop is not None:
             if not isinstance(self.crop, ImageRoi):
                 raise ConfigError(f"camera {self.role} crop must be an ImageRoi")
@@ -426,7 +458,6 @@ def _parse_cameras(value: Any) -> CamerasConfig:
                 "fps",
                 "driver",
                 "crop_enabled",
-                "exposure_mode",
             },
             {
                 "device_id",
@@ -435,7 +466,12 @@ def _parse_cameras(value: Any) -> CamerasConfig:
                 "crop_y",
                 "crop_width",
                 "crop_height",
+                "exposure_mode",
                 "exposure_absolute",
+                "gain",
+                "white_balance_mode",
+                "white_balance_temperature",
+                "power_line_frequency",
             },
             label,
         )
@@ -470,16 +506,12 @@ def _parse_cameras(value: Any) -> CamerasConfig:
                     if "video_index" not in table
                     else _integer(table["video_index"], f"{label}.video_index", minimum=0)
                 ),
-                exposure_mode=_choice(
-                    table["exposure_mode"], ("device", "manual"), f"{label}.exposure_mode"
-                ),
-                exposure_absolute=(
-                    None
-                    if "exposure_absolute" not in table
-                    else _integer(
-                        table["exposure_absolute"], f"{label}.exposure_absolute", minimum=1
-                    )
-                ),
+                exposure_mode=table.get("exposure_mode", "device"),
+                exposure_absolute=table.get("exposure_absolute"),
+                gain=table.get("gain"),
+                white_balance_mode=table.get("white_balance_mode", "device"),
+                white_balance_temperature=table.get("white_balance_temperature"),
+                power_line_frequency=table.get("power_line_frequency"),
                 crop=(
                     None
                     if not crop_enabled

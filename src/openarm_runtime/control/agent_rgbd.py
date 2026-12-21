@@ -68,8 +68,7 @@ def capture_d455_pair(serial: str | None = None) -> tuple[np.ndarray, np.ndarray
                 height=agent.height,
                 fps=agent.fps,
                 pixel_format=device.pixel_format,
-                exposure_mode=agent.exposure_mode if kind == "rgb" else "device",
-                exposure_absolute=agent.exposure_absolute if kind == "rgb" else None,
+                **(agent.control_settings if kind == "rgb" else {}),
                 auto_start=False,
                 max_reconnects=0,
             )

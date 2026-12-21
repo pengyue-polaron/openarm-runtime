@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import io
 import json
+import logging
 import os
 import shutil
 import time
@@ -104,6 +105,14 @@ class RawEpisodeRecorder:
         self._discarded = False
 
     def __enter__(self) -> RawEpisodeRecorder:
+        # Import lazily because the camera bridge itself uses collection.schema.
+        from ..camera_service import camera_controls_snapshot
+
+        live = camera_controls_snapshot(self.config.system)
+        self._camera_controls = {
+            stream.role: {**live.get(stream.role, {}), "config": stream.control_settings}
+            for stream in self.config.recording_camera_streams
+        }
         self.recording_dir.mkdir(parents=True, exist_ok=False)
         with ExitStack() as stack:
             stack.enter_context(exclusive(self.recording_dir))
@@ -117,6 +126,14 @@ class RawEpisodeRecorder:
             )
             self._index = stack.enter_context((self.recording_dir / "samples.idx").open("wb"))
             (self.recording_dir / "events.jsonl").touch()
+            # A relative alias follows atomic replacements, including recovery of episode.json.
+            if MANIFEST_NAME != "manifest.json":
+                try:
+                    (self.recording_dir / "manifest.json").symlink_to(MANIFEST_NAME)
+                except OSError as exc:
+                    logging.getLogger(__name__).warning(
+                        "Using only %s for the recording manifest: %s", MANIFEST_NAME, exc
+                    )
             self._write_manifest(status="recording", disposition="pending", end_ns=None)
             sync_path(self.recording_dir.parent)
             sync_path(self.recording_dir.parent.parent)
@@ -231,6 +248,7 @@ class RawEpisodeRecorder:
             "collection_config_sha256": self.config.config_sha256,
             "system_config_sha256": self.config.system_config_sha256,
             "camera_roles": list(self.config.record_camera_roles),
+            "camera_controls": self._camera_controls,
             "fps": int(self.config.fps),
         }
         if self._episode_health is not None:

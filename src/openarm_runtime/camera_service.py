@@ -10,7 +10,7 @@ import sys
 import time
 from contextlib import ExitStack, suppress
 from dataclasses import dataclass
-from http.client import HTTPConnection
+from http.client import HTTPConnection, HTTPException
 from pathlib import Path
 from typing import Any
 
@@ -293,8 +293,26 @@ def _preview_endpoint_present(config: SystemConfig) -> bool:
     return status in {200, 503} and isinstance(payload.get("streams"), dict)
 
 
-def _preview_health(config: SystemConfig) -> tuple[int, dict[str, Any]]:
-    connection = HTTPConnection("127.0.0.1", config.camera_preview.port, timeout=0.4)
+def camera_controls_snapshot(config: SystemConfig) -> dict[str, dict[str, Any]]:
+    """Read cached controls once, tolerating older or unavailable camera services."""
+    try:
+        status, payload = _preview_health(config, timeout_s=0.1)
+        streams = payload.get("streams")
+        if status not in (200, 503) or not isinstance(streams, dict):
+            return {}
+        controls = {}
+        for role, entry in streams.items():
+            capture = entry.get("capture") if isinstance(entry, dict) else None
+            if isinstance(capture, dict) and isinstance(capture.get("controls"), dict):
+                controls[role] = capture["controls"]
+        json.dumps(controls, allow_nan=False)
+        return controls
+    except (OSError, HTTPException, TypeError, ValueError):
+        return {}
+
+
+def _preview_health(config: SystemConfig, *, timeout_s: float = 0.4) -> tuple[int, dict[str, Any]]:
+    connection = HTTPConnection("127.0.0.1", config.camera_preview.port, timeout=timeout_s)
     try:
         connection.request("GET", "/healthz", headers={"Cache-Control": "no-store"})
         response = connection.getresponse()

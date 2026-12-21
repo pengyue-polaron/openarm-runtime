@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 from collections.abc import Mapping
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from types import MappingProxyType
 
 from .configuration import CameraConfig, CamerasConfig, ConfigError
@@ -62,29 +62,10 @@ class CameraSetValidator:
         if not isinstance(config, CamerasConfig):
             raise TypeError("CameraSetValidator requires CamerasConfig")
         try:
-            config_snapshot = CamerasConfig(
-                config.max_age_s,
-                config.max_pair_skew_s,
-                config.startup_timeout_s,
-                tuple(
-                    CameraConfig(
-                        stream.role,
-                        stream.required_for_collection,
-                        stream.enabled,
-                        stream.width,
-                        stream.height,
-                        stream.fps,
-                        stream.driver,
-                        stream.device_id,
-                        stream.video_index,
-                        stream.crop,
-                        stream.exposure_mode,
-                        stream.exposure_absolute,
-                    )
-                    for stream in config.streams
-                ),
+            config_snapshot = replace(
+                config, streams=tuple(replace(stream) for stream in config.streams)
             )
-        except (AttributeError, ConfigError) as exc:
+        except (AttributeError, TypeError, ConfigError) as exc:
             raise CameraContractError("camera configuration is malformed") from exc
         if roles is None and not config_snapshot.collection_ready:
             raise CameraContractError(
