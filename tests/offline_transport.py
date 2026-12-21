@@ -127,9 +127,8 @@ def http_transport(request, monkeypatch):
 
 @pytest.fixture(autouse=True)
 def aiohttp_transport(request, monkeypatch):
-    if request.path.name not in {"test_calibration_dashboard.py", "test_scene_align.py"} and (
-        request.node.name != "test_teleop_reset_route"
-    ):
+    modules = {"test_calibration_dashboard.py", "test_scene_align.py", "test_web_workspace.py"}
+    if request.path.name not in modules and request.node.name != "test_teleop_reset_route":
         return
     import asyncio
     import json as codec

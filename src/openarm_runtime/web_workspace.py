@@ -1211,11 +1211,17 @@ def create_openarm_workspace_app(
         index = cfg.asset_root / "index.html"
         link = r"""<style>
         .oa-nav-btn{display:inline-flex;align-items:center;gap:6px;margin-left:10px;padding:4px 10px;border-radius:7px;border:1px solid var(--border);background:var(--surface);color:var(--foreground);font-size:12px;font-weight:550;text-decoration:none;cursor:pointer;line-height:1.3;transition:background .15s ease,border-color .15s ease,transform .1s ease}
+        .oa-nav-btn[hidden]{display:none}
+        .topbar .brand{display:flex;align-items:center;flex-wrap:wrap;gap:5px 7px;min-width:0}
+        .topbar .brand .oa-nav-btn{margin-left:0;white-space:nowrap}
+        @media (max-width:860px){.topbar .brand{max-width:50vw}}
         .oa-nav-btn:hover{background:var(--accent);border-color:var(--input)}
         .oa-nav-btn:active{transform:translateY(0.5px)}
         .oa-nav-btn[disabled]{opacity:.55;cursor:wait}
         .oa-nav-btn svg{width:13px;height:13px;flex-shrink:0;opacity:.8}
         .oa-nav-btn--accent{border-color:color-mix(in srgb,var(--online) 40%,var(--border));background:var(--online-soft);color:var(--foreground)}
+        .oa-nav-btn.oa-teleop-stop{color:var(--destructive);background:var(--destructive-soft);border-color:color-mix(in srgb,var(--destructive) 40%,var(--border))}
+        .oa-cam-sep{height:14px;width:1px;background:var(--border);margin:0 2px}
         .oa-cam-bar{display:flex;flex-wrap:wrap;align-items:center;justify-content:space-between;gap:8px 12px;margin:0 0 10px 0;padding:6px 10px;border-radius:10px;border:1px solid var(--border);background:var(--surface)}
         .oa-cam-group{display:flex;align-items:center;gap:6px;flex-wrap:wrap;min-width:0}
         .oa-seg{display:inline-flex;align-items:center;padding:2px;border-radius:8px;background:var(--muted);border:1px solid var(--border)}
@@ -1246,6 +1252,9 @@ def create_openarm_workspace_app(
         .oa-align-layer{position:absolute;inset:0;width:100%;height:100%;pointer-events:none}
         svg.oa-align-layer{filter:drop-shadow(0 1px 1px #000b)}
         .oa-align-badge{position:absolute;max-width:calc(100% - 12px);width:fit-content;height:auto;inset:6px auto auto 6px;padding:3px 6px;border-radius:5px;font:550 11px/1.4 ui-monospace,monospace;background:#080e17cc;color:#fff}
+        .camera-previews.oa-single-layout{grid-template-columns:minmax(0,1fr)}
+        @media (max-width:860px){.camera-previews[data-multi="true"]{grid-template-columns:repeat(2,minmax(0,1fr))}}
+        @media (max-width:540px){.camera-previews:not(.oa-focus-layout){grid-template-columns:minmax(0,1fr)}}
         .camera-previews.oa-focus-layout{grid-template-columns:minmax(0,1.85fr) minmax(0,0.9fr);grid-template-rows:auto auto;gap:12px;align-items:stretch}
         .camera-previews.oa-focus-layout section.workspace-section.camera[aria-label="Agent 5"]{grid-column:1;grid-row:1 / span 2;display:flex;flex-direction:column}
         .camera-previews.oa-focus-layout section.workspace-section.camera[aria-label="Agent 5"] .camera-frame{flex:1;aspect-ratio:4/3;min-height:0}
@@ -1254,16 +1263,36 @@ def create_openarm_workspace_app(
         @media (max-width:860px){.camera-previews.oa-focus-layout{grid-template-columns:minmax(0,1fr);grid-template-rows:auto}.camera-previews.oa-focus-layout section.workspace-section.camera{grid-column:auto !important;grid-row:auto !important}}
         </style><script>
         (() => {
+          const WRIST_CHIPS = [
+            {role: 'wrist_left', label: 'Left wrist', short: 'Wrist L'},
+            {role: 'wrist_right', label: 'Right wrist', short: 'Wrist R'},
+          ];
           const AGENT_CHIPS = [
-            {role: 'agent_5', label: 'Agent 5', short: 'Center · A5'},
+            {role: 'agent_5', label: 'Agent 5', short: 'A5'},
             {role: 'agent',   label: 'Agent 1', short: 'A1'},
             {role: 'agent_2', label: 'Agent 2', short: 'A2'},
             {role: 'agent_3', label: 'Agent 3', short: 'A3'},
             {role: 'agent_4', label: 'Agent 4', short: 'A4'},
           ];
-          const LABEL_TO_ROLE = new Map(AGENT_CHIPS.map(c => [c.label, c.role]));
-          const ALL_AGENT_ROLES = AGENT_CHIPS.map(c => c.role);
-          const enabledAgents = new Set(['agent_5']);
+          const CAMERA_CHIPS = [...WRIST_CHIPS, ...AGENT_CHIPS];
+          const LABEL_TO_ROLE = new Map(CAMERA_CHIPS.map(c => [c.label, c.role]));
+          const PRESETS = {
+            focus: ['agent_5', 'wrist_left', 'wrist_right'],
+            agents: AGENT_CHIPS.map(c => c.role),
+            all: CAMERA_CHIPS.map(c => c.role),
+          };
+          const CAMERA_STORAGE = 'oa_visible_cams_v2';
+
+          function loadCameras() {
+            try {
+              const roles = JSON.parse(localStorage.getItem(CAMERA_STORAGE));
+              if (Array.isArray(roles) && roles.length && new Set(roles).size === roles.length
+                  && roles.every(role => PRESETS.all.includes(role))) return new Set(roles);
+            } catch {}
+            return new Set(PRESETS.focus);
+          }
+
+          let enabledCameras = loadCameras();
           const tracked = new Map();
           const queue = [];
           let inFlight = 0;
@@ -1273,37 +1302,43 @@ def create_openarm_workspace_app(
           /* SCENE_ALIGN */
 
           function isRoleHidden(role) {
-            return ALL_AGENT_ROLES.includes(role) && !enabledAgents.has(role);
+            return PRESETS.all.includes(role) && !enabledCameras.has(role);
           }
 
-          function isFocusMode() {
-            return enabledAgents.size === 1 && enabledAgents.has('agent_5');
+          function matchesPreset(roles) {
+            return enabledCameras.size === roles.length && roles.every(role => enabledCameras.has(role));
           }
 
-          function isAllMode() {
-            return ALL_AGENT_ROLES.every(r => enabledAgents.has(r));
+          function selectCameras(roles) {
+            enabledCameras = new Set(roles);
+            try { localStorage.setItem(CAMERA_STORAGE, JSON.stringify([...enabledCameras])); } catch {}
+            applyCameraVisibility();
+            for (const entry of tracked.values()) {
+              if (isRoleHidden(entry.role)) {
+                clearTimeout(entry.timer);
+                entry.controller?.abort();
+              } else {
+                enqueue(entry);
+              }
+            }
           }
 
-          function applyAgentVisibility() {
+          function applyCameraVisibility() {
             const container = document.querySelector('section[aria-label="Camera views"]');
             if (!container) return;
             const grid = container.querySelector('.camera-previews');
             if (!grid) return;
             const cards = Array.from(grid.querySelectorAll('section.workspace-section.camera'));
-            let agentCardCount = 0;
             let visibleCount = 0;
             for (const card of cards) {
               const label = card.getAttribute('aria-label') || '';
               const role = LABEL_TO_ROLE.get(label);
-              if (role) agentCardCount += 1;
-              const hide = role ? !enabledAgents.has(role) : false;
+              const hide = isRoleHidden(role);
               card.style.display = hide ? 'none' : '';
               if (!hide) visibleCount += 1;
             }
-            if (agentCardCount <= 1) return;
-
-            const focus = isFocusMode();
-            grid.classList.toggle('oa-focus-layout', focus);
+            grid.classList.toggle('oa-focus-layout', matchesPreset(PRESETS.focus));
+            grid.classList.toggle('oa-single-layout', visibleCount === 1);
             grid.setAttribute('data-count', String(visibleCount));
             grid.setAttribute('data-multi', visibleCount >= 5 ? 'true' : 'false');
 
@@ -1314,57 +1349,51 @@ def create_openarm_workspace_app(
               bar.innerHTML = `
                 <div class="oa-cam-group">
                   <div class="oa-seg" role="group" aria-label="Camera layout preset">
-                    <button type="button" class="oa-seg-btn" data-preset="focus">
-                      <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><rect x="3" y="3" width="18" height="10" rx="2"/><rect x="3" y="16" width="8" height="5" rx="1.5"/><rect x="13" y="16" width="8" height="5" rx="1.5"/></svg>
-                      <span>Focus (3)</span>
-                    </button>
-                    <button type="button" class="oa-seg-btn" data-preset="all">
-                      <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><rect x="3" y="3" width="7" height="7" rx="1.5"/><rect x="14" y="3" width="7" height="7" rx="1.5"/><rect x="3" y="14" width="7" height="7" rx="1.5"/><rect x="14" y="14" width="7" height="7" rx="1.5"/></svg>
-                      <span>All 7</span>
-                    </button>
+                    <button type="button" class="oa-seg-btn" data-preset="focus">Focus (3)</button>
+                    <button type="button" class="oa-seg-btn" data-preset="agents">Agents (5)</button>
+                    <button type="button" class="oa-seg-btn" data-preset="all">All (7)</button>
                   </div>
-                  <div class="oa-cam-group oa-chips" role="group" aria-label="Agent camera toggles"></div>
+                  <div class="oa-cam-group oa-chips" role="group" aria-label="Visible cameras"></div>
                 </div>
               `;
               const chipsWrap = bar.querySelector('.oa-chips');
-              for (const item of AGENT_CHIPS) {
+              for (const item of CAMERA_CHIPS) {
+                if (item === AGENT_CHIPS[0]) {
+                  const sep = document.createElement('span');
+                  sep.className = 'oa-cam-sep';
+                  sep.setAttribute('aria-hidden', 'true');
+                  chipsWrap.append(sep);
+                }
                 const chip = document.createElement('button');
                 chip.type = 'button';
                 chip.className = 'oa-chip';
                 chip.dataset.role = item.role;
                 chip.innerHTML = `<span class="oa-chip-dot"></span><span>${item.short}</span>`;
-                chip.addEventListener('click', () => {
-                  if (enabledAgents.has(item.role)) {
-                    if (enabledAgents.size > 1) enabledAgents.delete(item.role);
+                chip.addEventListener('click', event => {
+                  const next = new Set(enabledCameras);
+                  if (next.has(item.role)) {
+                    if (next.size === 1) return event.stopPropagation();
+                    next.delete(item.role);
                   } else {
-                    enabledAgents.add(item.role);
+                    next.add(item.role);
                   }
-                  applyAgentVisibility();
-                  for (const entry of tracked.values()) enqueue(entry);
+                  selectCameras(next);
                 });
                 chipsWrap.append(chip);
               }
-              bar.querySelector('[data-preset="focus"]').addEventListener('click', () => {
-                enabledAgents.clear();
-                enabledAgents.add('agent_5');
-                applyAgentVisibility();
-                for (const entry of tracked.values()) enqueue(entry);
-              });
-              bar.querySelector('[data-preset="all"]').addEventListener('click', () => {
-                for (const r of ALL_AGENT_ROLES) enabledAgents.add(r);
-                applyAgentVisibility();
-                for (const entry of tracked.values()) enqueue(entry);
-              });
+              for (const button of bar.querySelectorAll('[data-preset]')) {
+                button.onclick = () => selectCameras(PRESETS[button.dataset.preset]);
+              }
               container.insertBefore(bar, grid);
               mountSceneAlign(bar, grid, AGENT_CHIPS);
             }
 
-            const focusBtn = bar.querySelector('[data-preset="focus"]');
-            const allBtn = bar.querySelector('[data-preset="all"]');
-            if (focusBtn) focusBtn.setAttribute('aria-pressed', String(focus));
-            if (allBtn) allBtn.setAttribute('aria-pressed', String(isAllMode()));
+            for (const button of bar.querySelectorAll('[data-preset]')) {
+              const pressed = matchesPreset(PRESETS[button.dataset.preset]);
+              button.setAttribute('aria-pressed', String(pressed));
+            }
             for (const chip of bar.querySelectorAll('.oa-chip')) {
-              const on = enabledAgents.has(chip.dataset.role);
+              const on = enabledCameras.has(chip.dataset.role);
               chip.setAttribute('aria-pressed', String(on));
             }
           }
@@ -1381,7 +1410,10 @@ def create_openarm_workspace_app(
               if (isRoleHidden(entry.role)) continue;
               entry.busy = true;
               inFlight += 1;
-              fetch(`/api/camera/${encodeURIComponent(entry.role)}.jpg`, {cache: 'no-store'})
+              entry.controller = new AbortController();
+              fetch(`/api/camera/${encodeURIComponent(entry.role)}.jpg`, {
+                cache: 'no-store', signal: entry.controller.signal
+              })
                 .then(r => (r.ok ? r.blob() : null))
                 .then(blob => {
                   if (!blob || !entry.img.isConnected) return;
@@ -1395,6 +1427,7 @@ def create_openarm_workspace_app(
                 .finally(() => {
                   inFlight -= 1;
                   entry.busy = false;
+                  entry.controller = null;
                   if (entry.img.isConnected && !isRoleHidden(entry.role)) {
                     entry.timer = setTimeout(() => enqueue(entry), INTERVAL_MS);
                   } else if (!entry.img.isConnected) {
@@ -1417,6 +1450,7 @@ def create_openarm_workspace_app(
           function cleanup(img) {
             const entry = tracked.get(img);
             if (!entry) return;
+            entry.controller?.abort();
             if (entry.timer) clearTimeout(entry.timer);
             if (entry.blobUrl) URL.revokeObjectURL(entry.blobUrl);
             tracked.delete(img);
@@ -1481,7 +1515,7 @@ def create_openarm_workspace_app(
             for (const img of Array.from(tracked.keys())) {
               if (!img.isConnected) cleanup(img);
             }
-            applyAgentVisibility();
+            applyCameraVisibility();
             applySessionPolish();
           }
 
@@ -1525,7 +1559,11 @@ def create_openarm_workspace_app(
               image.removeAttribute('src');
             }
           });
-          brand.append(link);
+          const teleop = document.createElement('button');
+          teleop.type = 'button';
+          teleop.className = 'oa-nav-btn';
+          teleop.hidden = true;
+          brand.append(link, teleop);
           // Collection already renders the reset input. Only plain teleop needs a button.
           const reset = document.createElement('button');
           reset.hidden = true;
@@ -1534,17 +1572,75 @@ def create_openarm_workspace_app(
           const resetLabel = (txt) => `<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M3 12a9 9 0 1 0 3-6.7L3 8"/><path d="M3 3v5h5"/></svg><span>${txt}</span>`;
           reset.innerHTML = resetLabel('Reset to Ready');
           brand.append(reset);
+          let status = null;
+          let pending = '';
+          let timer;
+          let revision = 0;
+
+          function renderControls() {
+            const active = status?.active && status.workflow === 'teleop';
+            const allowed = status && status.control_enabled !== false;
+            const stopping = active && status.state === 'stopping';
+            const hasRun = typeof status?.run_id === 'string' && status.run_id.length > 0;
+            teleop.hidden = !allowed || (status.active !== false && !active);
+            teleop.disabled = !!pending || stopping || (active && !hasRun);
+            teleop.classList.toggle('oa-teleop-stop', !!active);
+            const label = pending || (stopping ? 'Stopping…' : active ? 'Stop Teleop' : 'Teleop Only');
+            if (teleop.textContent !== label) teleop.textContent = label;
+            teleop.title = active && !hasRun ? 'Waiting for teleoperation run ID'
+              : active ? 'Stop this teleoperation session' : 'Bimanual teleoperation without recording';
+            reset.hidden = !(allowed && active && status.state === 'running' && hasRun && !pending);
+            if (!reset.hidden) reset.dataset.run = status.run_id;
+          }
+
           async function update() {
+            const current = ++revision;
             try {
-              const status = await (await fetch('/api/status',{cache:'no-store'})).json();
-              if (window.__oaSetStatus) window.__oaSetStatus(status);
-              reset.hidden = !(status.active && status.workflow === 'teleop' && status.state === 'running');
-              reset.dataset.run = status.run_id;
-              if (!reset.disabled) reset.innerHTML = resetLabel('Reset to Ready');
-            } catch { reset.hidden = true; }
-            setTimeout(update, 1000);
+              const response = await fetch('/api/status', {cache: 'no-store'});
+              if (!response.ok) throw Error();
+              const next = await response.json();
+              if (current !== revision) return;
+              status = next;
+              window.__oaSetStatus?.(status);
+            } catch {
+              if (current !== revision) return;
+              status = null;
+            }
+            renderControls();
+            timer = setTimeout(update, 1000);
           }
           update();
+
+          teleop.onclick = async () => {
+            if (teleop.disabled || teleop.hidden || !status) return;
+            const stop = status.active;
+            if (!stop && !window.confirm('Start bimanual teleoperation without recording? Confirm the workspace is clear.')) return;
+            const payload = stop ? {run_id: status.run_id} : {workflow: 'teleop', values: {side: 'both'}};
+            // Ignore a status request started before this mutation.
+            ++revision;
+            clearTimeout(timer);
+            pending = stop ? 'Stopping…' : 'Starting…';
+            renderControls();
+            try {
+              const response = await fetch(stop ? '/api/stop' : '/api/start', {
+                method: 'POST', headers: {'Content-Type': 'application/json'}, body: JSON.stringify(payload)
+              });
+              if (!response.ok) {
+                const text = await response.text();
+                let message = text;
+                try { message = JSON.parse(text).error || text; } catch {}
+                throw Error(message || `HTTP ${response.status}`);
+              }
+              status = await response.json();
+              window.__oaSetStatus?.(status);
+            } catch (error) {
+              window.alert(`Could not ${stop ? 'stop' : 'start'} teleoperation: ${error.message}`);
+            } finally {
+              pending = '';
+              renderControls();
+              update();
+            }
+          };
           reset.onclick = async () => {
             if (reset.disabled || reset.hidden) return;
             reset.disabled = true;
