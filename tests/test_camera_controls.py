@@ -102,8 +102,8 @@ def test_calibration_preserved_and_forwarded(monkeypatch):
             assert s.exposure_absolute is s.gain is s.white_balance_temperature is None
         else:
             assert s.exposure_mode == s.white_balance_mode == "manual"
-            assert (s.exposure_absolute, s.gain) == (100, 64)
-            assert s.white_balance_temperature == (3700 if s.role in ("agent", "agent_2") else 3400)
+            assert (s.exposure_absolute, s.gain) == (165, 64)
+            assert s.white_balance_temperature == (4100 if s.role in ("agent", "agent_2") else 3600)
         camera_bridge._NativeV4L2Backend().open(s)
         assert s.control_settings.items() <= native.call_args.kwargs.items()
 
@@ -231,11 +231,11 @@ def test_streamon_order_settle_and_transient_retry(camera):
         ("exposure_auto", 1),
         ("autogain", 0),
         ("auto_white_balance", 0),
-        ("exposure_absolute", 100),
-        ("exposure_absolute", 100),
+        ("exposure_absolute", 165),
+        ("exposure_absolute", 165),
         ("gain", 64),
         ("gain", 64),
-        ("white_balance_temperature", 3700),
+        ("white_balance_temperature", 4100),
     ]
     assert camera.writes[5][2] - camera.writes[4][2] >= 0.1
     assert camera.writes[5][3] >= 3
