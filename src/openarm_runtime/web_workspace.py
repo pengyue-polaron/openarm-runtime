@@ -42,6 +42,7 @@ from embodied_ops.workspace import (
 from embodied_ops.workspace.auth import AuthPolicy, NoAuth, PasswordCookieAuth, require_same_origin
 
 from .collection.export_queue import create_idle_export_worker, export_overview_for_repo
+from .eval_dashboard import Conflict, Console, mount_eval_dashboard
 from .teleoperation.openarm_oss import request_ready_position
 
 DEFAULT_WEB_VL1S_SOCKET = Path(
@@ -1148,6 +1149,13 @@ def create_openarm_workspace_app(
         def check_fk(self, payload: dict[str, Any]) -> dict[str, Any]:
             return twin_mgr.check_fk(hub, skill_proxy, payload)
 
+    class _OpenArmWorkflow(LocalWorkflowProvider):
+        evaluation: Console
+
+        def start(self, payload):
+            with self.evaluation.workspace_admission():
+                return super().start(payload)
+
     def _extra_routes(web_app: web.Application, active_auth: AuthPolicy) -> None:
         import aiohttp
 
@@ -1155,6 +1163,12 @@ def create_openarm_workspace_app(
         from .scene_align import mount_scene_align
 
         mount(web_app, active_auth)
+        workflow.evaluation = mount_eval_dashboard(
+            web_app,
+            active_auth,
+            runtime_dir=adapter.repo_root,
+            panel_app=panel_app,
+        )
         if col_cfg is not None:
             _mount_teleop_reset(web_app, panel_app, hub, col_cfg)
 
@@ -1204,7 +1218,7 @@ def create_openarm_workspace_app(
         web_app.router.add_get("/api/camera/{role}.jpg", _camera_snapshot)
 
         # The packaged workspace has no custom tab API. Decorate only its authenticated
-        # index response, leaving asset URLs, the React tab list and login page intact.
+        # index response, leaving asset URLs and the login page intact.
         # Also convert multi-camera infinite MJPEG <img> streams into bounded snapshot
         # polling (<=2 concurrent fetches) so 7+ cameras never exhaust Chrome/Safari's
         # 6-connection-per-origin HTTP/1.1 pool and starve /api/state into Disconnected.
@@ -1261,7 +1275,9 @@ def create_openarm_workspace_app(
         .camera-previews.oa-focus-layout section.workspace-section.camera[aria-label="Left wrist"]{grid-column:2;grid-row:1}
         .camera-previews.oa-focus-layout section.workspace-section.camera[aria-label="Right wrist"]{grid-column:2;grid-row:2}
         @media (max-width:860px){.camera-previews.oa-focus-layout{grid-template-columns:minmax(0,1fr);grid-template-rows:auto}.camera-previews.oa-focus-layout section.workspace-section.camera{grid-column:auto !important;grid-row:auto !important}}
+        /* EVAL_STYLE */
         </style><script>
+        /* EVAL_TAB */
         (() => {
           const WRIST_CHIPS = [
             {role: 'wrist_left', label: 'Left wrist', short: 'Wrist L'},
@@ -1399,7 +1415,7 @@ def create_openarm_workspace_app(
           }
 
           function pump() {
-            if (document.hidden) return;
+            if (document.hidden || window.__oaEvalActive) return;
             while (inFlight < MAX_IN_FLIGHT && queue.length > 0) {
               const entry = queue.shift();
               if (!entry || !entry.img.isConnected) {
@@ -1507,7 +1523,7 @@ def create_openarm_workspace_app(
 
           function scanCameras(root) {
             if (!root || root.nodeType !== 1) return;
-            if (root.closest('.oa-align-layer, .oa-align-bar')) return;
+            if (root.closest('.oa-align-layer, .oa-align-bar, #oa-eval-panel')) return;
             if (root.tagName === 'IMG') hijackCameraImg(root);
             for (const img of root.querySelectorAll('img[src^="/camera/"]')) {
               hijackCameraImg(img);
@@ -1519,11 +1535,16 @@ def create_openarm_workspace_app(
             applySessionPolish();
           }
 
-          document.addEventListener('visibilitychange', () => {
-            if (!document.hidden) {
-              for (const entry of tracked.values()) enqueue(entry);
+          function syncCameraPump() {
+            if (document.hidden || window.__oaEvalActive) {
+              for (const entry of tracked.values()) entry.controller?.abort();
+              return;
             }
-          });
+            for (const entry of tracked.values()) enqueue(entry);
+            pump();
+          }
+          document.addEventListener('visibilitychange', syncCameraPump);
+          window.addEventListener('oa-eval-change', syncCameraPump);
 
           const camObserver = new MutationObserver(mutations => {
             for (const mut of mutations) {
@@ -1655,8 +1676,14 @@ def create_openarm_workspace_app(
         });
         calibrationLink.observe(document.getElementById('root'), {childList:true,subtree:true});
         </script>"""
-        align_script = Path(__file__).with_name("scene_align.js").read_text(encoding="utf-8")
-        link = link.replace("/* SCENE_ALIGN */", align_script)
+        for marker, filename in (
+            ("SCENE_ALIGN", "scene_align.js"),
+            ("EVAL_STYLE", "eval_tab.css"),
+            ("EVAL_TAB", "eval_tab.js"),
+        ):
+            link = link.replace(
+                f"/* {marker} */", Path(__file__).with_name(filename).read_text(encoding="utf-8")
+            )
 
         @web.middleware
         async def _navigation(request, handler):
@@ -1672,9 +1699,16 @@ def create_openarm_workspace_app(
 
         web_app.middlewares.append(_navigation)
 
+        def dismiss_alert():
+            with workflow.evaluation.workspace_admission():
+                _clear_runtime_alert()
+
         async def _dismiss_alert(request: web.Request) -> web.Response:
             require_same_origin(request, strict=active_auth.strict_origin)
-            await asyncio.to_thread(_clear_runtime_alert)
+            try:
+                await asyncio.to_thread(dismiss_alert)
+            except Conflict as exc:
+                raise web.HTTPConflict(text=str(exc)) from exc
             return web.json_response({"ok": True}, headers={"Cache-Control": "no-store"})
 
         web_app.router.add_post("/api/alert/dismiss", _dismiss_alert)
@@ -1732,13 +1766,11 @@ def create_openarm_workspace_app(
         if col_cfg is not None
         else None
     )
+    workflow = _OpenArmWorkflow(panel_app, task_library=task_lib)
     web_app = create_workspace_app(
         cfg,
         auth=auth,
-        workflow=LocalWorkflowProvider(
-            panel_app,
-            task_library=task_lib,
-        ),
+        workflow=workflow,
         telemetry=_OpenArmTelemetry(),
         task_library=CatalogTaskLibraryProvider(task_lib),
         twin=_OpenArmTwin(),

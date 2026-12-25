@@ -53,7 +53,7 @@ build-backend = "setuptools.build_meta"
 where = ["src"]
 
 [tool.setuptools.package-data]
-openarm_runtime = ["py.typed", "calibration.html", "scene_align.js"]
+openarm_runtime = ["py.typed", "calibration.html", "scene_align.js", "eval_tab.js", "eval_tab.css"]
 
 [tool.uv.sources]
 torch = { index = "pytorch-cpu" }

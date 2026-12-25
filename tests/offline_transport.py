@@ -127,14 +127,20 @@ def http_transport(request, monkeypatch):
 
 @pytest.fixture(autouse=True)
 def aiohttp_transport(request, monkeypatch):
-    modules = {"test_calibration_dashboard.py", "test_scene_align.py", "test_web_workspace.py"}
+    modules = {
+        "test_calibration_dashboard.py",
+        "test_scene_align.py",
+        "test_web_workspace.py",
+        "test_eval_dashboard.py",
+    }
     if request.path.name not in modules and request.node.name != "test_teleop_reset_route":
         return
     import asyncio
-    import json as codec
     import selectors
 
-    from aiohttp import web
+    from aiohttp import TCPConnector, web_fileresponse
+    from aiohttp.test_utils import TestServer
+    from yarl import URL
 
     # Sandboxed event loops can lose self-pipe wakeups from worker threads.
     select = selectors.DefaultSelector.select
@@ -145,74 +151,66 @@ def aiohttp_transport(request, monkeypatch):
             self, min(0.02, timeout if timeout is not None else 0.02)
         ),
     )
-    from unittest.mock import Mock
 
-    from aiohttp.streams import StreamReader
-    from aiohttp.test_utils import make_mocked_request
+    # Keep TestClient, the HTTP parsers and the streaming response writer intact.
+    # Pair the protocols in memory, including for HEAD and media range requests.
+    servers = {}
 
-    class Response:
-        def __init__(self, response):
-            self.response = response
-            self.status = response.status
-            self.headers = response.headers
+    async def start(server, loop=None, **kwargs):
+        if server.runner:
+            return
+        server.runner = await server._make_runner(handler_cancellation=True)
+        await server.runner.setup()
+        server.port = 43000 + len(servers)
+        server._root = URL(f"http://127.0.0.1:{server.port}")
+        servers[server.port] = server.handler
 
-        async def read(self):
-            if isinstance(self.response, web.FileResponse):
-                return self.response._path.read_bytes()
-            return self.response.body
+    class Endpoint(asyncio.Transport):
+        closed = False
 
-        async def text(self):
-            return (await self.read()).decode()
+        def __init__(self, protocol):
+            super().__init__()
+            self.protocol = protocol
+            self.loop = asyncio.get_running_loop()
 
-        async def json(self):
-            return codec.loads(await self.read())
+        def get_protocol(self):
+            return self.protocol
 
-    class Client:
-        def __init__(self, server):
-            self.app = server.app
+        def get_write_buffer_size(self):
+            return 0
 
-        def make_url(self, path):
-            return "http://127.0.0.1" + path
+        def is_closing(self):
+            return self.closed
 
-        async def __aenter__(self):
-            self.app.on_startup.freeze()
-            await self.app.startup()
-            self.app.freeze()
-            return self
+        def write(self, data):
+            self.loop.call_soon(self.peer.protocol.data_received, bytes(data))
 
-        async def __aexit__(self, *a):
-            await self.app.shutdown()
-            await self.app.cleanup()
+        def writelines(self, lines):
+            self.write(b"".join(lines))
 
-        async def call(self, method, path, headers=None, json=None):
-            h = {"Host": "127.0.0.1", **(headers or {})}
-            stream = StreamReader(Mock(_reading_paused=False), 2**16)
-            if json is not None:
-                data = codec.dumps(json).encode()
-                h.update({"Content-Type": "application/json", "Content-Length": str(len(data))})
-                stream.feed_data(data)
-            stream.feed_eof()
-            req = make_mocked_request(
-                method,
-                path,
-                headers=h,
-                payload=stream,
-                app=self.app,
-                loop=asyncio.get_running_loop(),
-            )
-            try:
-                response = await self.app._handle(req)
-            except web.HTTPException as e:
-                response = e
-            return Response(response)
+        def pause_reading(self):
+            pass
 
-        async def get(self, *a, **kw):
-            return await self.call("GET", *a, **kw)
+        def resume_reading(self):
+            pass
 
-        async def post(self, *a, **kw):
-            return await self.call("POST", *a, **kw)
+        def close(self):
+            if not self.closed:
+                self.closed = self.peer.closed = True
+                for endpoint in (self, self.peer):
+                    self.loop.call_soon(endpoint.protocol.connection_lost, None)
 
-    # Some tests import TestClient inside the test function.
-    monkeypatch.setattr("aiohttp.test_utils.TestClient", Client)
-    if hasattr(request.module, "TestClient"):
-        monkeypatch.setattr(request.module, "TestClient", Client)
+        abort = close
+
+    async def connect(connector, req, *args, **kwargs):
+        assert req.host == "127.0.0.1"
+        client = Endpoint(connector._factory())
+        server = Endpoint(servers[req.port]())
+        client.peer, server.peer = server, client
+        server.protocol.connection_made(server)
+        client.protocol.connection_made(client)
+        return client.protocol
+
+    monkeypatch.setattr(web_fileresponse, "NOSENDFILE", True)
+    monkeypatch.setattr(TestServer, "start_server", start)
+    monkeypatch.setattr(TCPConnector, "_create_connection", connect)
